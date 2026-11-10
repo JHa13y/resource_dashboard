@@ -1923,10 +1923,15 @@ _UPSTREAM_STALE_MAX_AGE_S = 15.0
 # A failing upstream backs off exponentially (double per failure) up to
 # this cap so a dead peer is not hammered every cycle (T8).
 _UPSTREAM_BACKOFF_CAP_S = 60.0
-# After this many consecutive failures an upstream is removed (the fetch
-# loop stops hammering it; the UI keeps showing "down" via the
-# last-good/placeholder path) (T8).
+# After this many consecutive failures an upstream is "removed": the fast
+# backoff ladder ends and the fetch loop demotes to slow dormant probing
+# (the UI keeps showing "down" via the last-good/placeholder path) (T8).
 _UPSTREAM_REMOVAL_AFTER_FAILURES = 30
+# Probe cadence for a removed (dormant) upstream. Removal is reversible:
+# a successful dormant probe re-adds the upstream at the normal poll
+# cadence, so a peer that returns after a long outage recovers without a
+# process restart.
+_UPSTREAM_DORMANT_PROBE_S = 300.0
 
 # Strict sanitizer key list: only per-system keys are forwarded from an
 # upstream snapshot. `systems` is explicitly excluded (no recursion) and

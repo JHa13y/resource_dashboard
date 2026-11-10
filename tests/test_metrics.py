@@ -6343,8 +6343,9 @@ def test_upstream_backoff_on_failure():
 
 
 def test_upstream_removal_after_n_failures():
-    """After N consecutive failures, the upstream is removed (the loop
-    stops fetching it)."""
+    """After N consecutive failures the upstream is removed: marked in
+    _upstream_removed and demoted from the backoff ladder to the slow
+    dormant probe (the loop keeps running, it stops hammering)."""
     from app import MetricsCollector
 
     collector = MetricsCollector(poll_interval=0.1, llama_enabled=False)
@@ -6353,6 +6354,8 @@ def test_upstream_removal_after_n_failures():
     def fake_collect(url, name):
         nonlocal collect_count
         collect_count += 1
+        if collect_count >= llm._UPSTREAM_REMOVAL_AFTER_FAILURES:
+            collector.running = False  # end the loop after the Nth fetch
         return None  # always fail
 
     def fake_wait(timeout):
@@ -6367,8 +6370,43 @@ def test_upstream_removal_after_n_failures():
             collector._upstream_stop.wait = orig_wait
     # The upstream is removed after N consecutive failures.
     assert "peer-a" in collector._upstream_removed
-    # The loop stopped after exactly N failures (not more).
+    # The loop fetched exactly N times (the Nth failure transitions to
+    # dormant mode; it does not keep hammering at the capped backoff).
     assert collect_count == llm._UPSTREAM_REMOVAL_AFTER_FAILURES
+
+
+def test_upstream_recovers_after_removal():
+    """A removed (dormant) upstream is re-added when a probe succeeds:
+    recovery after a long outage needs no process restart."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llama_enabled=False)
+    n = llm._UPSTREAM_REMOVAL_AFTER_FAILURES
+    calls = 0
+    entry = {"name": "peer-a", "status": "up", "metrics": {}}
+
+    def fake_collect(url, name):
+        nonlocal calls
+        calls += 1
+        if calls > n:  # the first dormant probe succeeds
+            collector.running = False
+            return entry
+        return None  # always fail until removed
+
+    def fake_wait(timeout):
+        return True
+
+    orig_wait = collector._upstream_stop.wait
+    collector._upstream_stop.wait = fake_wait
+    with patch("collectors.llm.collect_upstream_metrics", side_effect=fake_collect):
+        try:
+            collector._upstream_loop("peer-a", "http://127.0.0.1:9997")
+        finally:
+            collector._upstream_stop.wait = orig_wait
+    # The successful dormant probe re-added the upstream and stored its
+    # entry (no restart required).
+    assert "peer-a" not in collector._upstream_removed
+    assert collector._upstream_latest["peer-a"] == entry
 
 
 def test_llama_proc_keyed_per_target():

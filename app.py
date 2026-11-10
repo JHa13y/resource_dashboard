@@ -38,6 +38,7 @@ from collectors.llm import (
     DEFAULT_STRATA_URL,
     DEFAULT_VLLM_URL,
     _UPSTREAM_BACKOFF_CAP_S,
+    _UPSTREAM_DORMANT_PROBE_S,
     _UPSTREAM_REMOVAL_AFTER_FAILURES,
 )
 
@@ -861,8 +862,13 @@ class MetricsCollector(threading.Thread):
         ``_UPSTREAM_BACKOFF_CAP_S``) so a dead peer is not hammered every
         cycle; a success (an ``up`` or ``stale`` entry) resets to the poll
         cadence. After ``_UPSTREAM_REMOVAL_AFTER_FAILURES`` consecutive
-        failures the upstream is removed (the loop stops fetching it; the
-        UI keeps showing "down" via the last-good/placeholder path) (T8)."""
+        failures the upstream is "removed": it is marked in
+        ``_upstream_removed`` (the UI keeps showing "down" via the
+        last-good/placeholder path) and the loop demotes to a slow
+        dormant probe every ``_UPSTREAM_DORMANT_PROBE_S`` instead of
+        exiting. A successful dormant probe re-adds the upstream and
+        restores the poll cadence, so a peer that returns after a long
+        outage recovers without a process restart (T8)."""
         backoff = self.poll_interval
         failures = 0
         while self.running:
@@ -887,15 +893,24 @@ class MetricsCollector(threading.Thread):
                                       log_msg=f"Upstream {name} down")
                 failures += 1
                 if failures >= _UPSTREAM_REMOVAL_AFTER_FAILURES:
-                    log.warning("Upstream %s removed after %d consecutive "
-                               "failures",
-                               name, failures)
-                    self._upstream_removed.add(name)
-                    break
-                backoff = min(backoff * 2, _UPSTREAM_BACKOFF_CAP_S)
+                    if name not in self._upstream_removed:
+                        log.warning("Upstream %s removed after %d "
+                                   "consecutive failures - probing every "
+                                   "%.0fs", name, failures,
+                                   _UPSTREAM_DORMANT_PROBE_S)
+                        self._upstream_removed.add(name)
+                    backoff = _UPSTREAM_DORMANT_PROBE_S
+                else:
+                    backoff = min(backoff * 2, _UPSTREAM_BACKOFF_CAP_S)
             else:
                 # Success: clear any prior last error for this upstream
-                # (recovery is logged once by _clear_error) (T7).
+                # (recovery is logged once by _clear_error) (T7). If the
+                # upstream had been removed (dormant), a successful probe
+                # re-adds it at the normal cadence.
+                if name in self._upstream_removed:
+                    log.info("Upstream %s recovered after removal - "
+                             "re-added", name)
+                    self._upstream_removed.discard(name)
                 self._clear_error(name, log_msg=f"Upstream {name}")
                 failures = 0
                 backoff = self.poll_interval
