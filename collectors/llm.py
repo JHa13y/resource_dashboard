@@ -1,12 +1,13 @@
-"""LLM / inference-server collectors (llama.cpp, vLLM, LiteLLM, Strata)
-plus the upstream-dashboard collector. Moved verbatim from ``app.py``
-(T12 package split); behavior is unchanged.
+"""LLM / inference-server collectors (llama.cpp, vLLM, LiteLLM, Strata,
+Saber) plus the upstream-dashboard collector. Moved verbatim from
+``app.py`` (T12 package split); behavior is unchanged.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 import urllib.error
@@ -1909,6 +1910,433 @@ def collect_strata_metrics(
     _strata_collector.set_prev(state_key, new_prev)
 
     _strata_collector.record_good(state_key, out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Saber Monitoring (https://github.com/GGZ14/saber-engine)
+# ---------------------------------------------------------------------------
+
+# Base URL of the Saber inference engine (overridable via --saber-url).
+# Deliberately the SAME default port as DEFAULT_STRATA_URL: the backend
+# is identified by the BODY of /metrics (a `saber:`-prefixed Prometheus
+# series), never by the port.
+DEFAULT_SABER_URL = "http://127.0.0.1:8080"
+
+# Stale-hold: last successful Saber scrape (monotonic ts + dict).
+_SABER_STALE_MAX_AGE_S = 15.0
+_saber_collector = BaseLLMCollector(_SABER_STALE_MAX_AGE_S)
+# Backward-compatible aliases (tests reference these names directly).
+_saber_prev = _saber_collector._prev
+_saber_last_good = _saber_collector._last_good
+
+# Warn-once guard for LLM auto mode: the first time Saber wins, tell the
+# operator it is the active backend and how to pin the choice.
+_saber_tie_warned = False
+
+_SABER_PREFIX = "saber:"
+
+# (payload key, metric, engine-aggregation mode, ndigits) gauges. The
+# mode is the TP>1 rule over the `engine=` label (O1, frozen — see
+# _saber_agg). ndigits 0 emits an int, 1 emits round(x, 1).
+_SABER_GAUGES = (
+    ("requests_processing", "saber:num_requests_running", "max", 1),
+    ("requests_waiting", "saber:num_requests_waiting", "max", 1),
+    ("context_tokens_held", "saber:kv_length_tokens", "max", 0),
+    ("kv_reserved_tokens", "saber:kv_reserved_tokens", "max", 0),
+    ("context_reservation_max", "saber:kv_max_reserved_tokens", "max", 0),
+    ("engine_clean", "saber:engine_clean", "min", 0),
+)
+
+# (payload key, metric) work counters: always engine-SUMmed (O1, frozen),
+# emitted as round(x, 1) when present.
+_SABER_COUNTERS = (
+    ("gen_tokens_total", "saber:generation_tokens_total"),
+    ("prompt_tokens_total", "saber:prompt_tokens_total"),
+    ("requests_completed_total", "saber:request_success_total"),
+    ("spec_decode_draft_tokens_total",
+     "saber:spec_decode_num_draft_tokens_total"),
+    ("spec_decode_accepted_tokens_total",
+     "saber:spec_decode_num_accepted_tokens_total"),
+    ("idle_steps_total", "saber:sched_idle_steps_total"),
+)
+
+# C9-trimmed diagnostics (at most 2 sub-lines of card text): sub-line 1
+# is engine health + duty cycle (engine_clean, idle_steps_total),
+# sub-line 2 aborts / admission refusals / lazy preemptions. Each key
+# is emitted only when its contributing counter(s) are non-zero — a
+# permanent "aborts 0" reads as noise and the UI renders "–" for
+# absence. (refused_total / abort_paths / finish_reason_totals are
+# dropped per C9: no named UI consumer.)
+_SABER_DIAG_COUNTERS = (
+    ("aborts_total",
+     ("saber:sched_aborts_running_total",
+      "saber:sched_aborts_waiting_total",
+      "saber:sched_aborts_parked_total")),
+    ("admission_refused_kv_total",
+     ("saber:admission_refused_kv_total",)),
+    ("admission_refused_gdn_total",
+     ("saber:admission_refused_gdn_total",)),
+    ("admission_refused_batch_total",
+     ("saber:admission_refused_batch_total",)),
+    ("kv_lazy_preemptions_total",
+     ("saber:kv_lazy_preemptions_total",)),
+    ("kv_lazy_recompute_tokens_total",
+     ("saber:kv_lazy_recompute_tokens_total",)),
+)
+
+
+def _saber_finite(val: float) -> float | None:
+    """val if math.isfinite(val), else None (C5: NaN/Inf never reach a
+    sum — _vllm_sum/_vllm_max are bare sum/max with no guard)."""
+    return val if math.isfinite(val) else None
+
+
+def _saber_series(entry: dict | None) -> dict[tuple, float]:
+    """entry['series'] with non-finite values dropped; {} when absent."""
+    if entry is None:
+        return {}
+    return {k: v for k, v in entry.get("series", {}).items()
+            if math.isfinite(v)}
+
+
+def _saber_grouped(entry: dict | None) -> dict[tuple, dict[str, float]]:
+    """{non-engine labelset: {engine: value}} — the TP aggregation
+    primitive. The non-engine labelset is a sorted tuple of (k, v) pairs
+    (matching _parse_prometheus_labeled's labelset shape) so a TP=1
+    series and its TP=2 twins line up; a missing `engine` label groups
+    under "" (single-engine fallback)."""
+    grouped: dict[tuple, dict[str, float]] = {}
+    for labelset, val in _saber_series(entry).items():
+        labels = dict(labelset)
+        engine = labels.pop("engine", "")
+        key = tuple(sorted(labels.items()))
+        grouped.setdefault(key, {})[engine] = val
+    return grouped
+
+
+def _saber_agg(entry: dict | None, mode: str) -> float | None:
+    """Aggregate one metric's series over the `engine=` label.
+
+    O1 (FROZEN for this package): the per-class rules — work counters
+    SUM, request-count and sequence/KV-length gauges MAX, engine_clean
+    MIN, kv_cache_usage_pct per-engine-then-MAX — are inferred from a
+    one-engine probe. A real TP=2 scrape (O1) must confirm
+    replicated-vs-partitioned before any rule changes; review rounds
+    must not "improve" them. For sum/max/min the flat reduction equals
+    the per-labelset-then-reduce one (each of these metrics carries
+    only the constant model_name label besides engine).
+    """
+    series = [v for v in (entry or {}).get("series", {}).values()
+             if math.isfinite(v)]
+    if not series:
+        return None
+    if mode == "sum":
+        return sum(series)
+    if mode == "max":
+        return max(series)
+    if mode == "min":
+        return min(series)
+    return None
+
+
+def _saber_label_totals(metrics: dict[str, dict], name: str,
+                       label: str) -> dict[str, float] | None:
+    """Sum over engines within each value of `label`. Label values are
+    read from the DATA (the series labelsets), never a hard-coded
+    enum. None when the metric is absent (or all series non-finite)."""
+    entry = metrics.get(name)
+    if entry is None:
+        return None
+    totals: dict[str, float] = {}
+    for labelset, val in _saber_series(entry).items():
+        value = dict(labelset).get(label)
+        if value is None:
+            continue
+        totals[value] = totals.get(value, 0.0) + val
+    return totals or None
+
+
+def _saber_kv_usage_pct(metrics: dict[str, dict]) -> float | None:
+    """Per engine: (total - free) / total * 100, then MAX over engines
+    (O1, frozen: the worst rank is the admission bottleneck; sum-then-
+    ratio would average a hot rank away). Ranks are paired by the
+    non-engine labelset so engine="1"'s free is never divided by
+    engine="0"'s total. None when either family is absent or total <= 0
+    for every engine."""
+    total_entry = metrics.get("saber:kv_blocks_total")
+    free_entry = metrics.get("saber:kv_blocks_free")
+    if total_entry is None or free_entry is None:
+        return None
+    free_groups = _saber_grouped(free_entry)
+    pct: float | None = None
+    for key, per_engine in _saber_grouped(total_entry).items():
+        free_map = free_groups.get(key, {})
+        for engine, total in per_engine.items():
+            free = free_map.get(engine)
+            if free is None or total <= 0:
+                continue
+            candidate = 100.0 * (total - free) / total
+            if pct is None or candidate > pct:
+                pct = candidate
+    return pct
+
+
+def collect_saber_metrics(
+    base_url: str, state_key: str = "primary"
+) -> dict[str, Any] | None:
+    """Scrape a Saber inference-engine Prometheus /metrics (prefix
+    ``saber:``).
+
+    Mirrors collect_vllm_metrics in shape: fetch → parse → sentinel →
+    gauges → counters → deltas → ratios → set_prev → record_good.
+    Never raises; returns None when unreachable or when the body
+    carries no ``saber:`` series (past the stale hold).
+
+    ``state_key`` names the scrape target (== the LLMTarget name from
+    app.py); every piece of per-scrape state is keyed by it so several
+    Saber servers scrape independently.
+
+    Frozen-payload contract: ``itl_ms``, ``ttft_seconds`` and
+    ``e2e_latency_seconds`` are ABSENT for Saber (no histograms; the
+    per-step µs figures are batch means and live only in the
+    ``*_step_ms`` keys). Missing metrics are OMITTED, never null.
+    """
+
+    def _stale_or_none() -> dict[str, Any] | None:
+        held_good = _saber_collector._last_good.get(state_key)
+        if held_good is not None:
+            ts, held = held_good
+            if time.monotonic() - ts <= _SABER_STALE_MAX_AGE_S:
+                out = dict(held)
+                out["status"] = "stale"
+                return out
+        return None
+
+    try:
+        with urllib.request.urlopen(
+            base_url.rstrip("/") + "/metrics", timeout=2
+        ) as r:
+            body = r.read().decode()
+    except Exception:  # noqa: BLE001 – collector must never raise
+        return _stale_or_none()
+
+    metrics = _parse_prometheus_labeled(body, _SABER_PREFIX)
+    # C5: sanitize each parsed entry's series immediately after parse so
+    # NaN/Inf never reach a sum (_vllm_sum/_vllm_max are bare sum/max
+    # with no guard; the shared parser is left unchanged — R1).
+    for entry in metrics.values():
+        entry["series"] = {
+            k: v for k, v in entry["series"].items()
+            if math.isfinite(v)
+        }
+    # D2: identification is by body content, never by port — a vLLM
+    # body parses non-empty (process_start_time_seconds is allowlisted
+    # through the parser), so the test must be any(startswith), not
+    # truthiness.
+    if not any(k.startswith(_SABER_PREFIX) for k in metrics):
+        return _stale_or_none()  # endpoint up but not a Saber server
+
+    out: dict[str, Any] = {"status": "up"}
+    now = time.monotonic()
+    prev = _saber_collector.get_prev(state_key)
+    elapsed = now - prev["ts"] if prev is not None else 0.0
+    rate_ok = prev is not None and 0.5 <= elapsed <= _RATE_MAX_GAP_S
+
+    # --- Model name (any series' model_name label; sorted for
+    # determinism when a boot ever emits two values) ---
+    model_vals: set[str] = set()
+    for entry in metrics.values():
+        model_vals |= entry.get("labels", {}).get("model_name", set())
+    if model_vals:
+        out["model"] = sorted(model_vals)[0]
+
+    # --- Gauges (engine-aggregated per _SABER_GAUGES; O1, frozen) ---
+    for key, metric, mode, ndigits in _SABER_GAUGES:
+        val = _saber_agg(_vllm_get_entry(metrics, metric), mode)
+        if val is not None:
+            out[key] = int(round(val)) if ndigits == 0 else round(val, 1)
+
+    # --- kv_cache_usage_pct: per-engine (total-free)/total, then max
+    # over engines (O1, frozen; see _saber_kv_usage_pct) ---
+    val = _saber_kv_usage_pct(metrics)
+    if val is not None:
+        out["kv_cache_usage_pct"] = round(val, 1)
+
+    # --- Work counters (engine-summed; EXACT-NAME lookup only — a
+    # prefix/substring walk would bleed the position= fan-out into the
+    # accepted-token total) ---
+    gen_total = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:generation_tokens_total"))
+    prompt_total = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:prompt_tokens_total"))
+    for key, metric in _SABER_COUNTERS:
+        val = _vllm_sum(_vllm_get_entry(metrics, metric))
+        if val is not None:
+            out[key] = round(val, 1)
+
+    # --- Windowed numerators/denominators (engine-summed before they
+    # are stored in prev; the prefill families are summed BEFORE the
+    # ratio — a mixed step is neither "alone" nor an unmixed decode) ---
+    decode_steps = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:engine_decode_steps_total"))
+    decode_us = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:sched_decode_step_us_total"))
+    committed = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:engine_committed_tokens_total"))
+
+    def _pair_sum(a: float | None, b: float | None) -> float | None:
+        if a is None and b is None:
+            return None
+        return ((a if a is not None else 0.0)
+                + (b if b is not None else 0.0))
+
+    prefill_steps = _pair_sum(
+        _vllm_sum(_vllm_get_entry(metrics,
+            "saber:sched_prefill_alone_steps_total")),
+        _vllm_sum(_vllm_get_entry(metrics,
+            "saber:sched_mixed_steps_total")))
+    prefill_us = _pair_sum(
+        _vllm_sum(_vllm_get_entry(metrics,
+            "saber:sched_prefill_alone_us_total")),
+        _vllm_sum(_vllm_get_entry(metrics,
+            "saber:sched_mixed_step_us_total")))
+
+    # --- Token rates (Δ counters / elapsed; 0.5–15 s window). A longer
+    # gap HOLDS the last good token rate (C3/D9, Strata convention) but
+    # the windowed step ratios below stay omitted (a held step ratio is
+    # fabricated data). A counter reset reports 0.0 once; the held
+    # value for that key becomes the 0.0 tick (the previous rate
+    # belongs to the dead process). An elapsed < 0.5 s double scrape
+    # omits the rate (the hold carries over). ---
+    gen_rate: float | None = None
+    prompt_rate: float | None = None
+    last_rate: dict[str, Any] | None = None
+    if rate_ok:
+        if gen_total is not None and prev.get("gen") is not None:
+            gen_rate = 0.0 if gen_total < prev["gen"] else round(
+                max(0.0, gen_total - prev["gen"]) / elapsed, 1)
+        if prompt_total is not None and prev.get("prompt") is not None:
+            prompt_rate = 0.0 if prompt_total < prev["prompt"] else round(
+                max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)
+        last_rate = {"gen": gen_rate, "prompt": prompt_rate}
+        if gen_rate is not None:
+            out["gen_tokens_per_s"] = gen_rate
+        if prompt_rate is not None:
+            out["prompt_tokens_per_s"] = prompt_rate
+    elif prev is not None and elapsed > _RATE_MAX_GAP_S:
+        last_rate = prev.get("last_rate")
+        if last_rate is not None:
+            if last_rate.get("gen") is not None:
+                out["gen_tokens_per_s"] = last_rate["gen"]
+            if last_rate.get("prompt") is not None:
+                out["prompt_tokens_per_s"] = last_rate["prompt"]
+    elif prev is not None:
+        last_rate = prev.get("last_rate")
+
+    # --- Windowed step ratios (Δ/Δ; BATCH means — they live in their
+    # own keys, never the frozen itl_ms/ttft_seconds/e2e_latency_
+    # seconds). Omitted when not rate_ok (first scrape, too-short or
+    # long gap — C3), when either operand is missing from either
+    # scrape, when Δden <= 0, or when a reset hits either operand.
+    # Divide first, round once at the end (never round a µs delta). ---
+    if rate_ok:
+        def _step_ratio(cur_num: float | None, prev_num: float | None,
+                        cur_den: float | None, prev_den: float | None,
+                        scale: float, ndigits: int) -> float | None:
+            if (cur_num is None or prev_num is None
+                    or cur_den is None or prev_den is None):
+                return None
+            d_num = cur_num - prev_num
+            d_den = cur_den - prev_den
+            if d_den <= 0 or d_num < 0:  # no progress or reset: omit
+                return None
+            return round(d_num / d_den * scale, ndigits)
+
+        val = _step_ratio(decode_us, prev.get("decode_us"),
+                         decode_steps, prev.get("decode_steps"),
+                         1e-3, 1)
+        if val is not None:
+            out["decode_step_ms"] = val
+        val = _step_ratio(prefill_us, prev.get("prefill_us"),
+                         prefill_steps, prev.get("prefill_steps"),
+                         1e-3, 1)
+        if val is not None:
+            out["prefill_step_ms"] = val
+        val = _step_ratio(committed, prev.get("committed"),
+                         decode_steps, prev.get("decode_steps"),
+                         1.0, 2)
+        if val is not None:
+            out["committed_tokens_per_step"] = val
+
+    # --- Lifetime ratios (monotone-accumulating; no prev) ---
+    spec_draft = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:spec_decode_num_draft_tokens_total"))
+    spec_accepted = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:spec_decode_num_accepted_tokens_total"))
+    if spec_draft is not None and spec_accepted is not None \
+            and spec_draft > 0:
+        out["spec_accept_pct"] = round(
+            100.0 * spec_accepted / spec_draft, 1)
+    # Per-position acceptance is LIFETIME (C4/O7): per-position
+    # accepted tokens ÷ lifetime draft count; no per-position values in
+    # prev.
+    per_pos = _saber_label_totals(
+        metrics, "saber:spec_decode_num_accepted_tokens_per_pos_total",
+        "position")
+    if per_pos is not None:
+        out["spec_draft_depth"] = len(per_pos)
+        drafts = _vllm_sum(_vllm_get_entry(metrics,
+            "saber:spec_decode_num_drafts_total"))
+        if drafts is not None and drafts > 0:
+            def _pos_key(pos: str) -> tuple:
+                try:
+                    return (0, int(pos))
+                except ValueError:
+                    return (1, pos)
+            out["spec_accept_by_pos_pct"] = [
+                round(100.0 * per_pos[p] / drafts, 1)
+                for p in sorted(per_pos, key=_pos_key)]
+
+    # --- Diagnostics (C9-trimmed; emitted only when non-zero) ---
+    for key, metric_names in _SABER_DIAG_COUNTERS:
+        vals = [_vllm_sum(_vllm_get_entry(metrics, m))
+                for m in metric_names]
+        if any(v is not None and v > 0 for v in vals):
+            out[key] = round(
+                sum(v for v in vals if v is not None), 1)
+
+    # --- Usage (derived; no prompt_cached_pct — Saber exposes no
+    # cached-token counter; no uptime_s — no start-time metric (P4);
+    # no total_spend_usd) ---
+    if gen_total is not None or prompt_total is not None:
+        usage: dict[str, Any] = {}
+        total = 0
+        if prompt_total is not None:
+            total += int(round(prompt_total))
+        if gen_total is not None:
+            total += int(round(gen_total))
+        usage["total_tokens"] = total
+        if gen_total is not None:
+            usage["gen_tokens"] = int(round(gen_total))
+        out["usage"] = usage
+
+    # --- Update previous state (windowed numerators/denominators only;
+    # no gauges, no per-position values, no req_success) ---
+    new_prev: dict[str, Any] = {"ts": now}
+    for key, val in (("gen", gen_total), ("prompt", prompt_total),
+                     ("decode_steps", decode_steps),
+                     ("decode_us", decode_us),
+                     ("prefill_steps", prefill_steps),
+                     ("prefill_us", prefill_us),
+                     ("committed", committed)):
+        if val is not None:
+            new_prev[key] = val
+    if last_rate is not None:
+        new_prev["last_rate"] = last_rate
+    _saber_collector.set_prev(state_key, new_prev)
+
+    _saber_collector.record_good(state_key, out)
     return out
 
 

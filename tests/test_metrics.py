@@ -6276,6 +6276,789 @@ def test_strata_empty_slot_list_not_silently_dropped(reset_strata_state):
 
 
 # ---------------------------------------------------------------------------
+# Saber — inference-engine Prometheus collector (S1)
+# ---------------------------------------------------------------------------
+
+# A verbatim-value slice of docs/probe_saber_metrics.txt: every family
+# the collector reads, plus the # TYPE-less sched_prefill_alone_us_total
+# pair (probe lines 457-458) and the underscore-named
+# saber_fn126_downscaled_total (probe line 64). Values are copied from
+# the probe, not recomputed.
+SABER_METRICS_SAMPLE = (
+    '# HELP saber:num_requests_running Number of requests in model execution batches.\n'
+    '# TYPE saber:num_requests_running gauge\n'
+    'saber:num_requests_running{engine="0",model_name="Qwen3.8"} 2.0\n'
+    '# HELP saber:num_requests_waiting Number of requests waiting to be processed.\n'
+    '# TYPE saber:num_requests_waiting gauge\n'
+    'saber:num_requests_waiting{engine="0",model_name="Qwen3.8"} 0.0\n'
+    '# HELP saber:prompt_tokens_total Number of prefill tokens processed.\n'
+    '# TYPE saber:prompt_tokens_total counter\n'
+    'saber:prompt_tokens_total{engine="0",model_name="Qwen3.8"} 442550.0\n'
+    '# HELP saber:generation_tokens_total Number of generation tokens processed.\n'
+    '# TYPE saber:generation_tokens_total counter\n'
+    'saber:generation_tokens_total{engine="0",model_name="Qwen3.8"} 1511.0\n'
+    '# HELP saber:spec_decode_num_drafts_total Number of spec decoding drafts.\n'
+    '# TYPE saber:spec_decode_num_drafts_total counter\n'
+    'saber:spec_decode_num_drafts_total{engine="0",model_name="Qwen3.8"} 604.0\n'
+    '# HELP saber:spec_decode_num_draft_tokens_total Number of draft tokens.\n'
+    '# TYPE saber:spec_decode_num_draft_tokens_total counter\n'
+    'saber:spec_decode_num_draft_tokens_total{engine="0",model_name="Qwen3.8"} 4228.0\n'
+    '# HELP saber:spec_decode_num_accepted_tokens_total Number of accepted tokens.\n'
+    '# TYPE saber:spec_decode_num_accepted_tokens_total counter\n'
+    'saber:spec_decode_num_accepted_tokens_total{engine="0",model_name="Qwen3.8"} 1388.0\n'
+    '# HELP saber:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per draft position.\n'
+    '# TYPE saber:spec_decode_num_accepted_tokens_per_pos_total counter\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="0"} 481.0\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="1"} 347.0\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="2"} 218.0\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="3"} 153.0\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="4"} 90.0\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="5"} 62.0\n'
+    'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="6"} 37.0\n'
+    '# HELP saber:request_success_total Count of successfully processed requests.\n'
+    '# TYPE saber:request_success_total counter\n'
+    'saber:request_success_total{engine="0",finished_reason="stop",model_name="Qwen3.8"} 0.0\n'
+    'saber:request_success_total{engine="0",finished_reason="length",model_name="Qwen3.8"} 1.0\n'
+    'saber:request_success_total{engine="0",finished_reason="tool_calls",model_name="Qwen3.8"} 2.0\n'
+    'saber:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3.8"} 1.0\n'
+    '# HELP saber:engine_clean Latched health flag (1 clean since boot, 0 after any fault).\n'
+    '# TYPE saber:engine_clean gauge\n'
+    'saber:engine_clean{engine="0",model_name="Qwen3.8"} 1.0\n'
+    '# HELP saber:sched_idle_steps_total Step-loop polls with nothing to run.\n'
+    '# TYPE saber:sched_idle_steps_total counter\n'
+    'saber:sched_idle_steps_total{engine="0",model_name="Qwen3.8"} 220396.0\n'
+    '# HELP saber:sched_aborts_running_total Requests aborted while running.\n'
+    '# TYPE saber:sched_aborts_running_total counter\n'
+    'saber:sched_aborts_running_total{engine="0",model_name="Qwen3.8"} 1.0\n'
+    'saber:sched_aborts_waiting_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:sched_aborts_parked_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:admission_refused_kv_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:admission_refused_gdn_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:admission_refused_batch_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:kv_lazy_preemptions_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:kv_lazy_recompute_tokens_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    '# HELP saber:engine_decode_steps_total Decode steps executed.\n'
+    '# TYPE saber:engine_decode_steps_total counter\n'
+    'saber:engine_decode_steps_total{engine="0",model_name="Qwen3.8"} 605.0\n'
+    '# HELP saber:sched_decode_step_us_total Cumulative decode step time, microseconds.\n'
+    '# TYPE saber:sched_decode_step_us_total counter\n'
+    'saber:sched_decode_step_us_total{engine="0",model_name="Qwen3.8"} 21229624.0\n'
+    '# HELP saber:engine_committed_tokens_total Tokens committed to output.\n'
+    '# TYPE saber:engine_committed_tokens_total counter\n'
+    'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1993.0\n'
+    '# HELP saber:sched_prefill_alone_steps_total Prefill-only steps.\n'
+    '# TYPE saber:sched_prefill_alone_steps_total counter\n'
+    'saber:sched_prefill_alone_steps_total{engine="0",model_name="Qwen3.8"} 93.0\n'
+    # The # TYPE line is deliberately ABSENT above this counter (probe
+    # lines 457-458): the parser is type-agnostic, so it still parses.
+    'saber:sched_prefill_alone_us_total{engine="0",model_name="Qwen3.8"} 38674874.0\n'
+    'saber:sched_mixed_steps_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    'saber:sched_mixed_step_us_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+    '# HELP saber:kv_blocks_total Total KV blocks.\n'
+    '# TYPE saber:kv_blocks_total gauge\n'
+    'saber:kv_blocks_total{engine="0",model_name="Qwen3.8"} 55081.0\n'
+    '# HELP saber:kv_blocks_free Free KV blocks.\n'
+    '# TYPE saber:kv_blocks_free gauge\n'
+    'saber:kv_blocks_free{engine="0",model_name="Qwen3.8"} 16776.0\n'
+    'saber:kv_reserved_tokens{engine="0",model_name="Qwen3.8"} 524288.0\n'
+    'saber:kv_length_tokens{engine="0",model_name="Qwen3.8"} 177539.0\n'
+    'saber:kv_max_reserved_tokens{engine="0",model_name="Qwen3.8"} 262144.0\n'
+    # Underscore (not colon) name: silently dropped by the prefix filter
+    # (probe line 64; P3 — left dropped by design).
+    'saber_fn126_downscaled_total{engine="0",model_name="Qwen3.8"} 0.0\n'
+)
+
+
+def make_saber_server(body: bytes, calls: list | None = None):
+    """Side_effect for llm.urllib.request.urlopen serving a Saber
+    /metrics endpoint (Prometheus text, prefix `saber:`)."""
+    def fake_urlopen(url, timeout=None):
+        if calls is not None:
+            calls.append(url)
+        if str(url).endswith("/metrics"):
+            return _http_response(body)
+        raise ConnectionRefusedError(f"no route for {url}")
+    return fake_urlopen
+
+
+@pytest.fixture()
+def reset_saber_state():
+    """Reset module-level Saber scrape history around a test."""
+    # Clear in-place so the BaseLLMCollector aliases stay valid.
+    llm._saber_prev.clear()
+    llm._saber_last_good.clear()
+    llm._saber_tie_warned = False
+    yield
+
+
+def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed):
+    """A minimal single-engine body for the rate/step-ratio tests."""
+    return (
+        f'saber:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
+        f'saber:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+        f'saber:engine_decode_steps_total{{engine="0",model_name="M"}} {dsteps}\n'
+        f'saber:sched_decode_step_us_total{{engine="0",model_name="M"}} {dus}\n'
+        f'saber:sched_prefill_alone_steps_total{{engine="0",model_name="M"}} {psteps}\n'
+        f'saber:sched_prefill_alone_us_total{{engine="0",model_name="M"}} {pus}\n'
+        f'saber:sched_mixed_steps_total{{engine="0",model_name="M"}} 0.0\n'
+        f'saber:sched_mixed_step_us_total{{engine="0",model_name="M"}} 0.0\n'
+        f'saber:engine_committed_tokens_total{{engine="0",model_name="M"}} {committed}\n'
+    )
+
+
+def _saber_tp2_body(gen, prompt, dsteps, dus, committed, psteps, pus):
+    """A synthetic TP=2 body (engine 0/1). Gauge families are the
+    replicated values below (max rule); work counters and windowed
+    counters are the (engine0, engine1) tuples (sum rule); the arena
+    gauges are rank0 (total 100, free 90 -> 10%) and rank1 (total 200,
+    free 20 -> 90%) so the hot-rank-wins rule is observable."""
+    g0, g1 = gen
+    p0, p1 = prompt
+    ds0, ds1 = dsteps
+    us0, us1 = dus
+    c0, c1 = committed
+    ps0, ps1 = psteps
+    pu0, pu1 = pus
+    return (
+        f'saber:num_requests_running{{engine="0",model_name="M"}} 3.0\n'
+        f'saber:num_requests_running{{engine="1",model_name="M"}} 3.0\n'
+        f'saber:num_requests_waiting{{engine="0",model_name="M"}} 1.0\n'
+        f'saber:num_requests_waiting{{engine="1",model_name="M"}} 1.0\n'
+        f'saber:kv_length_tokens{{engine="0",model_name="M"}} 1000.0\n'
+        f'saber:kv_length_tokens{{engine="1",model_name="M"}} 1000.0\n'
+        f'saber:kv_reserved_tokens{{engine="0",model_name="M"}} 2000.0\n'
+        f'saber:kv_reserved_tokens{{engine="1",model_name="M"}} 2000.0\n'
+        f'saber:kv_max_reserved_tokens{{engine="0",model_name="M"}} 500.0\n'
+        f'saber:kv_max_reserved_tokens{{engine="1",model_name="M"}} 500.0\n'
+        f'saber:generation_tokens_total{{engine="0",model_name="M"}} {g0}\n'
+        f'saber:generation_tokens_total{{engine="1",model_name="M"}} {g1}\n'
+        f'saber:prompt_tokens_total{{engine="0",model_name="M"}} {p0}\n'
+        f'saber:prompt_tokens_total{{engine="1",model_name="M"}} {p1}\n'
+        f'saber:request_success_total{{engine="0",finished_reason="stop",model_name="M"}} 2.0\n'
+        f'saber:request_success_total{{engine="1",finished_reason="stop",model_name="M"}} 1.0\n'
+        f'saber:request_success_total{{engine="0",finished_reason="abort",model_name="M"}} 1.0\n'
+        f'saber:request_success_total{{engine="1",finished_reason="abort",model_name="M"}} 0.0\n'
+        f'saber:engine_clean{{engine="0",model_name="M"}} 1.0\n'
+        f'saber:engine_clean{{engine="1",model_name="M"}} 0.0\n'
+        f'saber:kv_blocks_total{{engine="0",model_name="M"}} 100.0\n'
+        f'saber:kv_blocks_free{{engine="0",model_name="M"}} 90.0\n'
+        f'saber:kv_blocks_total{{engine="1",model_name="M"}} 200.0\n'
+        f'saber:kv_blocks_free{{engine="1",model_name="M"}} 20.0\n'
+        f'saber:engine_decode_steps_total{{engine="0",model_name="M"}} {ds0}\n'
+        f'saber:engine_decode_steps_total{{engine="1",model_name="M"}} {ds1}\n'
+        f'saber:sched_decode_step_us_total{{engine="0",model_name="M"}} {us0}\n'
+        f'saber:sched_decode_step_us_total{{engine="1",model_name="M"}} {us1}\n'
+        f'saber:engine_committed_tokens_total{{engine="0",model_name="M"}} {c0}\n'
+        f'saber:engine_committed_tokens_total{{engine="1",model_name="M"}} {c1}\n'
+        f'saber:sched_prefill_alone_steps_total{{engine="0",model_name="M"}} {ps0}\n'
+        f'saber:sched_prefill_alone_steps_total{{engine="1",model_name="M"}} {ps1}\n'
+        f'saber:sched_prefill_alone_us_total{{engine="0",model_name="M"}} {pu0}\n'
+        f'saber:sched_prefill_alone_us_total{{engine="1",model_name="M"}} {pu1}\n'
+        f'saber:sched_mixed_steps_total{{engine="0",model_name="M"}} 0.0\n'
+        f'saber:sched_mixed_steps_total{{engine="1",model_name="M"}} 0.0\n'
+        f'saber:sched_mixed_step_us_total{{engine="0",model_name="M"}} 0.0\n'
+        f'saber:sched_mixed_step_us_total{{engine="1",model_name="M"}} 0.0\n'
+        f'saber:stream_abort_total{{engine="0",model_name="M",path="disconnect"}} 1.0\n'
+        f'saber:stream_abort_total{{engine="1",model_name="M",path="disconnect"}} 2.0\n'
+        f'saber:stream_abort_total{{engine="0",model_name="M",path="write_failure"}} 0.0\n'
+        f'saber:stream_abort_total{{engine="1",model_name="M",path="write_failure"}} 0.0\n'
+        f'saber:request_refused_total{{engine="0",model_name="M",family="shape"}} 1.0\n'
+        f'saber:request_refused_total{{engine="1",model_name="M",family="shape"}} 2.0\n'
+        f'saber:request_refused_total{{engine="0",model_name="M",family="handler"}} 0.0\n'
+        f'saber:request_refused_total{{engine="1",model_name="M",family="handler"}} 0.0\n'
+        f'saber:image_refused_total{{engine="0",model_name="M",reason="url"}} 1.0\n'
+        f'saber:image_refused_total{{engine="1",model_name="M",reason="url"}} 3.0\n'
+        f'saber:image_refused_total{{engine="0",model_name="M",reason="arena"}} 0.0\n'
+        f'saber:image_refused_total{{engine="1",model_name="M",reason="arena"}} 0.0\n'
+    )
+
+
+def test_parse_prometheus_labeled_saber_keeps_missing_type_line():
+    """The # TYPE-less sched_prefill_alone_us_total pair (probe lines
+    457-458) still parses: the shared parser is type-agnostic."""
+    body = (
+        'saber:sched_prefill_alone_steps_total{engine="0",model_name="M"} 93.0\n'
+        'saber:sched_prefill_alone_us_total{engine="0",model_name="M"} 38674874.0\n'
+    )
+    metrics = llm._parse_prometheus_labeled(body, "saber:")
+    assert "saber:sched_prefill_alone_us_total" in metrics
+    entry = metrics["saber:sched_prefill_alone_us_total"]
+    assert llm._vllm_sum(entry) == 38674874.0
+
+
+def test_parse_prometheus_labeled_saber_drops_underscore_metric():
+    """saber_fn126_downscaled_total (underscore, not colon) is silently
+    dropped by the prefix filter (P3: left dropped by design)."""
+    body = (
+        'saber:num_requests_running{engine="0",model_name="M"} 2.0\n'
+        'saber_fn126_downscaled_total{engine="0",model_name="M"} 0.0\n'
+    )
+    metrics = llm._parse_prometheus_labeled(body, "saber:")
+    assert "saber_fn126_downscaled_total" not in metrics
+    assert "saber:num_requests_running" in metrics
+
+
+def test_collect_saber_happy_path_golden_probe(reset_saber_state):
+    """Identification (D2) + the pinned golden-probe values."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    assert result["status"] == "up"
+    assert result["model"] == "Qwen3.8"
+    # Gauges (single engine: max/min reduce to the value).
+    assert result["requests_processing"] == 2.0
+    assert result["requests_waiting"] == 0.0
+    assert result["context_tokens_held"] == 177539
+    assert result["kv_reserved_tokens"] == 524288
+    assert result["context_reservation_max"] == 262144
+    assert result["engine_clean"] == 1
+    # kv_cache_usage_pct: (55081 - 16776) / 55081 * 100 = 69.543... -> 69.5
+    assert result["kv_cache_usage_pct"] == 69.5
+    # Counters (engine-summed; exact-name lookup).
+    assert result["gen_tokens_total"] == 1511.0
+    assert result["prompt_tokens_total"] == 442550.0
+    # Summed over finished_reason exactly once (0 + 1 + 2 + 1).
+    assert result["requests_completed_total"] == 4.0
+    # Spec-decode lifetime authority (C4/O7).
+    assert result["spec_decode_draft_tokens_total"] == 4228.0
+    assert result["spec_decode_accepted_tokens_total"] == 1388.0
+    assert result["spec_accept_pct"] == 32.8  # 1388 / 4228 * 100
+    assert result["spec_draft_depth"] == 7
+    # Per-position acceptance: per-position accepted / 604 drafts.
+    assert result["spec_accept_by_pos_pct"] == [
+        79.6, 57.5, 36.1, 25.3, 14.9, 10.3, 6.1]
+    assert result["idle_steps_total"] == 220396.0
+    # Diagnostics: aborts_total = 1 + 0 + 0; the zero-valued
+    # admission_refused_*/kv_lazy_* families are omitted (C9).
+    assert result["aborts_total"] == 1.0
+    assert "admission_refused_kv_total" not in result
+    assert "admission_refused_gdn_total" not in result
+    assert "admission_refused_batch_total" not in result
+    assert "kv_lazy_preemptions_total" not in result
+    assert "kv_lazy_recompute_tokens_total" not in result
+    # Usage: int(round(442550)) + int(round(1511)) = 444061.
+    assert result["usage"] == {"total_tokens": 444061, "gen_tokens": 1511}
+    # First scrape: no windowed keys (see the dedicated test).
+    assert "gen_tokens_per_s" not in result
+
+
+def test_collect_saber_golden_probe_key_set(reset_saber_state):
+    """P1: the first-scrape payload key set is pinned against the
+    golden probe body (missing metrics omitted, never null)."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert set(result.keys()) == {
+        "status", "model", "requests_processing", "requests_waiting",
+        "context_tokens_held", "kv_reserved_tokens",
+        "context_reservation_max", "engine_clean", "kv_cache_usage_pct",
+        "gen_tokens_total", "prompt_tokens_total",
+        "requests_completed_total", "spec_decode_draft_tokens_total",
+        "spec_decode_accepted_tokens_total", "idle_steps_total",
+        "spec_accept_pct", "spec_accept_by_pos_pct", "spec_draft_depth",
+        "aborts_total", "usage",
+    }
+    assert set(result["usage"].keys()) == {"total_tokens", "gen_tokens"}
+
+
+@pytest.mark.parametrize("body", [
+    "strata-json",
+    "vllm-body",
+    "llama-body",
+    "empty",
+    "binary",
+    "html",
+])
+def test_collect_saber_rejects_non_saber_payloads(reset_saber_state, body):
+    """D2: a non-Saber body at the Saber URL is rejected (never a
+    partial payload) — including the vLLM body, which parses
+    non-empty (process_start_time_seconds) so the sentinel must be
+    any(startswith), not truthiness."""
+    from collectors.llm import collect_saber_metrics
+
+    bodies = {
+        "strata-json": json.dumps(_strata_doc()).encode(),
+        "vllm-body": VLLM_METRICS_SAMPLE.encode(),
+        "llama-body": LLAMA_METRICS_SAMPLE.encode(),
+        "empty": b"",
+        "binary": b"\x00\x01\xff\xfebinary",
+        "html": b"<html><body>not a metrics endpoint</body></html>",
+    }
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(bodies[body])):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is None
+
+
+def test_collect_saber_nan_sample_finite_and_json(reset_saber_state):
+    """C5/P2: a NaN/Inf series never reaches a sum — the finite
+    sibling still reports, and the payload stays JSON-serializable
+    (no bare NaN/Infinity tokens)."""
+    from collectors.llm import collect_saber_metrics
+
+    body = (
+        'saber:generation_tokens_total{engine="0",model_name="M"} NaN\n'
+        'saber:generation_tokens_total{engine="1",model_name="M"} 100.0\n'
+        'saber:prompt_tokens_total{engine="0",model_name="M"} +Inf\n'
+        'saber:prompt_tokens_total{engine="1",model_name="M"} 50.0\n'
+        'saber:num_requests_running{engine="0",model_name="M"} 2.0\n'
+    )
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    assert result["gen_tokens_total"] == 100.0
+    assert result["prompt_tokens_total"] == 50.0
+    assert result["requests_processing"] == 2.0
+    dumped = json.dumps(result)
+    assert "NaN" not in dumped
+    assert "Infinity" not in dumped
+
+
+def test_collect_saber_exact_name_lookup_excludes_position_fanout(
+        reset_saber_state):
+    """Exact-name metric lookups: the position= fan-out never bleeds
+    into the accepted-token total (a prefix/substring walk would sum
+    1388 + 481 + 347 + ... into one key)."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["spec_decode_accepted_tokens_total"] == 1388.0
+    assert result["spec_decode_draft_tokens_total"] == 4228.0
+
+
+def test_collect_saber_first_scrape_omits_rates(reset_saber_state):
+    """First scrape (no prev): all rate and windowed keys are omitted."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    for key in ("gen_tokens_per_s", "prompt_tokens_per_s", "decode_step_ms",
+               "prefill_step_ms", "committed_tokens_per_step"):
+        assert key not in result
+
+
+def test_collect_saber_rates_and_step_ratios_second_scrape(
+        reset_saber_state):
+    """Δ/elapsed token rates + the three windowed step ratios on the
+    second scrape (divide first, round once at the end)."""
+    from collectors.llm import collect_saber_metrics
+
+    second = SABER_METRICS_SAMPLE.replace(
+        'saber:generation_tokens_total{engine="0",model_name="Qwen3.8"} 1511.0',
+        'saber:generation_tokens_total{engine="0",model_name="Qwen3.8"} 1611.0'
+    ).replace(
+        'saber:prompt_tokens_total{engine="0",model_name="Qwen3.8"} 442550.0',
+        'saber:prompt_tokens_total{engine="0",model_name="Qwen3.8"} 443550.0'
+    ).replace(
+        'saber:engine_decode_steps_total{engine="0",model_name="Qwen3.8"} 605.0',
+        'saber:engine_decode_steps_total{engine="0",model_name="Qwen3.8"} 620.0'
+    ).replace(
+        'saber:sched_decode_step_us_total{engine="0",model_name="Qwen3.8"} 21229624.0',
+        'saber:sched_decode_step_us_total{engine="0",model_name="Qwen3.8"} 21754624.0'
+    ).replace(
+        'saber:sched_prefill_alone_steps_total{engine="0",model_name="Qwen3.8"} 93.0',
+        'saber:sched_prefill_alone_steps_total{engine="0",model_name="Qwen3.8"} 94.0'
+    ).replace(
+        'saber:sched_prefill_alone_us_total{engine="0",model_name="Qwen3.8"} 38674874.0',
+        'saber:sched_prefill_alone_us_total{engine="0",model_name="Qwen3.8"} 39090774.0'
+    ).replace(
+        'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1993.0',
+        'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1996.0'
+    )
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        first = collect_saber_metrics("http://127.0.0.1:8080")
+    assert first is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(second.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    # (1611 - 1511) / 1.0; (443550 - 442550) / 1.0
+    assert result["gen_tokens_per_s"] == 100.0
+    assert result["prompt_tokens_per_s"] == 1000.0
+    # (21754624 - 21229624) / (620 - 605) / 1000 = 525000 / 15 / 1000
+    assert result["decode_step_ms"] == 35.0
+    # (39090774 - 38674874) / (94 - 93) / 1000 = 415900 / 1 / 1000
+    assert result["prefill_step_ms"] == 415.9
+    # (1996 - 1993) / (620 - 605) = 3 / 15
+    assert result["committed_tokens_per_step"] == 0.2
+
+
+def test_collect_saber_counter_reset_clamps_token_rate(reset_saber_state):
+    """A counter reset (decrease vs prev) reports 0.0 once — not
+    omitted, not negative — and the step ratios with a reset operand
+    are omitted."""
+    from collectors.llm import collect_saber_metrics
+
+    llm._saber_prev["primary"] = {
+        "ts": 1000.0, "gen": 10000.0, "prompt": 10000.0,
+        "decode_steps": 100, "decode_us": 1000000,
+        "prefill_steps": 10, "prefill_us": 1000000,
+        "committed": 100,
+    }
+    body = _saber_rate_body(100.0, 200.0, 50.0, 500000.0, 5.0, 500000.0,
+                           50.0)
+    clock = _FakeClock(1001.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    assert result["gen_tokens_per_s"] == 0.0
+    assert result["prompt_tokens_per_s"] == 0.0
+    assert "decode_step_ms" not in result
+    assert "prefill_step_ms" not in result
+    assert "committed_tokens_per_step" not in result
+
+
+def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
+        reset_saber_state):
+    """C3/P2: a gap > 15 s HOLDS the last good token rate but the
+    windowed step ratios are omitted (a held step ratio is fabricated
+    data)."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             30.0)
+    body_b = _saber_rate_body(300.0, 3000.0, 20.0, 200000.0, 8.0, 800000.0,
+                             60.0)
+    body_c = _saber_rate_body(500.0, 5000.0, 30.0, 300000.0, 12.0, 1200000.0,
+                             90.0)
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        second = collect_saber_metrics("http://127.0.0.1:8080")
+    assert second["gen_tokens_per_s"] == 100.0   # (300-100)/2
+    assert second["prompt_tokens_per_s"] == 1000.0
+    assert "decode_step_ms" in second  # the hold source
+
+    clock.advance(20.0)  # 22 s gap > _RATE_MAX_GAP_S
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_c.encode())):
+        third = collect_saber_metrics("http://127.0.0.1:8080")
+    assert third is not None
+    # Token rates held at the last good value.
+    assert third["gen_tokens_per_s"] == 100.0
+    assert third["prompt_tokens_per_s"] == 1000.0
+    # Windowed step ratios omitted.
+    assert "decode_step_ms" not in third
+    assert "prefill_step_ms" not in third
+    assert "committed_tokens_per_step" not in third
+
+
+def test_collect_saber_step_ratio_omitted_when_no_step_progress(
+        reset_saber_state):
+    """Δden == 0 (no step progress, µs still advancing) omits the step
+    ratio — it is not divided by zero nor clamped."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             30.0)
+    body_b = _saber_rate_body(200.0, 2000.0, 10.0, 200000.0, 4.0, 500000.0,
+                             33.0)
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["gen_tokens_per_s"] == 100.0  # the window is fine
+    assert "decode_step_ms" not in result
+    assert "committed_tokens_per_step" not in result
+
+
+def test_collect_saber_rate_window_too_short(reset_saber_state):
+    """elapsed < 0.5 s (a same-tick double scrape) omits the rate; the
+    hold carries over."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             30.0)
+    body_b = _saber_rate_body(200.0, 2000.0, 20.0, 200000.0, 8.0, 800000.0,
+                             60.0)
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(0.2)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    assert "gen_tokens_per_s" not in result
+    assert "prompt_tokens_per_s" not in result
+
+
+def test_collect_saber_multi_engine(reset_saber_state):
+    """TP=2 aggregation (O1, frozen): work counters SUM, request-count
+    and sequence/KV-length gauges MAX, engine_clean MIN."""
+    from collectors.llm import collect_saber_metrics
+
+    body = _saber_tp2_body(
+        gen=(100.0, 50.0), prompt=(1000.0, 500.0),
+        dsteps=(10.0, 5.0), dus=(100000.0, 50000.0),
+        committed=(30.0, 15.0), psteps=(4.0, 2.0),
+        pus=(400000.0, 200000.0))
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    # Replicated gauges: max, not sum (3, not 6; 1000, not 2000).
+    assert result["requests_processing"] == 3.0
+    assert result["requests_waiting"] == 1.0
+    assert result["context_tokens_held"] == 1000
+    assert result["kv_reserved_tokens"] == 2000
+    assert result["context_reservation_max"] == 500
+    # Work counters: sum (150, not 100 or 50).
+    assert result["gen_tokens_total"] == 150.0
+    assert result["prompt_tokens_total"] == 1500.0
+    # request_success_total summed over finished_reason AND engine.
+    assert result["requests_completed_total"] == 4.0
+    # engine_clean: min (one rank unclean -> 0).
+    assert result["engine_clean"] == 0
+    # usage: 1500 + 150 = 1650.
+    assert result["usage"] == {"total_tokens": 1650, "gen_tokens": 150}
+
+
+def test_collect_saber_multi_engine_kv_hot_rank_wins(reset_saber_state):
+    """TP=2 kv_cache_usage_pct: per-engine (total-free)/total, then
+    MAX — the hot rank (90%) wins, and ranks are paired so engine
+    "1"'s free is never divided by engine "0"'s total (a cross-rank
+    pairing would yield 80.0)."""
+    from collectors.llm import collect_saber_metrics
+
+    body = _saber_tp2_body(
+        gen=(100.0, 50.0), prompt=(1000.0, 500.0),
+        dsteps=(10.0, 5.0), dus=(100000.0, 50000.0),
+        committed=(30.0, 15.0), psteps=(4.0, 2.0),
+        pus=(400000.0, 200000.0))
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    # rank0: (100-90)/100 = 10%; rank1: (200-20)/200 = 90% -> max 90.
+    assert result["kv_cache_usage_pct"] == 90.0
+
+
+def test_collect_saber_label_totals_no_double_count(reset_saber_state):
+    """_saber_label_totals sums over engines within each label value
+    exactly once — no double-counting across finished_reason/path/
+    family/reason, no cross-label bleed."""
+    body = _saber_tp2_body(
+        gen=(100.0, 50.0), prompt=(1000.0, 500.0),
+        dsteps=(10.0, 5.0), dus=(100000.0, 50000.0),
+        committed=(30.0, 15.0), psteps=(4.0, 2.0),
+        pus=(400000.0, 200000.0))
+    metrics = llm._parse_prometheus_labeled(body, "saber:")
+
+    assert llm._saber_label_totals(
+        metrics, "saber:request_success_total", "finished_reason") == {
+        "stop": 3.0, "abort": 1.0}
+    assert llm._saber_label_totals(
+        metrics, "saber:stream_abort_total", "path") == {
+        "disconnect": 3.0, "write_failure": 0.0}
+    assert llm._saber_label_totals(
+        metrics, "saber:request_refused_total", "family") == {
+        "shape": 3.0, "handler": 0.0}
+    assert llm._saber_label_totals(
+        metrics, "saber:image_refused_total", "reason") == {
+        "url": 4.0, "arena": 0.0}
+    # Absent metric -> None (not an empty dict, not a crash).
+    assert llm._saber_label_totals(
+        metrics, "saber:does_not_exist_total", "path") is None
+
+
+def test_collect_saber_never_raises(reset_saber_state):
+    """Timeout, HTTP 500, empty body, garbage body -> None (never a
+    raised exception, never a partial payload)."""
+    from collectors.llm import collect_saber_metrics
+
+    cases = [
+        TimeoutError("read timed out"),
+        urllib.error.HTTPError(
+            "http://127.0.0.1:8080/metrics", 500, "Internal Server Error",
+            {}, io.BytesIO(b"boom")),
+        b"",
+        b"\x00\x01\xff\xfe",
+    ]
+    for case in cases:
+        if isinstance(case, bytes):
+            fake = make_saber_server(case)
+        else:
+            def fake(url, timeout=None, _exc=case):
+                raise _exc
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=fake):
+            assert collect_saber_metrics("http://127.0.0.1:8080") is None
+
+
+def test_collect_saber_stale_hold_and_expiry(reset_saber_state):
+    """A failed scrape holds the last snapshot as stale for 15 s, then
+    drops to None."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080")["status"] == "up"
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=ConnectionRefusedError("down")):
+        held = collect_saber_metrics("http://127.0.0.1:8080")
+    assert held is not None
+    assert held["status"] == "stale"
+
+    clock.advance(20.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=ConnectionRefusedError("down")):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is None
+
+
+def test_collect_saber_stale_body_without_saber_series_holds(
+        reset_saber_state):
+    """A non-Saber body at the Saber URL within the stale window holds
+    the last good payload (the endpoint is up, just not Saber)."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080")["status"] == "up"
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(VLLM_METRICS_SAMPLE.encode())):
+        held = collect_saber_metrics("http://127.0.0.1:8080")
+    assert held is not None
+    assert held["status"] == "stale"
+
+
+def test_collect_saber_frozen_latency_keys_absent(reset_saber_state):
+    """Frozen-payload contract: the vLLM/llama latency and slot keys
+    are ABSENT for Saber on both a first and a second (rate-bearing)
+    scrape."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("app.time.monotonic", _FakeClock()), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        first = collect_saber_metrics("http://127.0.0.1:8080")
+    with patch("app.time.monotonic", _FakeClock(1001.0)), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        second = collect_saber_metrics("http://127.0.0.1:8080")
+
+    frozen = ("itl_ms", "ttft_seconds", "e2e_latency_seconds", "slots",
+             "free_slots", "total_slots", "prefix_cache_hit_pct",
+             "build_info", "model_path", "process", "stalled", "sleeping",
+             "prompt_last")
+    for payload in (first, second):
+        assert payload is not None
+        for key in frozen:
+            assert key not in payload
+        assert "uptime_s" not in payload.get("usage", {})
+
+
+def test_collect_saber_payload_json_serializable(reset_saber_state):
+    """The payload (first and second scrape) is JSON-serializable —
+    no bare NaN/Infinity, no non-serializable types."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("app.time.monotonic", _FakeClock()), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        first = collect_saber_metrics("http://127.0.0.1:8080")
+    with patch("app.time.monotonic", _FakeClock(1001.0)), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        second = collect_saber_metrics("http://127.0.0.1:8080")
+
+    json.dumps(first)
+    json.dumps(second)
+
+
+def test_collect_saber_absent_metrics_omitted_not_null(reset_saber_state):
+    """A lean body: absent metrics are omitted (never null), and no
+    value in the payload is None."""
+    from collectors.llm import collect_saber_metrics
+
+    body = (
+        'saber:num_requests_running{engine="0",model_name="M"} 2.0\n'
+        'saber:engine_clean{engine="0",model_name="M"} 1.0\n'
+    )
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    assert result["requests_processing"] == 2.0
+    assert result["engine_clean"] == 1
+    assert "kv_cache_usage_pct" not in result
+    assert "gen_tokens_total" not in result
+    assert "usage" not in result
+
+    def no_nulls(obj):
+        if isinstance(obj, dict):
+            for value in obj.values():
+                no_nulls(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                no_nulls(value)
+        else:
+            assert obj is not None
+
+    no_nulls(result)
+
+
+# ---------------------------------------------------------------------------
 # T8 — lifecycle + state-keying fixes
 # ---------------------------------------------------------------------------
 
