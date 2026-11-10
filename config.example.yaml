@@ -14,14 +14,19 @@
 # poll_interval: 1.0            # seconds; must be > 0
 
 # --- LLM backend --------------------------------------------------------
-# llama | vllm | litellm | strata
-# (auto-detect order: vLLM, LiteLLM, Strata, llama.cpp)
+# llama | vllm | litellm | strata | saber
+# (auto-detect order: vLLM, LiteLLM, Strata, Saber, llama.cpp)
 # llm_backend: litellm
 # llama_url: http://127.0.0.1:8080
 # vllm_url: http://127.0.0.1:5001
 # litellm_url: http://127.0.0.1:4000
 # litellm_token: sk-...         # Bearer header for require_auth_for_metrics_endpoint
 # strata_url: http://127.0.0.1:8080  # Strata inference engine (JSON /metrics)
+# saber_url: http://127.0.0.1:8080  # Saber inference engine (Prometheus
+#                                    # /metrics, `saber:` prefix); default
+#                                    # port collides with strata_url — pin
+#                                    # --llm-backend if both run on one host
+#                                    # (pass a remote URL otherwise)
 # llama_enabled: true           # false == --no-llama (the flag wins when passed)
 
 # --- Multiple LLM servers (optional) --------------------------------------
@@ -46,6 +51,9 @@
 #     url: http://127.0.0.1:4000
 #     token: sk-...
 #     primary: true
+#   - name: saber-1
+#     backend: saber
+#     url: http://192.168.1.30:8080
 
 # --- UI --------------------------------------------------------------------
 # System tab shown on page load: local (this host, the default) or

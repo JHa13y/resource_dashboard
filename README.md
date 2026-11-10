@@ -3,7 +3,7 @@
 A lightweight, real-time web dashboard for a machine (or a small fleet of them): CPU load,
 memory and swap, per-GPU utilization / memory / temperature / clock / power for **NVIDIA,
 AMD and JetPack** boards, and live throughput for local **LLM inference servers**
-(**llama.cpp, vLLM, LiteLLM, Strata**) — served by one small Flask app, updated over
+(**llama.cpp, vLLM, LiteLLM, Strata, Saber**) — served by one small Flask app, updated over
 Server-Sent Events, no database, no agent, no external services.
 
 **Why it exists:** the inference boxes in a homelab or research LAN each run a different
@@ -85,7 +85,7 @@ directory is auto-detected; `--config PATH` is explicit (and exits if the file i
 ```yaml
 port: 5001
 poll_interval: 1.0
-llm_backend: litellm              # auto | llama | vllm | litellm | strata
+llm_backend: litellm              # auto | llama | vllm | litellm | strata | saber
 litellm_url: http://127.0.0.1:4000
 litellm_token: sk-...             # or RD_LITELLM_TOKEN, which wins over everything
 default_view: local               # local | fleet
@@ -135,7 +135,7 @@ resource_dashboard/
 ├── collectors/
 │   ├── base.py               # BaseLLMCollector — shared per-target state + stale-hold
 │   ├── gpu.py                # NVIDIA / AMD / JetPack collectors + merge
-│   └── llm.py                # llama.cpp / vLLM / LiteLLM / Strata collectors
+│   └── llm.py                # llama.cpp / vLLM / LiteLLM / Strata / Saber collectors
 ├── templates/index.html      # dashboard UI (Chart.js, gauges, tabs)
 ├── static/chart.umd.min.js   # vendored Chart.js (MIT) — no CDN
 ├── tests/test_metrics.py     # unit tests for the collectors and settings

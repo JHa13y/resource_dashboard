@@ -81,7 +81,7 @@ Notes:
 ### Payload-shape history
 
 **Breaking change (already shipped):** the per-snapshot key `llama` was replaced by `llm`
-(with a `backend: "llama" | "vllm" | "litellm" | "strata"` discriminator), and
+(with a `backend: "llama" | "vllm" | "litellm" | "strata" | "saber"` discriminator), and
 `llama_enabled` by `llm_enabled`. The older output shape is gone.
 
 ## `/health`

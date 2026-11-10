@@ -1,9 +1,9 @@
 # LLM backends
 
 The dashboard auto-detects which inference backend is running. In `auto` mode it probes
-**vLLM → LiteLLM → Strata → llama.cpp**; if several answer, the first in that order wins
+**vLLM → LiteLLM → Strata → Saber → llama.cpp**; if several answer, the first in that order wins
 and a one-time log warning tells you how to pin the other. Pin explicitly with
-`--llm-backend {llama|vllm|litellm|strata}`.
+`--llm-backend {llama|vllm|litellm|strata|saber}`.
 
 A card shows **unreachable** when the URL is wrong, unroutable, or the server is down. If a
 scrape fails, the last data is held for up to **15 s** and shown as **stale**. `--no-llama`
@@ -79,3 +79,48 @@ Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
   `slots_state_mismatch` so a stuck slot is distinguishable from an idle engine.
 
 Strata is a separate project: [github.com/Niko1221/Strata](https://github.com/Niko1221/Strata).
+
+## Saber
+
+Detected when `/metrics` responds with Prometheus text-format series prefixed
+`saber:` — **by body content, never by port**: Saber's default
+`http://127.0.0.1:8080` collides with Strata's default port (and the same port
+can also serve a vLLM server), so only the series prefix decides which
+collector accepts the body.
+
+- Gen/prompt tokens/s from Prometheus counter deltas over the 0.5–15 s
+  window (absent on the first scrape and on a too-short gap); the last
+  good rate is held across longer gaps (e.g. right after an outage) so
+  the value never flashes `–`.
+- KV cache % = per-engine `(kv_blocks_total − kv_blocks_free) / kv_blocks_total`,
+  worst (max) rank wins.
+- Always present alongside: requests in flight (processing / waiting, max over
+  engines), context tokens held and reserved KV tokens (max over engines), the
+  cumulative counters (gen/prompt token totals, spec-decode draft/accepted token
+  totals, engine-summed) and the usage summary (total / gen tokens).
+- Decode / prefill step time (ms) and committed tokens/step are **windowed Δ/Δ
+  batch means, not lifetime averages** — omitted on an idle engine (no step
+  delta), the first scrape, and a too-short or too-long gap (never held: a
+  held step ratio would be fabricated data).
+- Spec-decode accept rate (lifetime) from the `spec_decode_num_*` counters, plus
+  the per-position acceptance decay list.
+- `engine_clean` is a warn badge: `0` (any engine dirty) flags the engine
+  without changing the card's status.
+- TTFT / ITL / E2E are **absent by design** — Saber exports no latency
+  histograms, so there is nothing to derive them from. That is not a bug; the
+  card says nothing rather than `–` for those fields.
+- No per-slot context bars (Saber exposes no per-slot data), and uptime is
+  unavailable (no start-time metric).
+- Diagnostics (`aborts_total`, `admission_refused_kv_total`,
+  `admission_refused_gdn_total`, `admission_refused_batch_total`,
+  `kv_lazy_preemptions_total`, `kv_lazy_recompute_tokens_total`) are emitted
+  only when non-zero.
+
+**TP>1 caveat:** when a model spans several tensor-parallel engines, counters
+are summed across engines, request-count and KV-length gauges take the max,
+`engine_clean` takes the min, and the KV % is computed per engine then maxed.
+These rules were **inferred from a single-engine probe and are not yet verified
+against a real multi-engine deployment**.
+
+Saber is a separate project:
+[github.com/GGZ14/saber-engine](https://github.com/GGZ14/saber-engine).

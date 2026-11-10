@@ -1,6 +1,6 @@
 """Shared state and helpers for LLM metric collectors.
 
-Every LLM collector (llama, vLLM, LiteLLM, Strata, upstream) maintains
+Every LLM collector (llama, vLLM, LiteLLM, Strata, Saber, upstream) maintains
 the same three pieces of per-target scrape state:
 
 * **last-good snapshot** – the most recent successful scrape result plus

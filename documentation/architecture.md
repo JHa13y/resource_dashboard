@@ -10,7 +10,8 @@
   dashboard works on an air-gapped LAN.
 - **Collection** — `collectors/gpu.py` exposes `collect_gpu_metrics()` and runs the NVIDIA /
   AMD / JetPack chains; `collectors/llm.py` exposes `collect_llama_metrics()`,
-  `collect_vllm_metrics()`, `collect_litellm_metrics()` and `collect_strata_metrics()`, all
+  `collect_vllm_metrics()`, `collect_litellm_metrics()`, `collect_strata_metrics()`
+  and `collect_saber_metrics()`, all
   sharing per-target state and stale-hold through `BaseLLMCollector` in
   `collectors/base.py`; `app.py` owns settings, the loops, the SSE transport and the fleet
   layer.

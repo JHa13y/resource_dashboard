@@ -1958,13 +1958,14 @@ _SABER_COUNTERS = (
      "saber:spec_decode_num_accepted_tokens_total"),
 )
 
-# C9-trimmed diagnostics (at most 2 sub-lines of card text): sub-line 1
-# is engine health (engine_clean),
-# sub-line 2 aborts / admission refusals / lazy preemptions. Each key
-# is emitted only when its contributing counter(s) are non-zero — a
-# permanent "aborts 0" reads as noise and the UI renders "–" for
-# absence. (refused_total / abort_paths / finish_reason_totals are
-# dropped per C9: no named UI consumer.)
+# C9-trimmed diagnostics (at most 2 sub-lines of card text): sub-line
+# (a) is window performance (step ratios, spec accept); sub-line (b)
+# is engine health (engine_clean) + aborts / admission refusals /
+# lazy preemptions. Each key is emitted only when its contributing
+# counter(s) are non-zero — a permanent "aborts 0" reads as noise and
+# the UI renders nothing for absence (array + join, no "–").
+# (refused_total / abort_paths / finish_reason_totals are dropped per
+# C9: no named UI consumer.)
 _SABER_DIAG_COUNTERS = (
     ("aborts_total",
      ("saber:sched_aborts_running_total",

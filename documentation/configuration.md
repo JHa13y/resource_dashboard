@@ -23,12 +23,13 @@ Copy [`config.example.yaml`](../config.example.yaml) to `config.yaml` to start.
 | `host` | str | `0.0.0.0` | Bind address. `0.0.0.0` exposes the dashboard to the network (see the security note in [deployment.md](deployment.md)). |
 | `port` | int | `5000` | Listen port. |
 | `poll_interval` | float | `1.0` | Seconds between collection cycles. Must be `> 0`. |
-| `llm_backend` | str | `auto` | `auto` \| `llama` \| `vllm` \| `litellm` \| `strata`. Auto-detect probes vLLM → LiteLLM → Strata → llama.cpp. |
+| `llm_backend` | str | `auto` | `auto` \| `llama` \| `vllm` \| `litellm` \| `strata` \| `saber`. Auto-detect probes vLLM → LiteLLM → Strata → Saber → llama.cpp. |
 | `llama_url` | str | `http://127.0.0.1:5001` | llama.cpp `llama-server` base URL. |
 | `vllm_url` | str | `http://127.0.0.1:5001` | vLLM base URL (`/metrics`). |
 | `litellm_url` | str | `http://127.0.0.1:4000` | LiteLLM proxy base URL. |
 | `litellm_token` | str | — | Bearer token for a proxy with `require_auth_for_metrics_endpoint`. |
 | `strata_url` | str | `http://127.0.0.1:8080` | Strata inference engine (JSON `/metrics`). |
+| `saber_url` | str | `http://127.0.0.1:8080` | Saber inference engine (Prometheus text `/metrics`, `saber:` prefix). The default port **collides with `strata_url`** — on one host only one of the two can answer on 8080; pin `--llm-backend` when both run there (pass a remote URL otherwise). |
 | `llama_enabled` | bool | `true` | `false` is equivalent to `--no-llama` (the CLI flag wins when passed). |
 | `llms` | list | — | Multiple inference targets. **Replaces** all single-backend keys above — see [Multiple LLM servers](#multiple-llm-servers-llms). |
 | `default_view` | str | `local` | System tab shown on load: `local` \| `fleet`. |
@@ -57,7 +58,8 @@ python app.py [options]
 | `--litellm-url URL` | LiteLLM proxy URL. |
 | `--litellm-token TOKEN` | Bearer token for the LiteLLM metrics endpoint (prefer `RD_LITELLM_TOKEN`). |
 | `--strata-url URL` | Strata engine URL. |
-| `--llm-backend {auto,llama,vllm,litellm,strata}` | Pin the backend, skip auto-detect. |
+| `--saber-url URL` | Saber engine URL (Prometheus text `/metrics`, `saber:` prefix; default port collides with Strata). |
+| `--llm-backend {auto,llama,vllm,litellm,strata,saber}` | Pin the backend, skip auto-detect. |
 | `--default-view {local,fleet}` | Tab shown on page load. |
 | `--no-llama` | Disable the LLM section entirely (no scraping, card hidden). |
 | `--upstream name=url` | Aggregate another dashboard; repeatable. Merged with `upstreams:` by name, CLI wins on duplicates. |
@@ -69,6 +71,7 @@ python app.py                                        # 0.0.0.0:5000, auto-detect
 python app.py --host 127.0.0.1 --port 8080           # local-only
 python app.py --vllm-url http://192.168.1.10:8000    # remote vLLM
 python app.py --llm-backend strata                   # pin backend, skip auto-detect
+python app.py --llm-backend saber                    # pin backend, skip auto-detect
 python app.py --poll-interval 2 --no-llama           # slower cycle, no LLM card
 python app.py --default-view fleet                   # open on the Fleet tab
 python app.py --upstream node-a=http://node-a.example.com:5001 \
@@ -84,7 +87,7 @@ down server cannot delay the others.
 ```yaml
 llms:
   - name: local           # [A-Za-z0-9._-], unique, max 64 chars
-    backend: strata       # llama | vllm | litellm | strata (no auto per target)
+    backend: strata       # llama | vllm | litellm | strata | saber (no auto per target)
     url: http://127.0.0.1:8080
   - name: gpu-1
     backend: vllm
@@ -94,12 +97,16 @@ llms:
     url: http://127.0.0.1:4000
     token: sk-...         # optional; Bearer header (litellm only)
     primary: true         # optional; at most one (default: first entry)
+  - name: saber-1
+    backend: saber
+    url: http://192.168.1.30:8080
 ```
 
 Rules:
 
 - `llms:` **replaces** the single-backend settings. Any legacy key (`llm_backend`,
-  `llama_url`, `vllm_url`, `litellm_url`, `litellm_token`, `strata_url`) present
+  `llama_url`, `vllm_url`, `litellm_url`, `litellm_token`, `strata_url`,
+  `saber_url`) present
   alongside `llms:` exits at startup with
   `llms: configured; drop the legacy LLM settings (…) or remove llms`. Without `llms:`
   the single-backend mode behaves exactly as before (one implicit target named
