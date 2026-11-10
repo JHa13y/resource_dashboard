@@ -6408,10 +6408,12 @@ def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed):
 
 def _saber_tp2_body(gen, prompt, dsteps, dus, committed, psteps, pus):
     """A synthetic TP=2 body (engine 0/1). Gauge families are the
-    replicated values below (max rule); work counters and windowed
-    counters are the (engine0, engine1) tuples (sum rule); the arena
-    gauges are rank0 (total 100, free 90 -> 10%) and rank1 (total 200,
-    free 20 -> 90%) so the hot-rank-wins rule is observable."""
+    values below (max rule; `kv_length_tokens` is distinct per engine,
+    1000/1200, so a `min` implementation cannot pass the max
+    assertions); work counters and windowed counters are the (engine0,
+    engine1) tuples (sum rule); the arena gauges are rank0 (total 100,
+    free 90 -> 10%) and rank1 (total 200, free 20 -> 90%) so the
+    hot-rank-wins rule is observable."""
     g0, g1 = gen
     p0, p1 = prompt
     ds0, ds1 = dsteps
@@ -6425,7 +6427,7 @@ def _saber_tp2_body(gen, prompt, dsteps, dus, committed, psteps, pus):
         f'saber:num_requests_waiting{{engine="0",model_name="M"}} 1.0\n'
         f'saber:num_requests_waiting{{engine="1",model_name="M"}} 1.0\n'
         f'saber:kv_length_tokens{{engine="0",model_name="M"}} 1000.0\n'
-        f'saber:kv_length_tokens{{engine="1",model_name="M"}} 1000.0\n'
+        f'saber:kv_length_tokens{{engine="1",model_name="M"}} 1200.0\n'
         f'saber:kv_reserved_tokens{{engine="0",model_name="M"}} 2000.0\n'
         f'saber:kv_reserved_tokens{{engine="1",model_name="M"}} 2000.0\n'
         f'saber:kv_max_reserved_tokens{{engine="0",model_name="M"}} 500.0\n'
@@ -6845,10 +6847,13 @@ def test_collect_saber_multi_engine(reset_saber_state):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
     assert result is not None
-    # Replicated gauges: max, not sum (3, not 6; 1000, not 2000).
+    # Replicated gauges: max, not sum (3, not 6).
     assert result["requests_processing"] == 3.0
     assert result["requests_waiting"] == 1.0
-    assert result["context_tokens_held"] == 1000
+    # kv_length_tokens is distinct per engine (1000/1200): max is
+    # 1200 — a min implementation would return 1000, a sum 2200.
+    assert result["context_tokens_held"] == 1200
+    # Replicated gauges: max, not sum (2000, not 4000; 500, not 1000).
     assert result["kv_reserved_tokens"] == 2000
     assert result["context_reservation_max"] == 500
     # Work counters: sum (150, not 100 or 50).
@@ -6932,6 +6937,58 @@ def test_collect_saber_never_raises(reset_saber_state):
         with patch("collectors.llm.urllib.request.urlopen",
                    side_effect=fake):
             assert collect_saber_metrics("http://127.0.0.1:8080") is None
+
+
+def test_collect_saber_unclosed_brace_body_returns_none(reset_saber_state):
+    """A half-written scrape line (a `{` with no closing `}`) makes the
+    parser's line.index('}') raise ValueError; the collector must
+    swallow it and return None (never-raise, constraint 2)."""
+    from collectors.llm import collect_saber_metrics
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(
+                   b'saber:num_requests_running{engine="0",model_name="Q\n')):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is None
+
+
+def test_collect_saber_truncated_line_after_valid_returns_none(
+        reset_saber_state):
+    """A valid saber line followed by a truncated line: the parse
+    failure is caught (no partial payload, no raised exception)."""
+    from collectors.llm import collect_saber_metrics
+
+    body = (
+        'saber:num_requests_running{engine="0",model_name="M"} 2.0\n'
+        'saber:kv_length_tokens{engine="0",model_name="Q\n'
+    )
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is None
+
+
+def test_collect_saber_malformed_body_holds_stale(reset_saber_state):
+    """The same malformed body while a good snapshot is held returns
+    the stale-held snapshot (status "stale"), proving the parse
+    failure routes through the stale hold rather than a bare None."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(SABER_METRICS_SAMPLE.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080")["status"] == "up"
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(
+                   b'saber:num_requests_running{engine="0",model_name="Q\n')):
+        held = collect_saber_metrics("http://127.0.0.1:8080")
+    assert held is not None
+    assert held["status"] == "stale"
+    # The held golden snapshot, not a partial or bare None.
+    assert held["model"] == "Qwen3.8"
+    assert held["requests_processing"] == 2.0
 
 
 def test_collect_saber_stale_hold_and_expiry(reset_saber_state):

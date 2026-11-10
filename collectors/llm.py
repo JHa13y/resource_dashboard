@@ -1986,12 +1986,6 @@ _SABER_DIAG_COUNTERS = (
 )
 
 
-def _saber_finite(val: float) -> float | None:
-    """val if math.isfinite(val), else None (C5: NaN/Inf never reach a
-    sum — _vllm_sum/_vllm_max are bare sum/max with no guard)."""
-    return val if math.isfinite(val) else None
-
-
 def _saber_series(entry: dict | None) -> dict[tuple, float]:
     """entry['series'] with non-finite values dropped; {} when absent."""
     if entry is None:
@@ -2121,7 +2115,11 @@ def collect_saber_metrics(
     except Exception:  # noqa: BLE001 – collector must never raise
         return _stale_or_none()
 
-    metrics = _parse_prometheus_labeled(body, _SABER_PREFIX)
+    try:
+        metrics = _parse_prometheus_labeled(body, _SABER_PREFIX)
+    except Exception:  # noqa: BLE001 – collector must never raise
+        return _stale_or_none()
+
     # C5: sanitize each parsed entry's series immediately after parse so
     # NaN/Inf never reach a sum (_vllm_sum/_vllm_max are bare sum/max
     # with no guard; the shared parser is left unchanged — R1).
