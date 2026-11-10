@@ -6315,18 +6315,9 @@ SABER_METRICS_SAMPLE = (
     'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="4"} 90.0\n'
     'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="5"} 62.0\n'
     'saber:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen3.8",position="6"} 37.0\n'
-    '# HELP saber:request_success_total Count of successfully processed requests.\n'
-    '# TYPE saber:request_success_total counter\n'
-    'saber:request_success_total{engine="0",finished_reason="stop",model_name="Qwen3.8"} 0.0\n'
-    'saber:request_success_total{engine="0",finished_reason="length",model_name="Qwen3.8"} 1.0\n'
-    'saber:request_success_total{engine="0",finished_reason="tool_calls",model_name="Qwen3.8"} 2.0\n'
-    'saber:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3.8"} 1.0\n'
     '# HELP saber:engine_clean Latched health flag (1 clean since boot, 0 after any fault).\n'
     '# TYPE saber:engine_clean gauge\n'
     'saber:engine_clean{engine="0",model_name="Qwen3.8"} 1.0\n'
-    '# HELP saber:sched_idle_steps_total Step-loop polls with nothing to run.\n'
-    '# TYPE saber:sched_idle_steps_total counter\n'
-    'saber:sched_idle_steps_total{engine="0",model_name="Qwen3.8"} 220396.0\n'
     '# HELP saber:sched_aborts_running_total Requests aborted while running.\n'
     '# TYPE saber:sched_aborts_running_total counter\n'
     'saber:sched_aborts_running_total{engine="0",model_name="Qwen3.8"} 1.0\n'
@@ -6362,7 +6353,6 @@ SABER_METRICS_SAMPLE = (
     'saber:kv_blocks_free{engine="0",model_name="Qwen3.8"} 16776.0\n'
     'saber:kv_reserved_tokens{engine="0",model_name="Qwen3.8"} 524288.0\n'
     'saber:kv_length_tokens{engine="0",model_name="Qwen3.8"} 177539.0\n'
-    'saber:kv_max_reserved_tokens{engine="0",model_name="Qwen3.8"} 262144.0\n'
     # Underscore (not colon) name: silently dropped by the prefix filter
     # (probe line 64; P3 — left dropped by design).
     'saber_fn126_downscaled_total{engine="0",model_name="Qwen3.8"} 0.0\n'
@@ -6430,8 +6420,6 @@ def _saber_tp2_body(gen, prompt, dsteps, dus, committed, psteps, pus):
         f'saber:kv_length_tokens{{engine="1",model_name="M"}} 1200.0\n'
         f'saber:kv_reserved_tokens{{engine="0",model_name="M"}} 2000.0\n'
         f'saber:kv_reserved_tokens{{engine="1",model_name="M"}} 2000.0\n'
-        f'saber:kv_max_reserved_tokens{{engine="0",model_name="M"}} 500.0\n'
-        f'saber:kv_max_reserved_tokens{{engine="1",model_name="M"}} 500.0\n'
         f'saber:generation_tokens_total{{engine="0",model_name="M"}} {g0}\n'
         f'saber:generation_tokens_total{{engine="1",model_name="M"}} {g1}\n'
         f'saber:prompt_tokens_total{{engine="0",model_name="M"}} {p0}\n'
@@ -6516,24 +6504,19 @@ def test_collect_saber_happy_path_golden_probe(reset_saber_state):
     assert result["requests_waiting"] == 0.0
     assert result["context_tokens_held"] == 177539
     assert result["kv_reserved_tokens"] == 524288
-    assert result["context_reservation_max"] == 262144
     assert result["engine_clean"] == 1
     # kv_cache_usage_pct: (55081 - 16776) / 55081 * 100 = 69.543... -> 69.5
     assert result["kv_cache_usage_pct"] == 69.5
     # Counters (engine-summed; exact-name lookup).
     assert result["gen_tokens_total"] == 1511.0
     assert result["prompt_tokens_total"] == 442550.0
-    # Summed over finished_reason exactly once (0 + 1 + 2 + 1).
-    assert result["requests_completed_total"] == 4.0
     # Spec-decode lifetime authority (C4/O7).
     assert result["spec_decode_draft_tokens_total"] == 4228.0
     assert result["spec_decode_accepted_tokens_total"] == 1388.0
     assert result["spec_accept_pct"] == 32.8  # 1388 / 4228 * 100
-    assert result["spec_draft_depth"] == 7
     # Per-position acceptance: per-position accepted / 604 drafts.
     assert result["spec_accept_by_pos_pct"] == [
         79.6, 57.5, 36.1, 25.3, 14.9, 10.3, 6.1]
-    assert result["idle_steps_total"] == 220396.0
     # Diagnostics: aborts_total = 1 + 0 + 0; the zero-valued
     # admission_refused_*/kv_lazy_* families are omitted (C9).
     assert result["aborts_total"] == 1.0
@@ -6560,11 +6543,11 @@ def test_collect_saber_golden_probe_key_set(reset_saber_state):
     assert set(result.keys()) == {
         "status", "model", "requests_processing", "requests_waiting",
         "context_tokens_held", "kv_reserved_tokens",
-        "context_reservation_max", "engine_clean", "kv_cache_usage_pct",
+        "engine_clean", "kv_cache_usage_pct",
         "gen_tokens_total", "prompt_tokens_total",
-        "requests_completed_total", "spec_decode_draft_tokens_total",
-        "spec_decode_accepted_tokens_total", "idle_steps_total",
-        "spec_accept_pct", "spec_accept_by_pos_pct", "spec_draft_depth",
+        "spec_decode_draft_tokens_total",
+        "spec_decode_accepted_tokens_total",
+        "spec_accept_pct", "spec_accept_by_pos_pct",
         "aborts_total", "usage",
     }
     assert set(result["usage"].keys()) == {"total_tokens", "gen_tokens"}
@@ -6853,14 +6836,11 @@ def test_collect_saber_multi_engine(reset_saber_state):
     # kv_length_tokens is distinct per engine (1000/1200): max is
     # 1200 — a min implementation would return 1000, a sum 2200.
     assert result["context_tokens_held"] == 1200
-    # Replicated gauges: max, not sum (2000, not 4000; 500, not 1000).
+    # Replicated gauges: max, not sum (2000, not 4000).
     assert result["kv_reserved_tokens"] == 2000
-    assert result["context_reservation_max"] == 500
     # Work counters: sum (150, not 100 or 50).
     assert result["gen_tokens_total"] == 150.0
     assert result["prompt_tokens_total"] == 1500.0
-    # request_success_total summed over finished_reason AND engine.
-    assert result["requests_completed_total"] == 4.0
     # engine_clean: min (one rank unclean -> 0).
     assert result["engine_clean"] == 0
     # usage: 1500 + 150 = 1650.

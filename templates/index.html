@@ -1667,8 +1667,10 @@ class LLMCard {
        NOT lifetime averages. */
     if (backend === 'saber') {
       const d = this.q('.llm-saber-details');
-      // Sub-line (a): window perf (windowed Δ/Δ; absent on an idle
-      // engine, the first scrape, or a too-short/too-long gap).
+      // Sub-line (a): window perf — the step values are windowed Δ/Δ
+      // (absent on an idle engine, the first scrape, or a
+      // too-short/too-long gap); `spec` is a LIFETIME ratio (C4/O7),
+      // not a windowed value.
       const a = [];
       if (m.decode_step_ms != null) a.push(`decode ${m.decode_step_ms}ms/step`);
       if (m.prefill_step_ms != null) a.push(`prefill ${m.prefill_step_ms}ms/step`);
@@ -1679,7 +1681,6 @@ class LLMCard {
       // rendered only when present / non-zero).
       const b = [];
       if (m.engine_clean === 0) b.push('⚠ engine');
-      if (m.idle_steps_total != null) b.push(`idle ${m.idle_steps_total}`);
       if (m.aborts_total != null) b.push(`aborts ${m.aborts_total}`);
       if (m.admission_refused_kv_total != null) b.push(`refused kv ${m.admission_refused_kv_total}`);
       if (m.admission_refused_gdn_total != null) b.push(`refused gdn ${m.admission_refused_gdn_total}`);

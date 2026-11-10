@@ -1944,7 +1944,6 @@ _SABER_GAUGES = (
     ("requests_waiting", "saber:num_requests_waiting", "max", 1),
     ("context_tokens_held", "saber:kv_length_tokens", "max", 0),
     ("kv_reserved_tokens", "saber:kv_reserved_tokens", "max", 0),
-    ("context_reservation_max", "saber:kv_max_reserved_tokens", "max", 0),
     ("engine_clean", "saber:engine_clean", "min", 0),
 )
 
@@ -1953,16 +1952,14 @@ _SABER_GAUGES = (
 _SABER_COUNTERS = (
     ("gen_tokens_total", "saber:generation_tokens_total"),
     ("prompt_tokens_total", "saber:prompt_tokens_total"),
-    ("requests_completed_total", "saber:request_success_total"),
     ("spec_decode_draft_tokens_total",
      "saber:spec_decode_num_draft_tokens_total"),
     ("spec_decode_accepted_tokens_total",
      "saber:spec_decode_num_accepted_tokens_total"),
-    ("idle_steps_total", "saber:sched_idle_steps_total"),
 )
 
 # C9-trimmed diagnostics (at most 2 sub-lines of card text): sub-line 1
-# is engine health + duty cycle (engine_clean, idle_steps_total),
+# is engine health (engine_clean),
 # sub-line 2 aborts / admission refusals / lazy preemptions. Each key
 # is emitted only when its contributing counter(s) are non-zero — a
 # permanent "aborts 0" reads as noise and the UI renders "–" for
@@ -2284,7 +2281,6 @@ def collect_saber_metrics(
         metrics, "saber:spec_decode_num_accepted_tokens_per_pos_total",
         "position")
     if per_pos is not None:
-        out["spec_draft_depth"] = len(per_pos)
         drafts = _vllm_sum(_vllm_get_entry(metrics,
             "saber:spec_decode_num_drafts_total"))
         if drafts is not None and drafts > 0:
