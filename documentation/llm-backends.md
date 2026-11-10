@@ -89,9 +89,14 @@ can also serve a vLLM server), so only the series prefix decides which
 collector accepts the body.
 
 - Gen/prompt tokens/s from Prometheus counter deltas over the 0.5–15 s
-  window (absent on the first scrape and on a too-short gap); the last
-  good rate is held across longer gaps (e.g. right after an outage) so
-  the value never flashes `–`.
+  window (absent on the first scrape and on a too-short gap). A
+  successful scrape more than 15 s after the previous one holds the
+  last in-window rate if one was computed — otherwise the key is
+  omitted (there is nothing to hold); a failed scrape holds the entire
+  last snapshot, rate included, as **stale** for up to 15 s. So once
+  a rate has been shown, neither a long gap nor an outage flashes it
+  back to `–`; the first scrape still shows `–` until a second
+  in-window scrape arrives.
 - KV cache % = per-engine `(kv_blocks_total − kv_blocks_free) / kv_blocks_total`,
   worst (max) rank wins.
 - Always present alongside: requests in flight (processing / waiting, max over
