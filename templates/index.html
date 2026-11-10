@@ -445,6 +445,10 @@
       <div class="llm-strata-details" style="display:none;margin-top:10px;font-size:0.85rem;color:#94a3b8;">
         <span class="d-ttft">TTFT –</span><span class="d-itl"> · ITL –</span><span class="d-e2e"> · E2E –</span><span class="d-reuse"> · KV reuse –</span><span class="d-engine"> · engine –</span>
       </div>
+      <div class="llm-saber-details" style="display:none;margin-top:10px;font-size:0.85rem;color:#94a3b8;">
+        <span class="saber-line-a" style="display:block;"></span>
+        <span class="saber-line-b" style="display:block;"></span>
+      </div>
       <div class="llama-slots llm-slots"></div>
       <div class="llama-slots-note llm-slots-note" style="display:none;">no slot data (server started with --no-slots?)</div>
       <div class="llama-slots-note llm-peak-ctx" style="display:none;"></div>
@@ -1443,6 +1447,7 @@ class LLMCard {
       this.q('.llm-vllm-details').style.display = 'none';
       this.q('.llm-litellm-details').style.display = 'none';
       this.q('.llm-strata-details').style.display = 'none';
+      this.q('.llm-saber-details').style.display = 'none';
       this.q('.llm-usage').style.display = 'none';
       this.q('.llm-proc').style.display = 'none';
       this.updateSlots([]);
@@ -1462,11 +1467,15 @@ class LLMCard {
     const backend = m.backend || 'llama';
     this.q('.llm-backend').textContent = backend === 'vllm' ? '· vLLM'
       : backend === 'litellm' ? '· LiteLLM'
-      : backend === 'strata' ? '· Strata' : '· llama.cpp';
+      : backend === 'strata' ? '· Strata'
+      : backend === 'saber' ? '· Saber'
+      : backend === 'llama' ? '· llama.cpp'
+      : `· ${backend}`;
 
     this.q('.llm-vllm-details').style.display = backend === 'vllm' ? '' : 'none';
     this.q('.llm-litellm-details').style.display = backend === 'litellm' ? '' : 'none';
     this.q('.llm-strata-details').style.display = backend === 'strata' ? '' : 'none';
+    this.q('.llm-saber-details').style.display = backend === 'saber' ? '' : 'none';
 
     /* Status ("stale" = last data held after a failed scrape;
        "loading" = /health answered 503, model still loading — llama only) */
@@ -1544,6 +1553,18 @@ class LLMCard {
       ctxEl.textContent = reusePct != null ? `${reusePct}%` : '–';
       ctxEl.style.color = reusePct != null ? colorFor(reusePct) : '';
       ctxLabelEl.textContent = 'KV reuse %';
+    } else if (backend === 'saber') {
+      // Saber: the KV arena usage % (per-engine (total − free)/total,
+      // worst rank) replaces context high-water. There is no token-based
+      // context % (the KV block size is not exposed). The prompt rate is
+      // a windowed Δ/Δ counter delta (0.5–15 s window), not a
+      // last-5-requests aggregate.
+      this.q('.llm-prompt-label').textContent = 'Prompt tokens/s';
+      busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_waiting ?? 0}`;
+      const kvPct = m.kv_cache_usage_pct;
+      ctxEl.textContent = kvPct != null ? `${kvPct}%` : '–';
+      ctxEl.style.color = kvPct != null ? colorFor(kvPct) : '';
+      ctxLabelEl.textContent = 'KV cache %';
     } else {
       // LiteLLM: provider-side prompt-cache % replaces context high-water
       this.q('.llm-prompt-label').textContent = 'Prompt tokens/s';
@@ -1638,6 +1659,34 @@ class LLMCard {
       if (m.config && m.config.version) parts.push(`engine ${m.config.version}`);
       if (m.config && m.config.context) parts.push(`${fmtTok(m.config.context)} ctx`);
       d.querySelector('.d-engine').textContent = parts.length ? ` · ${parts.join(' · ')}` : '';
+    }
+
+    /* Saber sub-lines (2 sub-lines, C9). Absent = nothing (never '–');
+       no TTFT/ITL/E2E (absent by design — no histograms); the step
+       values are windowed Δ/Δ batch means over the 0.5–15 s window,
+       NOT lifetime averages. */
+    if (backend === 'saber') {
+      const d = this.q('.llm-saber-details');
+      // Sub-line (a): window perf (windowed Δ/Δ; absent on an idle
+      // engine, the first scrape, or a too-short/too-long gap).
+      const a = [];
+      if (m.decode_step_ms != null) a.push(`decode ${m.decode_step_ms}ms/step`);
+      if (m.prefill_step_ms != null) a.push(`prefill ${m.prefill_step_ms}ms/step`);
+      if (m.committed_tokens_per_step != null) a.push(`${m.committed_tokens_per_step} tok/step`);
+      if (m.spec_accept_pct != null) a.push(`spec ${m.spec_accept_pct}%`);
+      d.querySelector('.saber-line-a').textContent = a.join(' · ');
+      // Sub-line (b): engine health + conditional diagnostics (each
+      // rendered only when present / non-zero).
+      const b = [];
+      if (m.engine_clean === 0) b.push('⚠ engine');
+      if (m.idle_steps_total != null) b.push(`idle ${m.idle_steps_total}`);
+      if (m.aborts_total != null) b.push(`aborts ${m.aborts_total}`);
+      if (m.admission_refused_kv_total != null) b.push(`refused kv ${m.admission_refused_kv_total}`);
+      if (m.admission_refused_gdn_total != null) b.push(`refused gdn ${m.admission_refused_gdn_total}`);
+      if (m.admission_refused_batch_total != null) b.push(`refused batch ${m.admission_refused_batch_total}`);
+      if (m.kv_lazy_preemptions_total != null) b.push(`preempt ${m.kv_lazy_preemptions_total}`);
+      if (m.kv_lazy_recompute_tokens_total != null) b.push(`recompute ${m.kv_lazy_recompute_tokens_total} tok`);
+      d.querySelector('.saber-line-b').textContent = b.join(' · ');
     }
 
     /* Usage summary line (per card; hidden when the backend has none) */

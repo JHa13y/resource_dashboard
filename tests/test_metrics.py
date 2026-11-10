@@ -7348,6 +7348,87 @@ def test_config_llm_backend_saber_accepted_and_invalid_lists_saber(
 
 
 # ---------------------------------------------------------------------------
+# S3 — saber UI structural tests (templates/index.html)
+#
+# This repo has no JS test harness and CI is Python-only (zero tests
+# reference index.html). C6 (unknown-backend badge fallback) and C7
+# (explicit saber ctx-gauge branch) are therefore verified with
+# STRUCTURAL tests over the raw template text: we read
+# templates/index.html, slice out the relevant regions, and assert the
+# required shapes. These are STRUCTURAL, not behavioral — they check
+# that the code is shaped so the bug cannot occur, not that it runs
+# correctly in a browser. (A throwaway local node check in
+# docs/evidence/ additionally evaluates the badge fallback and gauge
+# branch selection behaviorally; it is not part of CI.)
+# ---------------------------------------------------------------------------
+
+def _read_index_html() -> str:
+    from pathlib import Path
+    return (Path(__file__).resolve().parent.parent
+            / "templates" / "index.html").read_text()
+
+
+def test_saber_ctx_gauge_branch_precedes_litellm_default():
+    """C7 (structural): the ctx-gauge chain has an explicit
+    `backend === 'saber'` branch that precedes the terminal `else`
+    (LiteLLM's `Prompt cache % (provider)`), so a saber card never
+    reaches the default path and never renders `–` under the
+    prompt-cache label. The saber branch sets the `KV cache %` label."""
+    html = _read_index_html()
+    start = html.index(
+        "if (backend === 'llama') {\n      // The prompt rate counts cached")
+    litellm_label = "ctxLabelEl.textContent = 'Prompt cache % (provider)';"
+    end = html.index(litellm_label) + len(litellm_label)
+    chain = html[start:end]
+    saber_idx = chain.index("backend === 'saber'")
+    litellm_idx = chain.index("Prompt cache % (provider)")
+    assert saber_idx < litellm_idx, (
+        "C7: the explicit saber branch must precede the LiteLLM default")
+    saber_branch = chain[saber_idx:litellm_idx]
+    assert "ctxLabelEl.textContent = 'KV cache %'" in saber_branch, (
+        "C7: the saber branch must set the 'KV cache %' label")
+
+
+def test_saber_badge_unknown_backend_not_llama_cpp():
+    """C6 (structural): the backend badge's terminal fallback is derived
+    from the backend string (`` `· ${backend}` ``) and `'· llama.cpp'`
+    is reserved for the actual `'llama'` backend — so an unrecognized
+    backend (e.g. an older aggregator reading a newer saber peer) no
+    longer renders as `· llama.cpp`. A `'· Saber'` branch exists."""
+    html = _read_index_html()
+    start = html.index(
+        "this.q('.llm-backend').textContent = backend === 'vllm'")
+    end = html.index(";", start)
+    badge = html[start:end]
+    assert badge.rstrip().endswith("`· ${backend}`"), (
+        "C6: the badge's terminal fallback must be `· ${backend}`, "
+        "not a hard-coded '· llama.cpp'")
+    assert "backend === 'llama' ? '· llama.cpp'" in badge, (
+        "C6: '· llama.cpp' must be reserved for the actual 'llama' backend")
+    assert "backend === 'saber' ? '· Saber'" in badge, (
+        "C6: a '· Saber' branch must exist")
+
+
+def test_saber_block_has_no_ttft_itl_e2e():
+    """The `.llm-saber-details` block is a NEW block (sibling to, not a
+    reuse of, `.llm-vllm-details`/`.llm-strata-details`) and contains
+    no TTFT/ITL/E2E element — those keys are absent by design for saber
+    (no histograms) and a `d-ttft`/`d-itl`/`d-e2e` element would invite
+    a maintainer to populate them."""
+    html = _read_index_html()
+    start = html.index('<div class="llm-saber-details"')
+    # The block has no nested <div> (its two sub-lines are block-level
+    # spans), so it ends at the first </div> after the start.
+    end = html.index("</div>", start)
+    block = html[start:end]
+    for token in ("d-ttft", "d-itl", "d-e2e", "TTFT", "ITL", "E2E"):
+        assert token not in block, (
+            f"saber block must not contain {token!r} (absent by design)")
+    assert 'class="llm-vllm-details"' not in block
+    assert 'class="llm-strata-details"' not in block
+
+
+# ---------------------------------------------------------------------------
 # T8 — lifecycle + state-keying fixes
 # ---------------------------------------------------------------------------
 
@@ -7641,12 +7722,14 @@ def test_apply_settings_starts_collector(monkeypatch):
     fresh = MetricsCollector(poll_interval=99.0)  # built-in default (to detect override)
     monkeypatch.setattr(app_mod, "collector", fresh)
     try:
-        app_mod.apply_settings(_t9_settings(poll_interval=0.5,
-                                          llama_url="http://127.0.0.1:5001"))
+        s = _t9_settings(poll_interval=0.5,
+                        llama_url="http://127.0.0.1:5001")
+        app_mod.apply_settings(s)
         time.sleep(0.3)  # give the thread a moment to start
         assert fresh.is_alive(), "apply_settings should start the collector"
         assert fresh.poll_interval == 0.5, "poll_interval should be the resolved setting"
         assert fresh.llama_url == "http://127.0.0.1:5001", "llama_url should be the resolved setting"
+        assert fresh.saber_url == s["saber_url"], "saber_url should be the resolved setting"
     finally:
         fresh.stop()
         fresh.join(timeout=2)
