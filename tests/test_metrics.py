@@ -4941,8 +4941,8 @@ def test_load_config_invalid_value_exits(tmp_path):
 def _ns(**kw):
     base = dict(host=None, port=None, poll_interval=None, llama_url=None,
                 vllm_url=None, litellm_url=None, litellm_token=None,
-                strata_url=None, llm_backend=None, default_view=None,
-                no_llama=False, upstream=[])
+                strata_url=None, saber_url=None, llm_backend=None,
+                default_view=None, no_llama=False, upstream=[])
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -7116,6 +7116,238 @@ def test_collect_saber_absent_metrics_omitted_not_null(reset_saber_state):
 
 
 # ---------------------------------------------------------------------------
+# S2 — app.py wiring: CLI, config, auto-detect chain, multi-target state
+# ---------------------------------------------------------------------------
+
+def test_collect_llm_pinned_saber_skips_others():
+    """--llm-backend saber: only the Saber engine is scraped, even if
+    the others are reachable."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="saber",
+                                 saber_url="http://s:8080")
+    with patch("collectors.llm.collect_vllm_metrics") as fake_vllm, \
+         patch("collectors.llm.collect_litellm_metrics") as fake_litellm, \
+         patch("collectors.llm.collect_strata_metrics") as fake_strata, \
+         patch("collectors.llm.collect_llama_metrics") as fake_llama, \
+         patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up"}) as fake_saber:
+        data = collector._collect_llm()
+    assert data["backend"] == "saber"
+    fake_saber.assert_called_once_with("http://s:8080",
+                                      state_key="primary")
+    fake_vllm.assert_not_called()
+    fake_litellm.assert_not_called()
+    fake_strata.assert_not_called()
+    fake_llama.assert_not_called()
+
+
+def test_collect_llm_auto_prefers_strata_over_saber(reset_saber_state):
+    """auto order (C1): Strata is probed before Saber, so when both
+    answer Strata wins and Saber is never scraped."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto")
+    with patch("collectors.llm.collect_vllm_metrics", return_value=None), \
+         patch("collectors.llm.collect_litellm_metrics", return_value=None), \
+         patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up"}), \
+         patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up"}) as fake_saber, \
+         patch("collectors.llm.collect_llama_metrics") as fake_llama:
+        data = collector._collect_llm()
+    assert data == {"status": "up", "backend": "strata"}
+    fake_saber.assert_not_called()
+    fake_llama.assert_not_called()
+
+
+def test_collect_llm_auto_saber_when_only_saber_up(reset_saber_state):
+    """auto order: vLLM/LiteLLM/Strata down, only Saber up -> Saber
+    (llama also down)."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto")
+    with patch("collectors.llm.collect_vllm_metrics", return_value=None), \
+         patch("collectors.llm.collect_litellm_metrics", return_value=None), \
+         patch("collectors.llm.collect_strata_metrics", return_value=None), \
+         patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up"}), \
+         patch("collectors.llm.collect_llama_metrics",
+               return_value=None):
+        data = collector._collect_llm()
+    assert data == {"status": "up", "backend": "saber"}
+
+
+def test_collect_llm_auto_saber_beats_llama(reset_saber_state):
+    """auto order (C1): Saber is probed before llama.cpp, so when both
+    are up (and the higher backends are down) Saber wins."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto")
+    with patch("collectors.llm.collect_vllm_metrics", return_value=None), \
+         patch("collectors.llm.collect_litellm_metrics", return_value=None), \
+         patch("collectors.llm.collect_strata_metrics", return_value=None), \
+         patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up"}), \
+         patch("collectors.llm.collect_llama_metrics",
+               return_value={"status": "up"}) as fake_llama:
+        data = collector._collect_llm()
+    assert data == {"status": "up", "backend": "saber"}
+    fake_llama.assert_not_called()
+
+
+def test_collect_saber_url_serving_vllm_body_falls_through(reset_saber_state):
+    """Identification is by body, not port: a Saber URL that serves a
+    vLLM body yields no Saber match, so the auto chain falls through
+    to llama.cpp."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto")
+    collector.saber_url = "http://127.0.0.1:8080"
+
+    calls: list = []
+
+    def fake_urlopen(url, timeout=None):
+        calls.append(str(url))
+        # The "Saber" endpoint actually serves a vLLM body.
+        if str(url).endswith("/metrics"):
+            return _http_response(VLLM_METRICS_SAMPLE.encode())
+        raise ConnectionRefusedError(f"no route for {url}")
+
+    with patch("collectors.llm.collect_vllm_metrics", return_value=None), \
+         patch("collectors.llm.collect_litellm_metrics", return_value=None), \
+         patch("collectors.llm.collect_strata_metrics", return_value=None), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=fake_urlopen), \
+         patch("collectors.llm.collect_llama_metrics",
+               return_value={"status": "up"}):
+        data = collector._collect_llm()
+
+    # The Saber branch was reached (its /metrics was scraped)...
+    assert any("8080" in c and c.endswith("/metrics") for c in calls)
+    # ...but the vLLM body did not match Saber, so the chain fell
+    # through to llama.cpp (not "saber").
+    assert data == {"status": "up", "backend": "llama"}
+
+
+def test_collect_llm_auto_saber_tie_warning_logged_once(
+        reset_saber_state, caplog):
+    """auto mode: the Saber tie warning is logged exactly once and
+    names the llama fallback (C2: 'pin --llm-backend llama')."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto")
+    with patch("collectors.llm.collect_vllm_metrics", return_value=None), \
+         patch("collectors.llm.collect_litellm_metrics", return_value=None), \
+         patch("collectors.llm.collect_strata_metrics", return_value=None), \
+         patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up"}):
+        with caplog.at_level(logging.WARNING, logger="app"):
+            first = collector._collect_llm()
+            second = collector._collect_llm()
+
+    assert first["backend"] == "saber"
+    assert second["backend"] == "saber"
+    warn_msgs = [r.getMessage() for r in caplog.records
+                 if r.levelno == logging.WARNING
+                 and "using Saber" in r.getMessage()]
+    assert len(warn_msgs) == 1
+    assert "--llm-backend llama" in warn_msgs[0]
+    assert "pin --llm-backend strata" not in warn_msgs[0]
+
+
+def test_config_saber_url_roundtrip_and_precedence(tmp_path):
+    """llm_backend: saber + saber_url round-trip; CLI beats config;
+    built-in default when neither provides a value."""
+    from app import load_config, resolve_settings
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llm_backend: saber\n"
+        "saber_url: http://192.0.2.10:8080\n"
+    )
+    cfg = load_config(str(p))
+    settings = resolve_settings(_ns(), cfg)
+    assert settings["llm_backend"] == "saber"
+    assert settings["saber_url"] == "http://192.0.2.10:8080"
+
+    # CLI beats config
+    settings_cli = resolve_settings(
+        _ns(saber_url="http://127.0.0.1:9999"), cfg)
+    assert settings_cli["saber_url"] == "http://127.0.0.1:9999"
+
+    # built-in default when neither provides a value
+    assert resolve_settings(_ns(), {})["saber_url"] == "http://127.0.0.1:8080"
+
+
+def test_multi_saber_state_keyed_per_target(reset_saber_state):
+    """Two same-type (saber) targets keep independent rate windows and
+    stale holds, keyed by target name."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(gen=1000, prompt=10000, dsteps=100,
+                              dus=2000, psteps=10, pus=500, committed=100)
+    body_b = _saber_rate_body(gen=2000, prompt=20000, dsteps=200,
+                              dus=4000, psteps=20, pus=1000,
+                              committed=200)
+
+    def router(body_map: dict):
+        def fake_urlopen(url, timeout=None):
+            u = str(url)
+            if not u.endswith("/metrics"):
+                raise ConnectionRefusedError(f"no route for {u}")
+            for hostport, body in body_map.items():
+                if hostport in u:
+                    return _http_response(body.encode())
+            raise ConnectionRefusedError(f"no route for {u}")
+        return fake_urlopen
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=router({"h1": body_a, "h2": body_b})):
+        a1 = collect_saber_metrics("http://h1:8080", state_key="saber-a")
+        b1 = collect_saber_metrics("http://h2:8080", state_key="saber-b")
+    assert "gen_tokens_per_s" not in a1  # first scrape per key
+    assert "gen_tokens_per_s" not in b1
+
+    clock.advance(2.0)
+    body_a2 = _saber_rate_body(gen=1200, prompt=10000, dsteps=100,
+                               dus=2000, psteps=10, pus=500, committed=100)
+    body_b2 = _saber_rate_body(gen=2400, prompt=20000, dsteps=200,
+                               dus=4000, psteps=20, pus=1000,
+                               committed=200)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=router({"h1": body_a2, "h2": body_b2})):
+        a2 = collect_saber_metrics("http://h1:8080", state_key="saber-a")
+        b2 = collect_saber_metrics("http://h2:8080", state_key="saber-b")
+    # a: (1200 - 1000) / 2 s = 100 t/s ; b: (2400 - 2000) / 2 s = 200 t/s
+    assert a2["gen_tokens_per_s"] == 100.0
+    assert b2["gen_tokens_per_s"] == 200.0
+
+
+def test_config_llm_backend_saber_accepted_and_invalid_lists_saber(
+        tmp_path, caplog):
+    """llm_backend: saber is a valid config value; an invalid value
+    still fails, and the error message now lists saber."""
+    from app import load_config
+
+    p = tmp_path / "ok.yaml"
+    p.write_text("llm_backend: saber\n")
+    assert load_config(str(p))["llm_backend"] == "saber"
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("llm_backend: quantum\n")
+    with caplog.at_level(logging.ERROR, logger="app"), \
+         pytest.raises(SystemExit):
+        load_config(str(bad))
+    err_msgs = [r.getMessage() for r in caplog.records
+               if r.levelno == logging.ERROR]
+    assert any("must be one of" in m and "saber" in m for m in err_msgs)
+
+
+# ---------------------------------------------------------------------------
 # T8 — lifecycle + state-keying fixes
 # ---------------------------------------------------------------------------
 
@@ -7387,6 +7619,7 @@ def _t9_settings(**overrides):
         "litellm_url": "http://127.0.0.1:4000",
         "litellm_token": None,
         "strata_url": "http://127.0.0.1:8080",
+        "saber_url": "http://127.0.0.1:8080",
         "llm_backend": "auto",
         "default_view": "local",
         "llama_enabled": False,

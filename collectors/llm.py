@@ -2115,6 +2115,7 @@ def collect_saber_metrics(
     except Exception:  # noqa: BLE001 – collector must never raise
         return _stale_or_none()
 
+    # _parse_prometheus_labeled can raise ValueError on an unclosed `}` (brace_end = line.index("}")) despite its "Never raises" docstring, so this wrap is load-bearing; the identical gap in the vLLM/LiteLLM/strata collectors is deliberately deferred (R1, owner).
     try:
         metrics = _parse_prometheus_labeled(body, _SABER_PREFIX)
     except Exception:  # noqa: BLE001 – collector must never raise

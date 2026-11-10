@@ -35,6 +35,7 @@ from collectors.gpu import collect_gpu_metrics
 from collectors.llm import (
     DEFAULT_LITELLM_URL,
     DEFAULT_LLAMA_URL,
+    DEFAULT_SABER_URL,
     DEFAULT_STRATA_URL,
     DEFAULT_VLLM_URL,
     _UPSTREAM_BACKOFF_CAP_S,
@@ -69,22 +70,23 @@ _CONFIG_DEFAULTS = {
     "litellm_url": DEFAULT_LITELLM_URL,
     "litellm_token": None,
     "strata_url": DEFAULT_STRATA_URL,
+    "saber_url": DEFAULT_SABER_URL,
     "default_view": "local",
     "llms": None,
 }
-_CONFIG_BACKENDS = ("auto", "llama", "vllm", "litellm", "strata")
+_CONFIG_BACKENDS = ("auto", "llama", "vllm", "litellm", "strata", "saber")
 _CONFIG_VIEWS = ("local", "fleet")
 
 # Backend set for named multi-LLM targets (no auto: auto is probe-chain
 # sugar for the implicit single "primary" target only).
-_CONFIG_TARGET_BACKENDS = ("llama", "vllm", "litellm", "strata")
+_CONFIG_TARGET_BACKENDS = ("llama", "vllm", "litellm", "strata", "saber")
 _LLM_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}$")
 
 # Legacy single-backend settings keys; `llms` conflicts with any of them
 # (checked by RAW presence — config key present / CLI arg not None — not
 # via pick(), which cannot distinguish unset from defaulted).
 _LLM_LEGACY_KEYS = ("llm_backend", "llama_url", "vllm_url", "litellm_url",
-                    "litellm_token", "strata_url")
+                    "litellm_token", "strata_url", "saber_url")
 
 
 class LLMTarget(NamedTuple):
@@ -330,7 +332,8 @@ def resolve_settings(args: argparse.Namespace,
         url_map = {"llama": pick("llama_url", args.llama_url),
                    "vllm": pick("vllm_url", args.vllm_url),
                    "litellm": pick("litellm_url", args.litellm_url),
-                   "strata": pick("strata_url", args.strata_url)}
+                   "strata": pick("strata_url", args.strata_url),
+                   "saber": pick("saber_url", args.saber_url)}
         targets = [LLMTarget("primary", backend, url_map.get(backend),
                              pick_token("litellm_token", args.litellm_token))]
 
@@ -343,6 +346,7 @@ def resolve_settings(args: argparse.Namespace,
         "litellm_url": pick("litellm_url", args.litellm_url),
         "litellm_token": pick_token("litellm_token", args.litellm_token),
         "strata_url": pick("strata_url", args.strata_url),
+        "saber_url": pick("saber_url", args.saber_url),
         "llm_backend": pick("llm_backend", args.llm_backend),
         "default_view": pick("default_view", args.default_view),
         "llama_enabled": llama_enabled,
@@ -517,6 +521,7 @@ class MetricsCollector(threading.Thread):
         litellm_url: str = DEFAULT_LITELLM_URL,
         litellm_token: str | None = None,
         strata_url: str = DEFAULT_STRATA_URL,
+        saber_url: str = DEFAULT_SABER_URL,
         llm_targets: list[LLMTarget] | None = None,
     ) -> None:
         super().__init__(daemon=True)
@@ -528,6 +533,7 @@ class MetricsCollector(threading.Thread):
         self.litellm_url = litellm_url
         self.litellm_token = litellm_token
         self.strata_url = strata_url
+        self.saber_url = saber_url
         # Multi-LLM: ordered LLMTarget list; None = implicit single
         # "primary" target built from the legacy per-type attributes
         # above (rebuilt per tick, so __main__'s attribute writes and an
@@ -757,7 +763,8 @@ class MetricsCollector(threading.Thread):
         if targets is None:
             url = {"llama": self.llama_url, "vllm": self.vllm_url,
                    "litellm": self.litellm_url,
-                   "strata": self.strata_url}.get(self.llm_backend)
+                   "strata": self.strata_url,
+                   "saber": self.saber_url}.get(self.llm_backend)
             targets = [LLMTarget("primary", self.llm_backend, url,
                                  self.litellm_token)]
         return list(targets)
@@ -790,6 +797,11 @@ class MetricsCollector(threading.Thread):
                                           state_key=target.name)
             if data is not None:
                 data["backend"] = "strata"
+        elif target.backend == "saber":
+            data = llm.collect_saber_metrics(target.url,
+                                          state_key=target.name)
+            if data is not None:
+                data["backend"] = "saber"
         else:
             data = None
         if data is None:
@@ -921,7 +933,7 @@ class MetricsCollector(threading.Thread):
         (re-evaluated every cycle; used for the implicit "auto" target).
 
         auto semantics: try vLLM first, then the LiteLLM proxy, then
-        Strata, fall through to llama.cpp. The per-collector 15 s stale-hold IS the
+        Strata, then Saber, fall through to llama.cpp. The per-collector 15 s stale-hold IS the
         hysteresis: a <15 s blip keeps the current backend flagged
         stale; a real outage falls through to the next backend, and
         recovery flips back on the next cycle. A pinned backend skips
@@ -971,6 +983,19 @@ class MetricsCollector(threading.Thread):
                         "is also reachable and you want it instead, pin "
                         "--llm-backend llama (logged once).",
                         self.strata_url)
+                return data
+        if self.llm_backend in ("auto", "saber"):
+            data = llm.collect_saber_metrics(self.saber_url,
+                                          state_key=state_key)
+            if data is not None:
+                data["backend"] = "saber"
+                if self.llm_backend == "auto" and not llm._saber_tie_warned:
+                    llm._saber_tie_warned = True
+                    log.warning(
+                        "LLM auto mode: using Saber at %s. If llama.cpp "
+                        "is also reachable and you want it instead, pin "
+                        "--llm-backend llama (logged once).",
+                        self.saber_url)
                 return data
         if self.llm_backend in ("auto", "llama"):
             data = llm.collect_llama_metrics(self.llama_url,
@@ -1239,13 +1264,22 @@ def _build_parser() -> argparse.ArgumentParser:
                              "The default http://127.0.0.1:8080 works when the dashboard and "
                              "Strata run on the same host; pass a remote URL otherwise, "
                              "e.g. http://<strata-host>:8080")
+    parser.add_argument("--saber-url", default=None,
+                        help="Base URL of a Saber inference engine "
+                             "(expects a Prometheus text-format /metrics with the "
+                             "`saber:` metric prefix). The default "
+                             "http://127.0.0.1:8080 collides with Strata's "
+                             "default, so pin --llm-backend when both run on "
+                             "one host; pass a remote URL otherwise, e.g. "
+                             "http://<saber-host>:8080")
     parser.add_argument("--llm-backend", default=None,
                         choices=["auto", "llama", "vllm", "litellm",
-                                 "strata"],
+                                 "strata", "saber"],
                         help="LLM backend selection (default: auto). "
                              "auto tries vLLM first, then the LiteLLM proxy, "
-                             "then Strata, then llama.cpp; pin to 'llama', "
-                             "'vllm', 'litellm' or 'strata' to skip the others.")
+                             "then Strata, then Saber, then llama.cpp; pin to "
+                             "'llama', 'vllm', 'litellm', 'strata' or 'saber' "
+                             "to skip the others.")
     parser.add_argument("--default-view", default=None,
                         choices=["local", "fleet"],
                         help="System tab shown on page load (default: local). "
@@ -1281,6 +1315,7 @@ def apply_settings(settings: dict[str, Any]) -> None:
     collector.litellm_url = settings["litellm_url"]
     collector.litellm_token = settings["litellm_token"]
     collector.strata_url = settings["strata_url"]
+    collector.saber_url = settings["saber_url"]
     collector.llm_backend = settings["llm_backend"]
     # Multi-LLM: atomic rebind of the target list (single attribute
     # assignment; the scrape loop snapshots it per tick). The legacy
