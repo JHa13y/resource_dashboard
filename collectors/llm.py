@@ -800,6 +800,15 @@ _VLLM_STALE_MAX_AGE_S = 15.0
 # instead of omitting it, so the UI never flashes "–" on recovery.
 _RATE_MAX_GAP_S = 15.0
 
+# LiteLLM-only rate window (seconds). LiteLLM increments its token
+# counters once per request at completion, so a 1 s scrape delta is a
+# burst of thousands of tok/s followed by zeros; the rate divides over
+# the last 60 s of a continuous run instead, and the window must
+# exceed a typical request duration. _RATE_MAX_GAP_S (15 s) still
+# decides *continuity*; this window only decides how far back inside a
+# continuous run the rate looks.
+_LITELLM_RATE_WINDOW_S = 60.0
+
 _VLLM_STALE_MAX_AGE_S = 15.0
 _vllm_collector = BaseLLMCollector(_VLLM_STALE_MAX_AGE_S)
 # Backward-compatible aliases (tests reference these names directly).
@@ -1407,32 +1416,69 @@ def collect_litellm_metrics(
     # last computed rate is held instead of omitted, so the UI never
     # flashes "–" on recovery.
     rate_ok = prev is not None and 0.5 <= elapsed <= _RATE_MAX_GAP_S
+
+    # 60 s window of (ts, counters) samples, newest last. A gap >
+    # _RATE_MAX_GAP_S is a discontinuity: the carried window is
+    # discarded and reseeded from the current scrape.
+    if prev is None or elapsed > _RATE_MAX_GAP_S:
+        win: list[dict[str, Any]] = []
+    else:
+        win = list(prev.get("win") or [])
+    win.append({"ts": now, "gen": gen_total, "prompt": prompt_total,
+                "bm": gen_by_model or None})
+    while len(win) > 1 and now - win[0]["ts"] > _LITELLM_RATE_WINDOW_S:
+        win.pop(0)
+
     if rate_ok:
         gen_rate: float | None = None
         prompt_rate: float | None = None
-        if gen_total is not None and prev.get("gen") is not None:
-            if gen_total < prev["gen"]:
-                gen_rate = 0.0  # counter reset
-            else:
-                gen_rate = round(
-                    max(0.0, gen_total - prev["gen"]) / elapsed, 1)
-        if prompt_total is not None and prev.get("prompt") is not None:
-            if prompt_total < prev["prompt"]:
-                prompt_rate = 0.0  # counter reset
-            else:
-                prompt_rate = round(
-                    max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)
-        prev_by_model = prev.get("gen_by_model") or {}
+        reset = False
+        # base = oldest in-window sample carrying the field; a missing
+        # baseline (new model, counter absent) or a span < 0.5 s omits
+        # the key instead of emitting 0.0.
+        if gen_total is not None:
+            base = next((s for s in win if s.get("gen") is not None), None)
+            if base is not None:
+                span = now - base["ts"]
+                if span >= 0.5:
+                    if gen_total < base["gen"]:
+                        gen_rate = 0.0  # counter reset
+                        reset = True
+                    else:
+                        gen_rate = round(
+                            (gen_total - base["gen"]) / span, 1)
+        if prompt_total is not None:
+            base = next((s for s in win
+                        if s.get("prompt") is not None), None)
+            if base is not None:
+                span = now - base["ts"]
+                if span >= 0.5:
+                    if prompt_total < base["prompt"]:
+                        prompt_rate = 0.0  # counter reset
+                        reset = True
+                    else:
+                        prompt_rate = round(
+                            (prompt_total - base["prompt"]) / span, 1)
         per_model_rates: dict[str, float] = {}
         for name, total in gen_by_model.items():
-            p = prev_by_model.get(name)
-            if p is None:
+            base = next((s for s in win
+                        if s.get("bm") and name in s["bm"]), None)
+            if base is None:
                 continue  # new model: no baseline yet
-            if total < p:
+            span = now - base["ts"]
+            if span < 0.5:
+                continue
+            if total < base["bm"][name]:
                 per_model_rates[name] = 0.0  # counter reset
+                reset = True
             else:
                 per_model_rates[name] = round(
-                    max(0.0, total - p) / elapsed, 1)
+                    (total - base["bm"][name]) / span, 1)
+        if reset:
+            # A reset clears the window so the next scrape divides from
+            # the post-reset sample instead of being pinned at zero by
+            # the pre-reset baseline.
+            win = [win[-1]]
         last_rate: dict[str, Any] = {
             "gen": gen_rate, "prompt": prompt_rate,
             "per_model": per_model_rates or None,
@@ -1526,6 +1572,7 @@ def collect_litellm_metrics(
         new_prev["gen_by_model"] = gen_by_model
     if last_rate is not None:
         new_prev["last_rate"] = last_rate
+    new_prev["win"] = win
     _litellm_collector.set_prev(state_key, new_prev)
 
     _litellm_collector.record_good(state_key, out)

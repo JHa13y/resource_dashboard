@@ -3788,6 +3788,17 @@ def make_litellm_server(body: bytes, calls: list | None = None):
     return fake_urlopen
 
 
+def _litellm_gen_body(m1: float, m2: float = 345.0) -> str:
+    """LiteLLM body with chosen gen counter values (all else fixed)."""
+    return LITELLM_METRICS_SAMPLE.replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12000.0',
+        f'litellm_output_tokens_metric_total{{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"}} {m1}',
+    ).replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m2",requested_model="llama-3.1-8b"} 345.0',
+        f'litellm_output_tokens_metric_total{{api_provider="openai",model_id="m2",requested_model="llama-3.1-8b"}} {m2}',
+    )
+
+
 def test_collect_litellm_happy_path():
     from collectors.llm import collect_litellm_metrics
 
@@ -4023,6 +4034,306 @@ def test_collect_litellm_rate_hold_after_long_gap():
 
     assert third["gen_tokens_per_s"] == 125.0  # held, not omitted
     assert third["gen_tokens_per_s_by_model"]["llama-3.1-8b"] == 125.0
+
+
+def test_collect_litellm_rate_smooths_completion_burst():
+    """A completion burst (1040 gen tokens landing in one 1 s scrape,
+    as LiteLLM's per-request-at-completion counters produce) is
+    smoothed over the 60 s window: the rate decays 1040.0 → 0.0, no
+    sample exceeds the burst, and every sample after the burst is
+    non-null (no more zeros)."""
+    from collectors.llm import collect_litellm_metrics
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(_litellm_gen_body(12000.0).encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        # t+1: one request completes with 1040 gen tokens in this scrape.
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(_litellm_gen_body(13040.0).encode())):
+            burst = collect_litellm_metrics("http://127.0.0.1:9997")
+        # Window is still 1 s wide: the full delta.
+        assert burst["gen_tokens_per_s"] == 1040.0
+        # 60 idle 1 s scrapes (t+2 .. t+61): the burst decays over the
+        # widening window; at t+61 the burst sample is trimmed out.
+        rates = [burst["gen_tokens_per_s"]]
+        for _ in range(60):
+            clock.advance(1.0)
+            with patch("collectors.llm.urllib.request.urlopen",
+                       side_effect=make_litellm_server(_litellm_gen_body(13040.0).encode())):
+                r = collect_litellm_metrics("http://127.0.0.1:9997")
+            rates.append(r.get("gen_tokens_per_s"))
+
+    assert rates[0] == 1040.0
+    assert rates[-1] == 0.0  # t+61: burst trimmed out of the window
+    assert max(rates) == 1040.0  # no sample exceeds the burst
+    assert all(r is not None for r in rates[1:])  # no more zeros
+
+
+def test_collect_litellm_rate_window_cap_60s():
+    """The window caps at 60 s: at t=62 the rate divides over the 60 s
+    span (base = the t=2 sample), not the full 62 s run (33.9) and not
+    the 1 s pairwise delta (100.0) — proving the left trim."""
+    from collectors.llm import collect_litellm_metrics
+
+    # 1 s cadence keeps the run continuous (gaps <= 15 s); counter
+    # growth lands at t=30 (+1000), t=61 (+1000) and t=62 (+100).
+    def body_for(t: int) -> str:
+        if t >= 62:
+            m1 = 12100.0
+        elif t >= 61:
+            m1 = 12000.0
+        elif t >= 30:
+            m1 = 11000.0
+        else:
+            m1 = 10000.0
+        return _litellm_gen_body(m1)
+
+    clock = _FakeClock()
+    results: dict[int, float] = {}
+    with patch("app.time.monotonic", clock):
+        for t in range(63):
+            if t:
+                clock.advance(1.0)
+            with patch("collectors.llm.urllib.request.urlopen",
+                       side_effect=make_litellm_server(body_for(t).encode())):
+                r = collect_litellm_metrics("http://127.0.0.1:9997")
+            if t in (30, 61, 62):
+                results[t] = r["gen_tokens_per_s"]
+
+    # t=30: base t=0, +1000 over 30 s
+    assert results[30] == 33.3
+    # t=61: t=0 trimmed (61 s > 60 s cap), base t=1, +2000 over 60 s
+    assert results[61] == 33.3
+    # t=62: t=0 and t=1 trimmed, base t=2, +2100 over 60 s
+    assert results[62] == 35.0
+
+
+def test_collect_litellm_prompt_rate_smoothed():
+    """A 45289-token prompt burst (one request completing in one
+    scrape) reads the full delta at t+1 and 754.8 once the 60 s
+    window is full."""
+    from collectors.llm import collect_litellm_metrics
+
+    burst = LITELLM_METRICS_SAMPLE.replace(
+        'litellm_input_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 98765.0',
+        'litellm_input_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 144054.0',
+    )
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(LITELLM_METRICS_SAMPLE.encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(burst.encode())):
+            second = collect_litellm_metrics("http://127.0.0.1:9997")
+        # Window 1 s wide: the full burst delta.
+        assert second["prompt_tokens_per_s"] == 45289.0
+        # 59 idle 1 s scrapes (t+2 .. t+60): at t+60 the window is
+        # 60 s wide (full).
+        full = None
+        for _ in range(59):
+            clock.advance(1.0)
+            with patch("collectors.llm.urllib.request.urlopen",
+                       side_effect=make_litellm_server(burst.encode())):
+                r = collect_litellm_metrics("http://127.0.0.1:9997")
+            full = r.get("prompt_tokens_per_s")
+        assert full == 754.8  # 45289 / 60
+
+
+def test_collect_litellm_windowed_rate_counter_reset_clears_window():
+    """A counter reset mid-window clamps the rate to 0.0 and clears
+    the window: the next scrape divides from the post-reset sample
+    (200.0), not from the pre-reset baseline (which would read 0.0)."""
+    from collectors.llm import collect_litellm_metrics
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(_litellm_gen_body(10000.0).encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(_litellm_gen_body(11040.0).encode())):
+            burst = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert burst["gen_tokens_per_s"] == 1040.0
+        # t+2: the counter resets (m1 11040 → 5.0).
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(_litellm_gen_body(5.0).encode())):
+            reset = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert reset["gen_tokens_per_s"] == 0.0
+        # t+3: +200 over the post-reset sample.
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(_litellm_gen_body(205.0).encode())):
+            after = collect_litellm_metrics("http://127.0.0.1:9997")
+        # Window cleared: (205+345) - (5+345) = 200 tok / 1 s. Without
+        # the clear, the t=0 baseline (10000+345) would pin this to 0.0.
+        assert after["gen_tokens_per_s"] == 200.0
+
+
+def test_collect_litellm_windowed_rate_first_scrape_omits():
+    """First scrape: no baseline anywhere in the window → the rate
+    keys are omitted, not 0.0."""
+    from collectors.llm import collect_litellm_metrics
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(LITELLM_METRICS_SAMPLE.encode())):
+        result = collect_litellm_metrics("http://127.0.0.1:9997")
+
+    assert result is not None
+    assert "gen_tokens_per_s" not in result
+    assert "prompt_tokens_per_s" not in result
+    assert "gen_tokens_per_s_by_model" not in result
+
+
+def test_collect_litellm_windowed_rate_missing_counter_omits_key():
+    """When the prompt counter is absent from every window sample, the
+    prompt rate key is omitted (not 0.0) while gen still computes."""
+    from collectors.llm import collect_litellm_metrics
+
+    no_prompt = "\n".join(
+        line for line in LITELLM_METRICS_SAMPLE.splitlines()
+        if "litellm_input_tokens_metric_total" not in line
+    )
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(no_prompt.encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        clock.advance(2.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(no_prompt.encode())):
+            second = collect_litellm_metrics("http://127.0.0.1:9997")
+
+    assert "prompt_tokens_per_s" not in second
+    assert "prompt_tokens_total" not in second
+    assert second["gen_tokens_per_s"] == 0.0  # gen present: 0 delta / 2 s
+
+
+def test_collect_litellm_per_model_windowed_rate():
+    """Per-model rates follow the same 60 s windowed decay as the
+    aggregate (burst at t+1, idle to t+61) and keep summing to it."""
+    from collectors.llm import collect_litellm_metrics
+
+    base = _two_model_body()  # m1 12000, m2 345
+    burst = base.replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12000.0',
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12800.0',
+    ).replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m2",requested_model="gpt-4o-mini"} 345.0',
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m2",requested_model="gpt-4o-mini"} 585.0',
+    )
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(base.encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(burst.encode())):
+            b = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert b["gen_tokens_per_s"] == 1040.0  # 800 + 240
+        assert b["gen_tokens_per_s_by_model"] == {"llama-3.1-8b": 800.0,
+                                                 "gpt-4o-mini": 240.0}
+        # 59 idle 1 s scrapes (t+2 .. t+60): at t+60 the window is
+        # 60 s wide (full).
+        full = None
+        for _ in range(59):
+            clock.advance(1.0)
+            with patch("collectors.llm.urllib.request.urlopen",
+                       side_effect=make_litellm_server(burst.encode())):
+                full = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert full["gen_tokens_per_s"] == 17.3  # 1040 / 60
+        assert full["gen_tokens_per_s_by_model"] == {"llama-3.1-8b": 13.3,
+                                                     "gpt-4o-mini": 4.0}
+        assert (sum(full["gen_tokens_per_s_by_model"].values())
+                == full["gen_tokens_per_s"])
+        # t+61: burst trimmed out → all zero.
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(burst.encode())):
+            zero = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert zero["gen_tokens_per_s"] == 0.0
+        assert zero["gen_tokens_per_s_by_model"] == {"llama-3.1-8b": 0.0,
+                                                    "gpt-4o-mini": 0.0}
+
+
+def test_collect_litellm_long_gap_reseeds_window_and_holds_rate():
+    """A >15 s gap holds the last rate (t+21) and reseeds the window:
+    the next 1 s scrape (t+22) divides over the 1 s span (100.0), not
+    from the pre-outage baseline (which would read 15.9)."""
+    from collectors.llm import collect_litellm_metrics
+
+    b250 = LITELLM_METRICS_SAMPLE.replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12000.0',
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12250.0',
+    )
+    b350 = b250.replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12250.0',
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12350.0',
+    )
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(LITELLM_METRICS_SAMPLE.encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(b250.encode())):
+            second = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert second["gen_tokens_per_s"] == 250.0  # 250 tok / 1 s
+        # 20 s outage, then recovery.
+        clock.advance(20.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(b250.encode())):
+            held = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert held["gen_tokens_per_s"] == 250.0  # held, not omitted
+        # Next 1 s scrape: the window was reseeded at the recovery
+        # scrape.
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(b350.encode())):
+            third = collect_litellm_metrics("http://127.0.0.1:9997")
+    # (12350+345) - (12250+345) = 100 tok / 1 s. Without the reseed the
+    # t=0 baseline (12000+345) would give 350 / 22 s = 15.9.
+    assert third["gen_tokens_per_s"] == 100.0
+    assert third["gen_tokens_per_s_by_model"]["llama-3.1-8b"] == 100.0
+
+
+def test_collect_litellm_cached_tokens_not_added_to_prompt_rate():
+    """The cached-tokens counter is a SUBSET of the prompt total: the
+    prompt rate divides over the input counter alone, so a growing
+    cached counter (9876.5 → 9976.5) must not inflate the rate
+    (1000.0, not 1100.0)."""
+    from collectors.llm import collect_litellm_metrics
+
+    body = LITELLM_METRICS_SAMPLE.replace(
+        'litellm_input_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 98765.0',
+        'litellm_input_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 99765.0',
+    ).replace(
+        'litellm_input_cached_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 9876.5',
+        'litellm_input_cached_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 9976.5',
+    )
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(LITELLM_METRICS_SAMPLE.encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")
+        clock.advance(1.0)
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(body.encode())):
+            second = collect_litellm_metrics("http://127.0.0.1:9997")
+
+    # 99765 - 98765 = 1000 tok / 1 s — the +100 cached delta is a
+    # subset of the prompt total and never added on top.
+    assert second["prompt_tokens_per_s"] == 1000.0
+    # The cached counter still feeds the lifetime cache-hit ratio only.
+    assert second["prefix_cache_hit_pct"] == round(100.0 * 9976.5 / 99765.0, 1)
 
 
 def test_collect_litellm_bearer_token_sent():
