@@ -61,7 +61,10 @@ Notes:
 
 - **`llms`** — one entry per configured target, primary first, `status` ∈ `up` / `stale` /
   `down`. Unreachable targets are present as `{name, backend, status: "down"}` placeholders,
-  never missing.
+  never missing. `count_in_fleet_total` appears **only when false** (absent = counted,
+  so version skew is safe in both directions); fleet consumers (strip, chart, total)
+  omit those entries — a system whose targets are all excluded sums to a null gap,
+  not a zero.
 - **`llm`** — the **primary target's entry** (or `null` when it is unreachable). It is *not*
   an aggregate; fleet consumers sum `llms`.
 - **`systems`** — the local entry first, then one per upstream. The local entry's

@@ -98,6 +98,7 @@ llms:
     url: http://127.0.0.1:4000
     token: sk-...         # optional; Bearer header (litellm only)
     primary: true         # optional; at most one (default: first entry)
+    count_in_fleet_total: false  # optional; default true (see below)
   - name: saber-1
     backend: saber
     url: http://192.168.1.30:8080
@@ -113,14 +114,24 @@ Rules:
   the single-backend mode behaves exactly as before (one implicit target named
   `primary`, auto-detect allowed).
 - Validation is **strict**: bad names, unknown/missing backends, empty URLs, duplicate
-  names, or two `primary:` entries exit with an error (unlike `upstreams:`, which warns
+  names, two `primary:` entries, or a non-boolean `count_in_fleet_total` exit with an error
+  (unlike `upstreams:`, which warns
   and skips).
+- `count_in_fleet_total` (default `true`): when `false`, the target is excluded from the
+  fleet aggregation — the fleet strip's `Gen tok/s` column, its system's line in the
+  Fleet tokens/s chart, and the chart's `Total` — while its own card, trend chart,
+  `/api/metrics` entry, the `llm` legacy alias, per-model rates, and `usage` are
+  unchanged. The payload carries the key **only when false** (absent = counted), so
+  older peers/clients treat the target as counted; a system whose targets are all
+  excluded shows `–` in the strip and a gap (not a zero) in the chart. Use it for a
+  proxy that fronts the other targets (its tokens would otherwise count twice).
 - Payload: `/api/metrics` gains an `llms` array (primary first), each entry with `name`,
   `backend`, `status` (`up`/`stale`/`down`) plus the backend fields. Unreachable targets
   appear as `{name, backend, status: "down"}` placeholders, never missing. The legacy
   `llm` key is the **primary target's entry** (or `null`), not an aggregate.
-- Fleet aggregation sums each system's `llms` entries (`up` + `stale`) for the tokens/s
-  strip and chart, so a system draws one line regardless of how many servers it hosts.
+- Fleet aggregation sums each system's `llms` entries (`up` + `stale`, omitting any
+  `count_in_fleet_total: false`) for the tokens/s strip and chart, so a system draws
+  one line regardless of how many servers it hosts.
 - Per-target histories reset independently when a target's backend changes (auto mode
   only; `llms:` targets are pinned).
 - **Process attribution**: the `process` field (RSS/CPU of the `llama-server` process) is

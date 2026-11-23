@@ -518,6 +518,40 @@ def test_fleet_projection_local_llms_carry_name():
                                  "backend"}
 
 
+def test_fleet_projection_local_carries_count_flag_only_when_excluded():
+    """W2: the slim local projection carries `count_in_fleet_total`
+    ONLY when false. A counted entry must keep the exact slim key set
+    (the UI keys its buffers by name; an unconditional key would break
+    the exact-key-set contract and make default payloads non-
+    byte-identical)."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1)
+    collector.llama_enabled = True
+    collector._llm_latest = [
+        {"name": "primary", "status": "up", "backend": "strata",
+         "gen_tokens_per_s": 100.0},
+        {"name": "excluded", "status": "up", "backend": "litellm",
+         "gen_tokens_per_s": 50.0, "count_in_fleet_total": False},
+    ]
+    with patch("collectors.gpu.collect_gpu_metrics", return_value=[]), \
+         patch("app.collect_swap_metrics", return_value=None), \
+         patch("app.collect_host_health_metrics",
+               return_value={"psi_mem_avg10": None, "d_state_procs": 0}):
+        snapshot = collector._collect()
+    local = snapshot["systems"][0]
+    lm = local["metrics"]
+    by_name = {e["name"]: e for e in lm["llms"]}
+    # Excluded: the flag is present and false.
+    assert by_name["excluded"]["count_in_fleet_total"] is False
+    # Counted: the key is ABSENT (absent == counted on the wire).
+    assert "count_in_fleet_total" not in by_name["primary"]
+    # The counted entry keeps the exact slim key set (backward compat).
+    assert set(by_name["primary"].keys()) == {"status", "name",
+                                             "gen_tokens_per_s",
+                                             "backend"}
+
+
 def test_fleet_projection_peer_full():
     """T5: a peer system's systems[].metrics is a full projection
     sufficient for the detail tab (cpu, memory, gpus, llms, llm_enabled,
@@ -6676,6 +6710,75 @@ def test_llms_config_validation_errors(tmp_path):
             load_config(str(p))
 
 
+def test_llms_config_count_in_fleet_total_defaults_true(tmp_path):
+    """W2: absent `count_in_fleet_total` resolves to True (absent ==
+    counted; positive polarity is the version-skew-safe default)."""
+    from app import load_config, resolve_settings
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: a\n"
+        "    backend: strata\n"
+        "    url: http://127.0.2.10:8080\n"
+    )
+    settings = resolve_settings(_ns(), load_config(str(p)))
+    assert settings["llm_targets"][0].count_in_fleet_total is True
+
+
+def test_llms_config_count_in_fleet_total_invalid_type_exits(tmp_path):
+    """W2: a non-boolean `count_in_fleet_total` exits (mirrors the
+    `primary` boolean validation)."""
+    from app import load_config
+
+    p = tmp_path / "bad.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: a\n"
+        "    backend: strata\n"
+        "    url: http://127.0.2.10:8080\n"
+        "    count_in_fleet_total: excluded\n"  # a string, not a bool
+    )
+    with pytest.raises(SystemExit):
+        load_config(str(p))
+
+
+def test_llms_config_count_in_fleet_total_roundtrip(tmp_path):
+    """W2: `count_in_fleet_total: false` round-trips config -> settings
+    -> LLMTarget; other entries keep the default True."""
+    from app import load_config, resolve_settings
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: proxy\n"
+        "    backend: litellm\n"
+        "    url: http://127.0.2.10:4000\n"
+        "    count_in_fleet_total: false\n"
+        "  - name: engine-a\n"
+        "    backend: strata\n"
+        "    url: http://127.0.2.10:8080\n"
+    )
+    settings = resolve_settings(_ns(), load_config(str(p)))
+    by_name = {t.name: t for t in settings["llm_targets"]}
+    assert by_name["proxy"].count_in_fleet_total is False
+    assert by_name["engine-a"].count_in_fleet_total is True
+
+
+def test_llm_target_count_in_fleet_total_default_preserves_legacy_positions():
+    """W2: the 5th LLMTarget field is defaulted, so the positional
+    3-arg and 4-arg constructions (used by existing tests and the
+    legacy single-target path) still compile and default to True."""
+    from app import LLMTarget
+
+    t3 = LLMTarget("a", "strata", "http://127.0.2.10:8080")
+    assert t3.count_in_fleet_total is True
+    t4 = LLMTarget("a", "strata", "http://127.0.2.10:8080", None)
+    assert t4.count_in_fleet_total is True
+    t5 = LLMTarget("a", "strata", "http://127.0.2.10:8080", None, False)
+    assert t5.count_in_fleet_total is False
+
+
 def test_upstream_sanitizer_forwards_llms():
     from collectors.llm import collect_upstream_metrics
 
@@ -6699,6 +6802,39 @@ def test_upstream_sanitizer_forwards_llms():
         assert len(m["llms"]) == 2
         assert m["llms"][1]["name"] == "second"
         assert "systems" not in m
+    finally:
+        pass  # state cleared in-place
+
+
+def test_fleet_projection_peer_preserves_count_flag():
+    """W2: a peer's `count_in_fleet_total: false` survives the upstream
+    sanitizer (llms[] passes through wholesale; `_PEER_PROJECTION_KEYS`
+    filters top-level keys only), so the fleet strip/chart on the
+    aggregating dashboard see the flag."""
+    from collectors.llm import collect_upstream_metrics
+
+    llm._upstream_last_good.clear()
+    try:
+        payload = {
+            "timestamp": 1.0, "cpu": 5.0, "memory": {}, "gpus": [],
+            "llm_enabled": True,
+            "llms": [
+                {"name": "primary", "backend": "strata", "status": "up",
+                 "gen_tokens_per_s": 100.0},
+                {"name": "excluded", "backend": "litellm", "status": "up",
+                 "gen_tokens_per_s": 50.0,
+                 "count_in_fleet_total": False},
+            ],
+            "systems": [{"name": "nested"}],
+        }
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_llama_server(
+                       {"/api/metrics": json.dumps(payload).encode()})):
+            out = collect_upstream_metrics("http://127.0.0.1:9996", "mock")
+        m = out["metrics"]
+        by_name = {e["name"]: e for e in m["llms"]}
+        assert by_name["excluded"]["count_in_fleet_total"] is False
+        assert "count_in_fleet_total" not in by_name["primary"]
     finally:
         pass  # state cleared in-place
 
@@ -6751,6 +6887,60 @@ def test_llama_process_dropped_for_remote_url():
                return_value={"status": "up", "process": {"rss_gb": 3.0}}):
         entry = collector._collect_one(collector.llm_targets[0])
     assert "process" not in entry
+
+
+def test_collector_entry_omits_count_key_when_counted():
+    """W2: a counted target (default True) emits NO
+    `count_in_fleet_total` key on the success path (absent == counted;
+    default payloads stay byte-identical)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1)
+    target = LLMTarget("counted", "strata", "http://127.0.2.10:8080")
+    with patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up",
+                            "gen_tokens_per_s": 10.0}):
+        entry = collector._collect_one(target)
+    assert entry["name"] == "counted"
+    assert entry["status"] == "up"
+    assert "count_in_fleet_total" not in entry
+
+
+def test_collector_entry_marks_excluded_engine():
+    """W2: an excluded target (count_in_fleet_total=False) carries
+    `count_in_fleet_total: false` on the success path, beside
+    `name` — the fleet strip/chart omit it; its own card stays."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1)
+    target = LLMTarget("excluded", "litellm", "http://127.0.2.10:4000",
+                       None, False)
+    with patch("collectors.llm.collect_litellm_metrics",
+               return_value={"status": "up",
+                            "gen_tokens_per_s": 10.0}):
+        entry = collector._collect_one(target)
+    assert entry["name"] == "excluded"
+    assert entry["status"] == "up"
+    assert entry["count_in_fleet_total"] is False
+
+
+def test_collector_down_placeholder_carries_count_flag():
+    """W2: the down placeholder carries the flag too, so names/flags
+    stay stable in the UI while a target is down (excluded: key
+    present and false; counted: key absent)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1)
+    excluded = LLMTarget("excluded", "strata", "http://127.0.2.10:8080",
+                        None, False)
+    counted = LLMTarget("counted", "strata", "http://127.0.2.10:8081")
+    with patch("collectors.llm.collect_strata_metrics", return_value=None):
+        down_excluded = collector._collect_one(excluded)
+        down_counted = collector._collect_one(counted)
+    assert down_excluded["status"] == "down"
+    assert down_excluded["count_in_fleet_total"] is False
+    assert down_counted["status"] == "down"
+    assert "count_in_fleet_total" not in down_counted
 
 
 # ---------------------------------------------------------------------------
@@ -8154,6 +8344,70 @@ def test_saber_block_has_no_ttft_itl_e2e():
             f"saber block must not contain {token!r} (absent by design)")
     assert 'class="llm-vllm-details"' not in block
     assert 'class="llm-strata-details"' not in block
+
+
+# ---------------------------------------------------------------------------
+# W2 — count_in_fleet_total structural guards (templates/index.html)
+# ---------------------------------------------------------------------------
+# STRUCTURAL, not behavioural: this repo has no JS test harness and CI
+# is Python-only, so these textually assert the exclusion filter is in
+# the right places (both sum sites) and NOT in the card buffer path
+# (filtering the buffer would blank the excluded engine's own card and
+# trend chart). They catch a regression that removes/misplaces the
+# filter; they do not execute the JS.
+
+def test_w2_fleet_strip_filters_excluded_engines_structural():
+    """W2 (STRUCTURAL): `updateFleetStrip` must filter out
+    `count_in_fleet_total === false` entries BEFORE summing
+    `gen_tokens_per_s` — the strip's per-system Gen tok/s column.
+    An all-excluded system then falls through to the existing
+    `gens.length ? … : null` branch (renders –, not a false zero)."""
+    html = _read_index_html()
+    start = html.index("function updateFleetStrip(")
+    end = html.index("let fleetChart", start)
+    body = html[start:end]
+    filter_idx = body.index(
+        ".filter(e => e.count_in_fleet_total !== false)")
+    map_idx = body.index(".map(e => e.gen_tokens_per_s)")
+    assert filter_idx < map_idx, (
+        "W2: the exclusion filter must precede the gen sum in the "
+        "fleet strip")
+
+
+def test_w2_fleet_chart_filters_excluded_engines_structural():
+    """W2 (STRUCTURAL): `systemSumSeries` must filter out targets with
+    `counted === false` BEFORE mapping to the per-target series — the
+    Fleet tokens/s chart line + Total. An all-excluded system yields an
+    empty series (a null gap in the chart, not a false zero)."""
+    html = _read_index_html()
+    start = html.index("function systemSumSeries(")
+    end = html.index("function systemLabels(", start)
+    body = html[start:end]
+    filter_idx = body.index(".filter(t => t.counted !== false)")
+    map_idx = body.index(".map(t => t.hist[key])")
+    assert filter_idx < map_idx, (
+        "W2: the exclusion filter must precede the series map in "
+        "systemSumSeries")
+
+
+def test_w2_card_buffer_path_not_filtered_structural():
+    """W2 (STRUCTURAL): `updateSystemEntry` (the per-target history
+    buffer path shared by the card and its trend chart) must READ the
+    flag (t.counted = …) but must NOT filter the buffer on it —
+    exclusion happens at sum time only; filtering the buffer would
+    blank the excluded engine's own chart."""
+    html = _read_index_html()
+    start = html.index("function updateSystemEntry(")
+    end = html.index("function gapTick(", start)
+    body = html[start:end]
+    assert "t.counted = entry.count_in_fleet_total !== false;" in body, (
+        "W2: updateSystemEntry must record t.counted per scrape")
+    for line in body.splitlines():
+        if ".filter(" in line:
+            assert "count_in_fleet_total" not in line \
+                    and "counted" not in line, (
+                f"W2: the card buffer path must not filter on the "
+                f"exclusion flag: {line.strip()!r}")
 
 
 # ---------------------------------------------------------------------------

@@ -103,6 +103,10 @@ class LLMTarget(NamedTuple):
     backend: str
     url: str | None
     token: str | None = None
+    # W2: exclude this target from the fleet tokens/s total (strip +
+    # chart line + chart Total) while keeping its own card/trend.
+    # Defaulted so the positional 3/4-arg constructions still compile.
+    count_in_fleet_total: bool = True
 _CONFIG_KNOWN_KEYS = frozenset(set(_CONFIG_DEFAULTS) | {"upstreams"})
 
 
@@ -149,8 +153,12 @@ def _validate_llms(entries: Any, fail) -> list[dict[str, Any]]:
             primaries += 1
             if primaries > 1:
                 fail("llms: at most one entry may set primary: true")
+        count_in_fleet_total = entry.get("count_in_fleet_total", True)
+        if not isinstance(count_in_fleet_total, bool):
+            fail(f"llms[{i}].count_in_fleet_total must be a boolean")
         clean.append({"name": name, "backend": backend, "url": url,
-                      "token": token, "primary": primary})
+                      "token": token, "primary": primary,
+                      "count_in_fleet_total": count_in_fleet_total})
     urls = [e["url"] for e in clean]
     for u in sorted({u for u in urls if urls.count(u) > 1}):
         log.warning("llms: url %s is configured for more than one target", u)
@@ -325,7 +333,8 @@ def resolve_settings(args: argparse.Namespace,
             log.error("llms: configured; drop the legacy LLM settings "
                       "(%s) or remove llms", ", ".join(sorted(clash)))
             sys.exit(1)
-        targets = [LLMTarget(e["name"], e["backend"], e["url"], e["token"])
+        targets = [LLMTarget(e["name"], e["backend"], e["url"], e["token"],
+                             e.get("count_in_fleet_total", True))
                    for e in llms_cfg]
         primary_name = next((e["name"] for e in llms_cfg if e["primary"]),
                             None)
@@ -506,6 +515,24 @@ def _llm_entries_busy(entries: list[dict[str, Any]] | None) -> bool:
             if isinstance(s, dict) and s.get("is_processing"):
                 return True
     return False
+
+
+def _fleet_llm_entry(e: dict[str, Any]) -> dict[str, Any]:
+    """Slim per-llm fleet projection (the fleet strip + chart only).
+
+    W2: ``count_in_fleet_total`` is carried **only when false** — the
+    wire contract is absent == counted (the JS reads ``!== false`` as
+    counted, so version skew is safe in both directions), and the
+    counted entries keep the exact slim key set (status, name,
+    gen_tokens_per_s, backend) the UI keys its buffers by.
+    """
+    entry = {"status": e.get("status"),
+             "name": e.get("name"),
+             "gen_tokens_per_s": e.get("gen_tokens_per_s"),
+             "backend": e.get("backend")}
+    if e.get("count_in_fleet_total") is False:
+        entry["count_in_fleet_total"] = False
+    return entry
 
 
 class MetricsCollector(threading.Thread):
@@ -822,8 +849,13 @@ class MetricsCollector(threading.Thread):
             # the log every cycle (T7).
             self._record_error(target.name, "down (scrape returned None)",
                               log_msg=f"LLM target {target.name} down")
-            return {"name": target.name, "backend": target.backend,
+            down = {"name": target.name, "backend": target.backend,
                     "status": "down"}
+            # W2: the flag rides the placeholder too, so names/flags stay
+            # stable in the UI while a target is down.
+            if not target.count_in_fleet_total:
+                down["count_in_fleet_total"] = False
+            return down
         # Success: clear any prior last error for this target (recovery is
         # logged once by _clear_error) (T7).
         self._clear_error(target.name,
@@ -842,6 +874,11 @@ class MetricsCollector(threading.Thread):
             if llama_count > 1 or not _url_host_is_local(url):
                 data.pop("process", None)
         data["name"] = target.name
+        # W2: emit the wire key ONLY when false (absent == counted, so
+        # version skew is safe in both directions; the slim local
+        # projection's exact-key-set contract relies on this).
+        if not target.count_in_fleet_total:
+            data["count_in_fleet_total"] = False
         return data
 
     def stop(self, timeout: float = 2.0) -> None:
@@ -1081,10 +1118,7 @@ class MetricsCollector(threading.Thread):
             "memory": metrics["memory"],
             "gpus": [{"utilization_pct": g.get("utilization_pct")}
                     for g in metrics.get("gpus", [])],
-            "llms": [{"status": e.get("status"),
-                     "name": e.get("name"),
-                     "gen_tokens_per_s": e.get("gen_tokens_per_s"),
-                     "backend": e.get("backend")}
+            "llms": [_fleet_llm_entry(e)
                     for e in metrics.get("llms", [])],
         }
         systems = [{"name": "local", "status": "up",

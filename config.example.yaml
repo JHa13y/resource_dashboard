@@ -40,7 +40,10 @@
 # name ([A-Za-z0-9._-], max 64 chars) and an explicit backend (no
 # auto-detect per target); `token` is only used for litellm (Bearer);
 # at most one entry may set `primary: true` (default: first entry — the
-# primary backs the legacy `llm` payload key and sorts first).
+# primary backs the legacy `llm` payload key and sorts first);
+# `count_in_fleet_total: false` excludes the target from the fleet
+# tokens/s total (strip column, its system's chart line, chart Total)
+# while its own card + trend chart stay (default: true).
 #
 # llms:
 #   - name: local
@@ -54,6 +57,9 @@
 #     url: http://127.0.0.1:4000
 #     token: sk-...
 #     primary: true
+#     count_in_fleet_total: false  # optional; default true; e.g. a proxy
+#                                  # that fronts the other targets (its
+#                                  # tokens would otherwise count twice)
 #   - name: saber-1
 #     backend: saber
 #     url: http://192.168.1.30:8080
