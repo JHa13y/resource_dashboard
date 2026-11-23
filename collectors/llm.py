@@ -1597,6 +1597,12 @@ def collect_litellm_metrics(
                                  if per_model else None),
                 }
                 last_completion_ts = None  # reseed
+                # Reseed the window: drop the pre-restart snapshots so the
+                # next base is post-reset. Without this, the fallback base is
+                # the oldest (pre-restart, large-counter) snapshot, Δapi_sum
+                # clamps to 0, and the rate holds at 0.0 until the time cap
+                # trims the stale snapshots away.
+                snaps = deque([snaps[-1]])
             else:
                 tick = d_cnt >= 1
                 # Idle expiry: the last completion is older than the

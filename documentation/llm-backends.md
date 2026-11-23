@@ -58,8 +58,26 @@ Detected when the proxy `/metrics` responds with `litellm_*` metrics. The proxy 
   reseeds the window and holds the last rate). The LLM scrape runs on its
   own 1 s cadence, decoupled from the main collection cycle. When 2+ models
   are active, per-model gen tokens/s lines share the aggregate denominator
-  (so they sum to the total) and are drawn over the total area in the trend
-  chart (single model keeps the plain area).
+  and are drawn over the total area in the trend chart (single model keeps
+  the plain area). Their contributions sum to the aggregate as long as every
+  token series carries at least one usable model label (`requested_model`,
+  `litellm_model_name`, or `model`); a series with none of the three lands
+  in the aggregate but not in the per-model map, so `sum(per_model) ≤
+  aggregate`. In practice the equality holds — the `model_id=""` /
+  `requested_model=""` health-check series still carry a `model` label (e.g.
+  `model="Qwen3.8"`), so they group correctly.
+- The denominator (`litellm_llm_api_latency_metric_sum`) spans the whole
+  LLM-API call, so it includes TTFT — prefill, network, provider queueing;
+  the reported rate is therefore biased low versus pure decode speed.
+- The rate reports completed work, never in-flight work: during one long
+  request the card holds the last N completions' value.
+- The rate reads near but not equal to the sum of the upstream vllm/strata
+  engines (health-check and non-proxied traffic; the proxy counts the whole
+  prompt while engines report processed tokens).
+- `itl_ms` is not reported for LiteLLM because LiteLLM does not expose
+  inter-token latency — its `litellm_deployment_latency_per_output_token` is
+  a histogram whose streaming observation is `TTFT / output_tokens`, not a
+  per-token decode interval.
 - Requests in flight (pod queue depth), requests completed/failed (proxy counters).
 - TTFT (windowed mean, streaming requests only), E2E + upstream API latency
   (lifetime means).

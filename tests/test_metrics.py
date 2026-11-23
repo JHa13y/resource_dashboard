@@ -4467,6 +4467,63 @@ def test_collect_litellm_per_model_sums_to_aggregate():
     assert abs(sum(pm.values()) - second["gen_tokens_per_s"]) <= 0.1 + 1e-6
 
 
+def _litellm_fallthrough_body(gen_a: float, gen_b: float,
+                              api_sum: float, api_count: float) -> str:
+    """A LiteLLM body with a health-check series whose ``requested_model``
+    is empty (and ``model_id`` empty) that falls through to the ``model``
+    label for per-model grouping — the production ``requested_model=""``
+    shape."""
+    return LITELLM_METRICS_SAMPLE.replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"} 12000.0',
+        f'litellm_output_tokens_metric_total{{api_provider="openai",model_id="m1",requested_model="llama-3.1-8b"}} {gen_a}',
+    ).replace(
+        'litellm_output_tokens_metric_total{api_provider="openai",model_id="m2",requested_model="llama-3.1-8b"} 345.0',
+        f'litellm_output_tokens_metric_total{{api_provider="openai",model_id="",model="Qwen3.8",requested_model=""}} {gen_b}',
+    ).replace(
+        'litellm_llm_api_latency_metric_sum{requested_model="llama-3.1-8b"} 50.0',
+        f'litellm_llm_api_latency_metric_sum{{requested_model="llama-3.1-8b"}} {api_sum}',
+    ).replace(
+        'litellm_llm_api_latency_metric_count{requested_model="llama-3.1-8b"} 40.0',
+        f'litellm_llm_api_latency_metric_count{{requested_model="llama-3.1-8b"}} {api_count}',
+    ).replace(
+        'litellm_request_total_latency_metric_sum{requested_model="llama-3.1-8b"} 55.0',
+        f'litellm_request_total_latency_metric_sum{{requested_model="llama-3.1-8b"}} {api_sum + 5.0}',
+    ).replace(
+        'litellm_request_total_latency_metric_count{requested_model="llama-3.1-8b"} 40.0',
+        f'litellm_request_total_latency_metric_count{{requested_model="llama-3.1-8b"}} {api_count}',
+    )
+
+
+def test_collect_litellm_per_model_label_fallthrough():
+    """A health-check series with an empty ``requested_model`` (and empty
+    ``model_id``) falls through to the ``model`` label for per-model
+    grouping; the per-model map still reconciles with the aggregate."""
+    from collectors.llm import collect_litellm_metrics
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(
+                   _litellm_fallthrough_body(1000.0, 500.0, 50.0, 40.0).encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")  # baseline
+        clock.advance(2.0)
+        # One completion over a 5.0 s LLM-API window: +100 (llama, via
+        # requested_model), +50 (Qwen3.8, via the model-label fallthrough).
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(
+                       _litellm_fallthrough_body(1100.0, 550.0, 55.0, 41.0).encode())):
+            second = collect_litellm_metrics("http://127.0.0.1:9997")
+
+    pm = second["gen_tokens_per_s_by_model"]
+    # The empty-requested_model series is grouped under its model label.
+    assert "Qwen3.8" in pm
+    assert pm == {"llama-3.1-8b": 20.0, "Qwen3.8": 10.0}
+    # Shared denominator: the per-model contributions reconcile with the
+    # aggregate (100/5 = 20.0, 50/5 = 10.0, 150/5 = 30.0).
+    assert second["gen_tokens_per_s"] == 30.0
+    assert abs(sum(pm.values()) - second["gen_tokens_per_s"]) <= 0.1 + 1e-6
+
+
 def test_multi_litellm_state_keyed_per_target():
     """Two same-type LiteLLM targets keep independent rate windows and stale
     holds (no cross-target window contamination)."""
@@ -4567,6 +4624,49 @@ def test_collect_litellm_reset_above_base_still_reports_zero():
     assert third["gen_tokens_per_s"] == 0.0
     # prompt: healthy (2000 over the 10.0 s window) -> 200.0, untouched
     assert third["prompt_tokens_per_s"] == 200.0
+
+
+def test_collect_litellm_recovers_after_proxy_restart():
+    """A proxy restart (the window counter decreases) reseeds the snapshot
+    deque: the reset scrape reports 0.0, and the NEXT scrape with a
+    completion recomputes from the post-reset base (a non-zero rate) instead
+    of holding at 0.0 against a stale pre-restart base."""
+    from collectors.llm import collect_litellm_metrics
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_litellm_server(LITELLM_METRICS_SAMPLE.encode())), \
+         patch("app.time.monotonic", clock):
+        collect_litellm_metrics("http://127.0.0.1:9997")  # baseline: gen 12000
+        clock.advance(2.0)
+        # Establish the rate: one completion, +250 tokens / +5.0 s of LLM-API
+        # request time.
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(
+                       _litellm_gen_body(12250.0, 55.0, 41.0).encode())):
+            second = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert second["gen_tokens_per_s"] == 50.0  # rate established
+        clock.advance(2.0)
+        # Proxy restart: api_count/api_sum/token counters drop to near zero.
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(
+                       _litellm_gen_body(0.0, 0.0, 0.0, m2=0.0).encode())):
+            third = collect_litellm_metrics("http://127.0.0.1:9997")
+        assert third["gen_tokens_per_s"] == 0.0  # reset -> 0.0
+        clock.advance(2.0)
+        # Recovery: one completion after the restart, +250 tokens / +5.0 s.
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_litellm_server(
+                       _litellm_gen_body(250.0, 5.0, 1.0, m2=0.0).encode())):
+            fourth = collect_litellm_metrics("http://127.0.0.1:9997")
+
+    # The recovery rate must be non-zero (the whole point of the fix): the
+    # window was reseeded, so the base is the post-reset snapshot and the
+    # rate recomputes from scratch (250 / 5.0 = 50.0) instead of holding at
+    # 0.0 against a stale pre-restart base.
+    assert fourth["gen_tokens_per_s"] is not None
+    assert fourth["gen_tokens_per_s"] != 0.0
+    assert fourth["gen_tokens_per_s"] == 50.0
 
 
 def test_litellm_rate_requests_config_clamped(tmp_path):
