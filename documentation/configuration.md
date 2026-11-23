@@ -28,6 +28,7 @@ Copy [`config.example.yaml`](../config.example.yaml) to `config.yaml` to start.
 | `vllm_url` | str | `http://127.0.0.1:5001` | vLLM base URL (`/metrics`). |
 | `litellm_url` | str | `http://127.0.0.1:4000` | LiteLLM proxy base URL. |
 | `litellm_token` | str | — | Bearer token for a proxy with `require_auth_for_metrics_endpoint`. |
+| `litellm_rate_requests` | int | `5` | LiteLLM tok/s is `Σ gen tokens ÷ Σ LLM-API request seconds` over the last N **completed** requests (1..50). The window advances by request completions, not wall-clock time; the rate is recomputed on each completion, held between completions, and expires to `0.0` after 120 s idle. |
 | `strata_url` | str | `http://127.0.0.1:8080` | Strata inference engine (JSON `/metrics`). |
 | `saber_url` | str | `http://127.0.0.1:8080` | Saber inference engine (Prometheus text `/metrics`, `saber:` prefix). The default port **collides with `strata_url`** — on one host only one of the two can answer on 8080; pin `--llm-backend` when both run there (pass a remote URL otherwise). |
 | `llama_enabled` | bool | `true` | `false` is equivalent to `--no-llama` (the CLI flag wins when passed). |

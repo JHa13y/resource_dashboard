@@ -69,6 +69,7 @@ _CONFIG_DEFAULTS = {
     "vllm_url": DEFAULT_VLLM_URL,
     "litellm_url": DEFAULT_LITELLM_URL,
     "litellm_token": None,
+    "litellm_rate_requests": 5,
     "strata_url": DEFAULT_STRATA_URL,
     "saber_url": DEFAULT_SABER_URL,
     "default_view": "local",
@@ -231,6 +232,11 @@ def load_config(path: str | None = None,
     if "litellm_token" in data and data["litellm_token"] is not None \
             and not isinstance(data["litellm_token"], str):
         _fail("litellm_token must be a string or null")
+    if "litellm_rate_requests" in data:
+        r = data["litellm_rate_requests"]
+        if (isinstance(r, bool) or not isinstance(r, int)
+                or not 1 <= r <= 50):
+            _fail("litellm_rate_requests must be an integer in 1..50")
     if "upstreams" in data and not isinstance(data["upstreams"], list):
         _fail("upstreams must be a list of {name, url} entries")
     return data
@@ -345,6 +351,7 @@ def resolve_settings(args: argparse.Namespace,
         "vllm_url": pick("vllm_url", args.vllm_url),
         "litellm_url": pick("litellm_url", args.litellm_url),
         "litellm_token": pick_token("litellm_token", args.litellm_token),
+        "litellm_rate_requests": pick("litellm_rate_requests", None),
         "strata_url": pick("strata_url", args.strata_url),
         "saber_url": pick("saber_url", args.saber_url),
         "llm_backend": pick("llm_backend", args.llm_backend),
@@ -520,6 +527,7 @@ class MetricsCollector(threading.Thread):
         llm_backend: str = "auto",
         litellm_url: str = DEFAULT_LITELLM_URL,
         litellm_token: str | None = None,
+        litellm_rate_requests: int = 5,
         strata_url: str = DEFAULT_STRATA_URL,
         saber_url: str = DEFAULT_SABER_URL,
         llm_targets: list[LLMTarget] | None = None,
@@ -532,6 +540,7 @@ class MetricsCollector(threading.Thread):
         self.llm_backend = llm_backend
         self.litellm_url = litellm_url
         self.litellm_token = litellm_token
+        self.litellm_rate_requests = litellm_rate_requests
         self.strata_url = strata_url
         self.saber_url = saber_url
         # Multi-LLM: ordered LLMTarget list; None = implicit single
@@ -789,7 +798,9 @@ class MetricsCollector(threading.Thread):
                 data["backend"] = "vllm"
         elif target.backend == "litellm":
             data = llm.collect_litellm_metrics(target.url, target.token,
-                                           state_key=target.name)
+                                           state_key=target.name,
+                                           rate_requests=self
+                                           .litellm_rate_requests)
             if data is not None:
                 data["backend"] = "litellm"
         elif target.backend == "strata":
@@ -960,7 +971,9 @@ class MetricsCollector(threading.Thread):
         if self.llm_backend in ("auto", "litellm"):
             data = llm.collect_litellm_metrics(self.litellm_url,
                                            self.litellm_token,
-                                           state_key=state_key)
+                                           state_key=state_key,
+                                           rate_requests=self
+                                           .litellm_rate_requests)
             if data is not None:
                 data["backend"] = "litellm"
                 if self.llm_backend == "auto" and not llm._litellm_tie_warned:
@@ -1314,6 +1327,7 @@ def apply_settings(settings: dict[str, Any]) -> None:
     collector.vllm_url = settings["vllm_url"]
     collector.litellm_url = settings["litellm_url"]
     collector.litellm_token = settings["litellm_token"]
+    collector.litellm_rate_requests = settings.get("litellm_rate_requests", 5)
     collector.strata_url = settings["strata_url"]
     collector.saber_url = settings["saber_url"]
     collector.llm_backend = settings["llm_backend"]

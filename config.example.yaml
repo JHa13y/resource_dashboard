@@ -28,6 +28,9 @@
 #                                    # --llm-backend if both run on one host
 #                                    # (pass a remote URL otherwise)
 # llama_enabled: true           # false == --no-llama (the flag wins when passed)
+# litellm_rate_requests: 5     # tok/s over the last N completed LLM-API
+#                               # requests (1..50); the denominator is the
+#                               # summed LLM-API request seconds of that window
 
 # --- Multiple LLM servers (optional) --------------------------------------
 # Scrape several inference servers at once; the UI shows one card per

@@ -47,18 +47,22 @@ Detected when the proxy `/metrics` responds with `litellm_*` metrics. The proxy 
 `prometheus` callback in `litellm_settings`.
 
 - Gen/prompt tokens/s from `litellm_output/input_tokens_metric` counters,
-  divided over a 60 s window of a continuous run (the 0.5–15 s scrape gap
-  is only the continuity gate; a longer gap reseeds the window and holds
-  the last rate). LiteLLM increments its token counters once per request
-  at completion, so a 1 s delta is a burst of thousands of tok/s followed
-  by zeros — the window (longer than a typical request) reports the
-  sustained rate instead. The LLM scrape runs on its own 1 s cadence,
-  decoupled from the main collection cycle. When 2+ models are active,
-  per-model gen tokens/s lines are drawn over the total area in the
-  trend chart (single model keeps the plain area).
+  divided over the summed LLM-API request seconds of the last N completed
+  requests (`litellm_rate_requests`, default 5; 1..50). The window advances
+  by request completions, not wall-clock time — LiteLLM increments its token
+  counters once per request at completion, so a 1 s delta is a burst of
+  thousands of tok/s followed by zeros; dividing by the actual request time
+  reports the sustained rate instead. The rate is recomputed on each
+  completion, held between completions, and expires to `0.0` after 120 s
+  idle (the 0.5–15 s scrape gap is only the continuity gate; a longer gap
+  reseeds the window and holds the last rate). The LLM scrape runs on its
+  own 1 s cadence, decoupled from the main collection cycle. When 2+ models
+  are active, per-model gen tokens/s lines share the aggregate denominator
+  (so they sum to the total) and are drawn over the total area in the trend
+  chart (single model keeps the plain area).
 - Requests in flight (pod queue depth), requests completed/failed (proxy counters).
-- TTFT (windowed mean, streaming requests only), ITL (per-output-token gauge, max across
-  deployments), E2E + upstream API latency (lifetime means).
+- TTFT (windowed mean, streaming requests only), E2E + upstream API latency
+  (lifetime means).
 - Provider-side prompt-cache hit %, total spend (USD, in the usage summary line).
 - The model shown is the `requested_model` label (the client-facing alias), first-seen series.
 - `--litellm-token` (or `RD_LITELLM_TOKEN`) sends a `Bearer` header when the proxy sets

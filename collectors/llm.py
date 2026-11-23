@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from typing import Any
 
 import psutil
@@ -800,14 +801,11 @@ _VLLM_STALE_MAX_AGE_S = 15.0
 # instead of omitting it, so the UI never flashes "–" on recovery.
 _RATE_MAX_GAP_S = 15.0
 
-# LiteLLM-only rate window (seconds). LiteLLM increments its token
-# counters once per request at completion, so a 1 s scrape delta is a
-# burst of thousands of tok/s followed by zeros; the rate divides over
-# the last 60 s of a continuous run instead, and the window must
-# exceed a typical request duration. _RATE_MAX_GAP_S (15 s) still
-# decides *continuity*; this window only decides how far back inside a
-# continuous run the rate looks.
-_LITELLM_RATE_WINDOW_S = 60.0
+# LiteLLM-only idle-hold (seconds). The rate is recomputed only on a
+# completion tick (a newly finished request) and held between ticks;
+# when the proxy has finished nothing for this long, the rate expires
+# to 0.0 ("nothing flowing") instead of holding the stale value.
+_LITELLM_RATE_HOLD_S = 120.0
 
 _VLLM_STALE_MAX_AGE_S = 15.0
 _vllm_collector = BaseLLMCollector(_VLLM_STALE_MAX_AGE_S)
@@ -1274,17 +1272,112 @@ _litellm_last_good = _litellm_collector._last_good
 _litellm_tie_warned = False
 
 
+def _litellm_reset(total: float | None, prev_snap: dict | None,
+                   key: str) -> bool:
+    """A counter decrease against the PREVIOUS SCRAPE (per field)."""
+    if total is None or prev_snap is None:
+        return False
+    prev_val = prev_snap.get(key)
+    return prev_val is not None and total < prev_val
+
+
+def _litellm_bm_reset(gen_by_model: dict,
+                      prev_snap: dict | None) -> set:
+    """Per-model counter decreases against the previous scrape."""
+    reset: set = set()
+    if prev_snap is not None and prev_snap.get("bm"):
+        for name, total in gen_by_model.items():
+            if name in prev_snap["bm"] and total < prev_snap["bm"][name]:
+                reset.add(name)
+    return reset
+
+
+def _litellm_select_base(snaps: deque, cnt_now: float | None,
+                         x: int) -> dict | None:
+    """The newest snapshot with >= X completions of headroom; if fewer
+    than X have ever completed, the oldest retained (so a rate appears
+    after the FIRST completion, not the X-th)."""
+    if cnt_now is None:
+        return None
+    for s in reversed(list(snaps)[:-1]):
+        if s["cnt"] is not None and cnt_now - s["cnt"] >= x:
+            return s
+    return next((s for s in snaps if s["cnt"] is not None), None)
+
+
+def _litellm_denominator(api_sum: float | None, e2e_sum: float | None,
+                         base: dict | None, now: float):
+    """Δapi_sum (clamped at 0) -> Δe2e_sum -> legacy pairwise Δelapsed.
+
+    Returns ``(denominator, is_pairwise)``; a None denominator means no
+    usable family (hold). The clamp keeps a negative denominator (label
+    churn can step a cumulative _sum down) from reaching the UI.
+    """
+    if base is None:
+        return None, False
+    if api_sum is not None and base.get("api_sum") is not None:
+        return max(0.0, api_sum - base["api_sum"]), False
+    if e2e_sum is not None and base.get("e2e_sum") is not None:
+        return max(0.0, e2e_sum - base["e2e_sum"]), False
+    return now - base["ts"], True
+
+
+def _litellm_field_rate(total: float | None, base: dict | None,
+                        d_den: float | None, pairwise: bool,
+                        key: str) -> float | None:
+    """Δtotal / denominator; None (hold) on a zero windowed denominator
+    or a missing baseline/field. A negative delta (a reset against the
+    baseline) clamps to 0.0."""
+    if total is None or base is None or d_den is None:
+        return None
+    base_val = base.get(key)
+    if base_val is None:
+        return None
+    if (not pairwise) and d_den == 0:
+        return None  # zero denominator: hold, do not emit 0.0
+    return round(max(0.0, total - base_val) / d_den, 1)
+
+
+def _litellm_per_model(gen_by_model: dict, base: dict | None,
+                       d_den: float | None, pairwise: bool) -> dict:
+    """Per-model Δ / shared aggregate denominator (contributions that
+    sum to the aggregate)."""
+    result: dict = {}
+    if base is None or d_den is None or ((not pairwise) and d_den == 0):
+        return result
+    bm = base.get("bm")
+    if bm is None:
+        return result
+    for name, total in gen_by_model.items():
+        if name in bm:
+            result[name] = round(max(0.0, total - bm[name]) / d_den, 1)
+    return result
+
+
+def _litellm_finalize(computed: float | None, reset: bool,
+                      held_val: float | None) -> float | None:
+    """reset -> 0.0; computed -> value; else hold (held_val)."""
+    if reset:
+        return 0.0
+    if computed is not None:
+        return computed
+    return held_val
+
+
 def collect_litellm_metrics(
     base_url: str,
     token: str | None = None,
     state_key: str = "primary",
+    rate_requests: int = 5,
 ) -> dict[str, Any] | None:
     """Scrape a LiteLLM proxy ``/metrics`` and build the dashboard snapshot.
 
     Returns ``None`` when the server is unreachable, or the body carries
     no ``litellm_`` series. Never raises. Mirrors the vLLM collector
-    conventions: 15 s stale-hold on failure, Δ-counter rates with a
-    0.5–5 s scrape window, windowed means for histograms.
+    conventions: 15 s stale-hold on failure, request-completion-windowed
+    rates (Δtokens over the last ``rate_requests`` completions' LLM-API
+    request seconds, held between ticks, 0.5–15 s continuity gate),
+    windowed means for histograms.
 
     ``token`` adds an ``Authorization: Bearer`` header when the proxy
     requires auth for its metrics endpoint
@@ -1409,81 +1502,188 @@ def collect_litellm_metrics(
             if name is not None:
                 gen_by_model[name] = gen_by_model.get(name, 0.0) + val
 
-    # --- Rates (Δ counters / elapsed; window guards) ---
+    # --- Rates (request-completion-windowed, actual request time) ---
     # The gap between two successful scrapes must be within
     # 0.5–_RATE_MAX_GAP_S (== the 15 s stale-hold window). A longer
     # gap means the scrape was down (e.g. right after an outage): the
-    # last computed rate is held instead of omitted, so the UI never
-    # flashes "–" on recovery.
+    # snaps deque is discarded and reseeded, and the last computed rate
+    # is held instead of omitted, so the UI never flashes "–" on
+    # recovery.
     rate_ok = prev is not None and 0.5 <= elapsed <= _RATE_MAX_GAP_S
 
-    # 60 s window of (ts, counters) samples, newest last. A gap >
-    # _RATE_MAX_GAP_S is a discontinuity: the carried window is
-    # discarded and reseeded from the current scrape.
+    # Latency sums/counts, parsed here (before the rates section) so the
+    # request-windowed denominator can use them; the windowed/lifetime
+    # means are computed in the latency section below.
+    ttft_sum = _vllm_sum(_vllm_get_entry(metrics,
+        "litellm_llm_api_time_to_first_token_metric_sum"))
+    ttft_count = _vllm_sum(_vllm_get_entry(metrics,
+        "litellm_llm_api_time_to_first_token_metric_count"))
+    e2e_sum = _vllm_sum(_vllm_get_entry(metrics,
+        "litellm_request_total_latency_metric_sum"))
+    e2e_count = _vllm_sum(_vllm_get_entry(metrics,
+        "litellm_request_total_latency_metric_count"))
+    api_sum = _vllm_sum(_vllm_get_entry(metrics,
+        "litellm_llm_api_latency_metric_sum"))
+    api_count = _vllm_sum(_vllm_get_entry(metrics,
+        "litellm_llm_api_latency_metric_count"))
+
+    # Per-scrape snapshot deque (newest last). STATE ONLY — never
+    # published on the payload: app.py forwards `llms` wholesale to
+    # federated peers, so a leak would ship internal monotonic
+    # timestamps to every downstream dashboard.
     if prev is None or elapsed > _RATE_MAX_GAP_S:
-        win: list[dict[str, Any]] = []
+        snaps: deque = deque()  # discontinuity: discard + reseed
     else:
-        win = list(prev.get("win") or [])
-    win.append({"ts": now, "gen": gen_total, "prompt": prompt_total,
-                "bm": gen_by_model or None})
-    while len(win) > 1 and now - win[0]["ts"] > _LITELLM_RATE_WINDOW_S:
-        win.pop(0)
+        snaps = deque(prev.get("snaps") or [])
+    prev_snap = snaps[-1] if snaps else None  # the previous scrape
+
+    # Window counter: the LLM-API latency count (request_total_latency
+    # as a fallback). Latency and token observations come from the same
+    # success path, once per successful attempt; the
+    # proxy_total_requests counter also counts failures + non-LLM routes
+    # (/health, /metrics, UI) and would desynchronize the window steps
+    # from the denominator.
+    cnt_now = api_count if api_count is not None else e2e_count
+    # Denominator family: LLM-API request seconds, e2e request seconds
+    # (still request time, more biased), or legacy pairwise
+    # Δtokens/Δelapsed when neither family is present (keeps old/odd
+    # proxies working).
+    windowed = api_sum is not None or e2e_sum is not None
+
+    snaps.append({"ts": now, "cnt": cnt_now, "gen": gen_total,
+                  "prompt": prompt_total, "api_sum": api_sum,
+                  "e2e_sum": e2e_sum, "bm": gen_by_model or None})
+
+    # Left-trim: drop the oldest only when it is STRICTLY more than X
+    # completions old AND the new oldest still supports the baseline
+    # (>= X completions), so the baseline is never trimmed away. Keeps
+    # the deque at ~X + hold_window entries. A time cap bounds the
+    # deque in pairwise mode (no counter to trim by).
+    _trim_cap = _LITELLM_RATE_HOLD_S + _RATE_MAX_GAP_S
+    while len(snaps) > 1:
+        s0, s1 = snaps[0], snaps[1]
+        if (cnt_now is not None and s0["cnt"] is not None
+                and cnt_now - s0["cnt"] > rate_requests
+                and s1["cnt"] is not None
+                and cnt_now - s1["cnt"] >= rate_requests):
+            snaps.popleft()
+        elif now - s0["ts"] > _trim_cap:
+            snaps.popleft()
+        else:
+            break
+
+    held = (prev or {}).get("last_rate") or {}
+    last_completion_ts = (prev or {}).get("last_completion_ts")
+    last_rate: dict[str, Any] | None = None
 
     if rate_ok:
-        gen_rate: float | None = None
-        prompt_rate: float | None = None
-        reset = False
-        # base = oldest in-window sample carrying the field; a missing
-        # baseline (new model, counter absent) or a span < 0.5 s omits
-        # the key instead of emitting 0.0.
-        if gen_total is not None:
-            base = next((s for s in win if s.get("gen") is not None), None)
-            if base is not None:
-                span = now - base["ts"]
-                if span >= 0.5:
-                    if gen_total < base["gen"]:
-                        gen_rate = 0.0  # counter reset
-                        reset = True
-                    else:
-                        gen_rate = round(
-                            (gen_total - base["gen"]) / span, 1)
-        if prompt_total is not None:
-            base = next((s for s in win
-                        if s.get("prompt") is not None), None)
-            if base is not None:
-                span = now - base["ts"]
-                if span >= 0.5:
-                    if prompt_total < base["prompt"]:
-                        prompt_rate = 0.0  # counter reset
-                        reset = True
-                    else:
-                        prompt_rate = round(
-                            (prompt_total - base["prompt"]) / span, 1)
-        per_model_rates: dict[str, float] = {}
-        for name, total in gen_by_model.items():
-            base = next((s for s in win
-                        if s.get("bm") and name in s["bm"]), None)
-            if base is None:
-                continue  # new model: no baseline yet
-            span = now - base["ts"]
-            if span < 0.5:
-                continue
-            if total < base["bm"][name]:
-                per_model_rates[name] = 0.0  # counter reset
-                reset = True
+        if windowed and cnt_now is not None:
+            # --- Request-windowed mode ---
+            # Completion tick: >= 1 new finished request since the
+            # previous scrape.
+            d_cnt = 0
+            if prev_snap is not None and prev_snap["cnt"] is not None:
+                d_cnt = cnt_now - prev_snap["cnt"]
+            if d_cnt < 0:
+                # The window counter decreased (a proxy restart / label
+                # churn): a reset — emit 0.0 for the known fields and
+                # reseed (the next completion recomputes from scratch).
+                per_model = held.get("per_model")
+                last_rate = {
+                    "gen": 0.0 if held.get("gen") is not None else None,
+                    "prompt": 0.0 if held.get("prompt") is not None
+                        else None,
+                    "per_model": ({k: 0.0 for k in per_model}
+                                 if per_model else None),
+                }
+                last_completion_ts = None  # reseed
             else:
-                per_model_rates[name] = round(
-                    (total - base["bm"][name]) / span, 1)
-        if reset:
-            # A reset clears the window so the next scrape divides from
-            # the post-reset sample instead of being pinned at zero by
-            # the pre-reset baseline.
-            win = [win[-1]]
-        last_rate: dict[str, Any] = {
-            "gen": gen_rate, "prompt": prompt_rate,
-            "per_model": per_model_rates or None,
-        }
+                tick = d_cnt >= 1
+                # Idle expiry: the last completion is older than the
+                # hold window -> nothing is flowing -> 0.0 (not
+                # omission).
+                idle = (last_completion_ts is None
+                        or now - last_completion_ts
+                        > _LITELLM_RATE_HOLD_S)
+                if tick:
+                    # Reset honesty: a counter decrease against the
+                    # PREVIOUS SCRAPE, per field, before the
+                    # denominator branch (a prompt-only reset must not
+                    # wipe healthy gen history).
+                    gen_reset = _litellm_reset(gen_total, prev_snap,
+                                              "gen")
+                    prompt_reset = _litellm_reset(prompt_total, prev_snap,
+                                                 "prompt")
+                    bm_reset = _litellm_bm_reset(gen_by_model, prev_snap)
+                    base = _litellm_select_base(snaps, cnt_now,
+                                               rate_requests)
+                    d_den, pairwise = _litellm_denominator(
+                        api_sum, e2e_sum, base, now)
+                    gen_rate = _litellm_finalize(
+                        _litellm_field_rate(gen_total, base, d_den,
+                                           pairwise, "gen"),
+                        gen_reset, held.get("gen"))
+                    prompt_rate = _litellm_finalize(
+                        _litellm_field_rate(prompt_total, base, d_den,
+                                           pairwise, "prompt"),
+                        prompt_reset, held.get("prompt"))
+                    per_model_computed = _litellm_per_model(
+                        gen_by_model, base, d_den, pairwise)
+                    held_pm = held.get("per_model") or {}
+                    per_model_rates: dict[str, float] = {}
+                    for name in gen_by_model:
+                        if name in bm_reset:
+                            per_model_rates[name] = 0.0
+                        elif name in per_model_computed:
+                            per_model_rates[name] = per_model_computed[name]
+                        elif name in held_pm:
+                            per_model_rates[name] = held_pm[name]
+                    last_rate = {"gen": gen_rate, "prompt": prompt_rate,
+                                "per_model": per_model_rates or None}
+                    last_completion_ts = now  # a completion happened
+                elif idle:
+                    # Off-tick + idle: expire the known fields to 0.0.
+                    per_model = held.get("per_model")
+                    last_rate = {
+                        "gen": 0.0 if held.get("gen") is not None
+                            else None,
+                        "prompt": 0.0 if held.get("prompt") is not None
+                            else None,
+                        "per_model": ({k: 0.0 for k in per_model}
+                                     if per_model else None),
+                    }
+                else:
+                    # Off-tick, not idle: carry the last rate.
+                    last_rate = (prev or {}).get("last_rate")
+        else:
+            # --- Pairwise fallback (no latency family) ---
+            # Legacy Δtokens/Δelapsed over the scrape gap; a counter
+            # decrease (reset) clamps to 0.0 per field.
+            gen_rate: float | None = None
+            prompt_rate: float | None = None
+            if prev_snap is not None:
+                if gen_total is not None \
+                        and prev_snap.get("gen") is not None:
+                    gen_rate = round(
+                        max(0.0, gen_total - prev_snap["gen"]) / elapsed,
+                        1)
+                if prompt_total is not None \
+                        and prev_snap.get("prompt") is not None:
+                    prompt_rate = round(
+                        max(0.0, prompt_total - prev_snap["prompt"])
+                        / elapsed, 1)
+            per_model_rates = {}
+            if prev_snap is not None and prev_snap.get("bm"):
+                for name, total in gen_by_model.items():
+                    if name in prev_snap["bm"]:
+                        per_model_rates[name] = round(
+                            max(0.0, total - prev_snap["bm"][name])
+                            / elapsed, 1)
+            last_rate = {"gen": gen_rate, "prompt": prompt_rate,
+                        "per_model": per_model_rates or None}
     else:
+        # First scrape or a >15 s gap: hold the last rate (the scrape
+        # was down, not the proxy idle — no idle check).
         last_rate = (prev or {}).get("last_rate")
 
     if last_rate is not None:
@@ -1502,38 +1702,21 @@ def collect_litellm_metrics(
 
     # --- Latency ---
     # TTFT: windowed mean (Δsum/Δcount); streaming requests only; omit when
-    # Δcount <= 0 (no streaming traffic in the window).
-    ttft_sum = _vllm_sum(_vllm_get_entry(metrics,
-        "litellm_llm_api_time_to_first_token_metric_sum"))
-    ttft_count = _vllm_sum(_vllm_get_entry(metrics,
-        "litellm_llm_api_time_to_first_token_metric_count"))
+    # Δcount <= 0 (no streaming traffic in the window). The sums/counts
+    # are parsed before the rates section (the windowed denominator uses
+    # them).
     if rate_ok and ttft_sum is not None and ttft_count is not None:
         d_count = ttft_count - prev.get("ttft_count", 0)  # type: ignore[union-attr]
         if d_count > 0:
             d_sum = max(0.0, ttft_sum - prev.get("ttft_sum", 0))  # type: ignore[union-attr]
             out["ttft_seconds"] = round(d_sum / d_count, 1)
 
-    # ITL: per-output-token latency gauge (seconds) → ms; max across
-    # deployments/keys.
-    val = _vllm_max(_vllm_get_entry(metrics,
-        "litellm_deployment_latency_per_output_token"))
-    if val is not None:
-        out["itl_ms"] = round(val * 1000, 1)
-
     # E2E (proxy arrival → end of processing): lifetime mean (sum/count).
-    e2e_sum = _vllm_sum(_vllm_get_entry(metrics,
-        "litellm_request_total_latency_metric_sum"))
-    e2e_count = _vllm_sum(_vllm_get_entry(metrics,
-        "litellm_request_total_latency_metric_count"))
     if e2e_sum is not None and e2e_count is not None and e2e_count > 0:
         out["e2e_latency_seconds"] = round(e2e_sum / e2e_count, 1)
 
     # Upstream LLM API call latency: lifetime mean (excludes proxy auth +
     # queue overhead).
-    api_sum = _vllm_sum(_vllm_get_entry(metrics,
-        "litellm_llm_api_latency_metric_sum"))
-    api_count = _vllm_sum(_vllm_get_entry(metrics,
-        "litellm_llm_api_latency_metric_count"))
     if api_sum is not None and api_count is not None and api_count > 0:
         out["llm_api_latency_seconds"] = round(api_sum / api_count, 1)
 
@@ -1565,14 +1748,16 @@ def collect_litellm_metrics(
     new_prev: dict[str, Any] = {"ts": now}
     for key, val in (("gen", gen_total), ("prompt", prompt_total),
                      ("ttft_sum", ttft_sum), ("ttft_count", ttft_count),
-                     ("e2e_sum", e2e_sum), ("e2e_count", e2e_count)):
+                     ("e2e_sum", e2e_sum), ("e2e_count", e2e_count),
+                     ("api_sum", api_sum), ("api_count", api_count)):
         if val is not None:
             new_prev[key] = val
     if gen_by_model:
         new_prev["gen_by_model"] = gen_by_model
     if last_rate is not None:
         new_prev["last_rate"] = last_rate
-    new_prev["win"] = win
+    new_prev["snaps"] = snaps
+    new_prev["last_completion_ts"] = last_completion_ts
     _litellm_collector.set_prev(state_key, new_prev)
 
     _litellm_collector.record_good(state_key, out)
