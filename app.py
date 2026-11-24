@@ -142,9 +142,9 @@ def _validate_llms(entries: Any, fail) -> list[dict[str, Any]]:
         token = entry.get("token")
         if token is not None and not isinstance(token, str):
             fail(f"llms[{i}].token must be a string")
-        if token is not None and backend != "litellm":
-            log.warning("llms[%d].token ignored (only litellm uses a "
-                        "Bearer token)", i)
+        if token is not None and backend not in ("litellm", "strata"):
+            log.warning("llms[%d].token ignored (only litellm and strata "
+                        "use a Bearer token)", i)
             token = None
         primary = entry.get("primary", False)
         if not isinstance(primary, bool):
@@ -831,7 +831,7 @@ class MetricsCollector(threading.Thread):
             if data is not None:
                 data["backend"] = "litellm"
         elif target.backend == "strata":
-            data = llm.collect_strata_metrics(target.url,
+            data = llm.collect_strata_metrics(target.url, target.token,
                                           state_key=target.name)
             if data is not None:
                 data["backend"] = "strata"

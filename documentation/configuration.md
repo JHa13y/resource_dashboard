@@ -96,7 +96,7 @@ llms:
   - name: proxy
     backend: litellm
     url: http://127.0.0.1:4000
-    token: sk-...         # optional; Bearer header (litellm only)
+    token: sk-...         # optional; Bearer header (litellm, strata)
     primary: true         # optional; at most one (default: first entry)
     count_in_fleet_total: false  # optional; default true (see below)
   - name: saber-1

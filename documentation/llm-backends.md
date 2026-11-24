@@ -105,6 +105,9 @@ Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
 - Usage summary: total/gen tokens, prompt-cached %, uptime from `totals.since`.
 - Slot diagnosability exposes `state_seen` / `slots_busy` / `last_busy_ts` /
   `slots_state_mismatch` so a stuck slot is distinguishable from an idle engine.
+- `token` (in `llms:` entries) is sent as an `Authorization: Bearer` header;
+  required when the engine has an API key set (`--api-key`, `STRATA_API_KEY`,
+  or `"api_key"` in its config), optional when the engine has no key.
 
 Strata is a separate project: [github.com/Niko1221/Strata](https://github.com/Niko1221/Strata).
 

@@ -1839,9 +1839,15 @@ def _parse_strata_slots(data: Any,
 
 
 def collect_strata_metrics(
-    base_url: str, state_key: str = "primary"
+    base_url: str,
+    token: str | None = None,
+    state_key: str = "primary",
 ) -> dict[str, Any] | None:
     """Scrape a Strata inference engine ``/metrics`` and build the snapshot.
+
+    ``token`` adds an ``Authorization: Bearer`` header when the engine
+    has an API key set (``--api-key`` / ``STRATA_API_KEY`` / ``"api_key"``
+    in its config); harmless on an engine without a key (auth disabled).
 
     Strata serves a JSON document (not Prometheus text): ``engine``
     (model/version/context), ``live`` (state, queue, batch slots, live
@@ -1874,10 +1880,11 @@ def collect_strata_metrics(
                 return out
         return None
 
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        with urllib.request.urlopen(
-            base_url.rstrip("/") + "/metrics", timeout=2
-        ) as r:
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/metrics", headers=headers)
+        with urllib.request.urlopen(req, timeout=2) as r:
             body = r.read().decode()
         data = json.loads(body)
     except Exception:  # noqa: BLE001 – collector must never raise

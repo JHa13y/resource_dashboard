@@ -6132,13 +6132,20 @@ def _strata_doc(**over):
     return doc
 
 
-def make_strata_server(body: bytes):
+def make_strata_server(body: bytes, calls: list | None = None):
     """Side_effect for llm.urllib.request.urlopen serving Strata /metrics.
 
-    The Strata collector passes a plain URL string (no Request), unlike
-    the header-carrying LiteLLM path.
+    The Strata collector passes a urllib Request object (headers for the
+    optional Bearer token), so resolve ``full_url`` like the LiteLLM
+    fixture does and capture headers when *calls* is given (token tests).
     """
-    def fake_urlopen(url, timeout=None):
+    import urllib.request as _ur
+
+    def fake_urlopen(req, timeout=None):
+        url = getattr(req, "full_url", req)
+        if calls is not None:
+            headers = dict(req.header_items()) if isinstance(req, _ur.Request) else {}
+            calls.append((url, headers))
         if str(url).endswith("/metrics"):
             return _http_response(body)
         raise ConnectionRefusedError(f"no route for {url}")
@@ -6189,6 +6196,34 @@ def test_collect_strata_happy_path(reset_strata_state):
     assert result["config"]["version"] == "0.1.39"
     assert result["config"]["context"] == 262144
     assert result["config"]["parallel"] == 4
+
+
+def test_collect_strata_bearer_token_sent(reset_strata_state):
+    """A configured token is sent as an Authorization: Bearer header."""
+    from collectors.llm import collect_strata_metrics
+
+    body = json.dumps(_strata_doc()).encode()
+    calls: list = []
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(body, calls=calls)):
+        result = collect_strata_metrics("http://127.0.0.1:9998",
+                                       token="sk-123")
+
+    assert result is not None
+    url, headers = calls[0]
+    assert url == "http://127.0.0.1:9998/metrics"
+    # urllib capitalizes header names (e.g. "Authorization")
+    auth = [v for k, v in headers.items() if k.lower() == "authorization"]
+    assert auth == ["Bearer sk-123"]
+
+    # No token → no Authorization header (backward compatibility: a
+    # tokenless strata entry sends no auth header at all)
+    calls.clear()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(body, calls=calls)):
+        collect_strata_metrics("http://127.0.0.1:9998")
+    url, headers = calls[0]
+    assert all(k.lower() != "authorization" for k in headers)
 
 
 def test_collect_strata_rates_and_request_windows(reset_strata_state):
@@ -6509,8 +6544,8 @@ def test_default_view_invalid_exits(tmp_path):
 
 def _multi_strata_router(bodies: dict):
     """urlopen side_effect routing several Strata servers by host:port."""
-    def fake_urlopen(url, timeout=None):
-        u = str(url)
+    def fake_urlopen(req, timeout=None):
+        u = str(getattr(req, "full_url", req))
         if not u.endswith("/metrics"):
             raise ConnectionRefusedError(f"no route for {u}")
         for hostport, body in bodies.items():
@@ -6708,6 +6743,40 @@ def test_llms_config_validation_errors(tmp_path):
         p.write_text(text)
         with pytest.raises(SystemExit):
             load_config(str(p))
+
+
+def test_validate_llms_token_nulled_for_backend_without_token_support(caplog):
+    """W7: a `token` on a backend that cannot use one (vllm) is warned
+    and nulled — never silently accepted."""
+    from app import _validate_llms
+
+    def fail(msg):
+        raise SystemExit(msg)
+
+    with caplog.at_level(logging.WARNING, logger="app"):
+        clean = _validate_llms(
+            [{"name": "v", "backend": "vllm",
+              "url": "http://192.0.2.1:8000", "token": "sk-123"}],
+            fail)
+
+    assert clean[0]["token"] is None
+    assert any("token ignored" in m for m in caplog.messages)
+
+
+def test_validate_llms_token_kept_for_strata(caplog):
+    """W7: a `token` on a strata entry is kept (sent as a Bearer
+    header), not warned or nulled like other non-litellm backends."""
+    from app import _validate_llms
+
+    def fail(msg):
+        raise SystemExit(msg)
+
+    clean = _validate_llms(
+        [{"name": "s", "backend": "strata",
+          "url": "http://192.0.2.1:8080", "token": "sk-123"}],
+        fail)
+
+    assert clean[0]["token"] == "sk-123"
 
 
 def test_llms_config_count_in_fleet_total_defaults_true(tmp_path):
