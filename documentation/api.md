@@ -65,6 +65,19 @@ Notes:
   so version skew is safe in both directions); fleet consumers (strip, chart, total)
   omit those entries — a system whose targets are all excluded sums to a null gap,
   not a zero.
+- **`active_requests`** (W6) — the concurrency gauge: how many LLM generations are
+  running right now, per `llms` entry. **Absent = unknown, `0` = zero running** — a
+  true zero is always emitted, never omitted (deliberately the inverse of the rate-key
+  rule, which omits unknowns). Only the four engine backends (`llama`, `vllm`,
+  `strata`, `saber`) ever carry it; the **litellm proxy never does** — its
+  `requests_processing` is `litellm_in_flight_requests`, which counts all HTTP
+  (health checks, model listing, the UI, this dashboard's own 1 Hz `/metrics`
+  scrape), not running generations. `down` placeholders never carry it. The slim
+  fleet projection (`systems[].metrics.llms`) carries `active_requests` and
+  `requests_waiting` alongside the rate keys; fleet consumers (the strip's **Active**
+  column, the sums) exclude `count_in_fleet_total: false` entries and skip absent/
+  `null` values — a system whose engines are all remote/proxied contributes a gap,
+  not a zero.
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown — the first scrape, and a litellm proxy that is up but has completed nothing
   since process start or a window reseed — never reported as `0`. A litellm `0.0` means

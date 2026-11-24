@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -488,7 +489,15 @@ def test_fleet_projection_local_llms_carry_name():
     """T5 CHANGES r1: the local projection's llms entries carry `name`
     (the UI keys the per-target trend buffers by name; a nameless entry
     would key the buffer by JS `undefined` and leave the local LLM card
-    chart permanently empty)."""
+    chart permanently empty).
+
+    W6 CONTRACT EXTENSION (intentional, not collateral to get green):
+    the slim projection now also carries the two measurement keys the
+    fleet strip consumes (`active_requests`, `requests_waiting`), so the
+    counted entries' exact key set grows from 4 to 6 keys. The values
+    are `None` here because the fixture entries carry no measurement
+    keys — absent stays absent, and a true 0 would be carried as 0.
+    """
     from app import MetricsCollector
 
     collector = MetricsCollector(poll_interval=0.1)
@@ -512,10 +521,15 @@ def test_fleet_projection_local_llms_carry_name():
     # per-target trend buffers by the real target name, not `undefined`).
     assert len(lm["llms"]) == 2
     assert [e["name"] for e in lm["llms"]] == ["primary", "second"]
-    # name is the only addition to the slim llms projection.
+    # W6 contract extension (intentional): the slim projection now also
+    # carries the two measurement keys the fleet strip consumes
+    # (active_requests, requests_waiting). The counted entries keep the
+    # exact slim key set — now six keys — with None values here (the
+    # fixture entries carry no measurement keys; absent stays absent).
     for e in lm["llms"]:
         assert set(e.keys()) == {"status", "name", "gen_tokens_per_s",
-                                 "backend"}
+                                 "backend", "active_requests",
+                                 "requests_waiting"}
 
 
 def test_fleet_projection_local_carries_count_flag_only_when_excluded():
@@ -523,7 +537,10 @@ def test_fleet_projection_local_carries_count_flag_only_when_excluded():
     ONLY when false. A counted entry must keep the exact slim key set
     (the UI keys its buffers by name; an unconditional key would break
     the exact-key-set contract and make default payloads non-
-    byte-identical)."""
+    byte-identical). W6 contract extension: the exact set now
+    includes the two measurement keys the fleet strip consumes
+    (active_requests, requests_waiting) — the same intentional
+    extension as test_fleet_projection_local_llms_carry_name."""
     from app import MetricsCollector
 
     collector = MetricsCollector(poll_interval=0.1)
@@ -547,9 +564,14 @@ def test_fleet_projection_local_carries_count_flag_only_when_excluded():
     # Counted: the key is ABSENT (absent == counted on the wire).
     assert "count_in_fleet_total" not in by_name["primary"]
     # The counted entry keeps the exact slim key set (backward compat).
+    # W6 contract extension (same intentional extension as
+    # test_fleet_projection_local_llms_carry_name): the set now
+    # includes the two measurement keys the fleet strip consumes
+    # (active_requests, requests_waiting).
     assert set(by_name["primary"].keys()) == {"status", "name",
                                              "gen_tokens_per_s",
-                                             "backend"}
+                                             "backend", "active_requests",
+                                             "requests_waiting"}
 
 
 def test_fleet_projection_peer_full():
@@ -9329,3 +9351,246 @@ def test_t14_two_amd_cards_distinct_bdf_survive_merge():
     merged = _merge_gpu_lists([], amd)
     assert [g["index"] for g in merged] == [0, 1]
     assert [g["vendor"] for g in merged] == ["amd", "amd"]
+
+
+# ---------------------------------------------------------------------------
+# W6 — active_requests: fleet concurrency gauge
+# ---------------------------------------------------------------------------
+# Behavioural tests exercise the real _collect_one / _fleet_llm_entry /
+# _collect paths (collectors patched at the collectors.llm boundary).
+
+def test_active_requests_emitted_per_backend():
+    """W6: the four engine backends each produce active_requests (an
+    int — requests_processing is round(x, 1), a concurrency count must
+    be an int), gated on the concrete data["backend"]."""
+    from app import LLMTarget, MetricsCollector
+
+    for backend, fn in (("llama", "collect_llama_metrics"),
+                       ("vllm", "collect_vllm_metrics"),
+                       ("strata", "collect_strata_metrics"),
+                       ("saber", "collect_saber_metrics")):
+        collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+            LLMTarget("t", backend, "http://h:8080")])
+        with patch(f"collectors.llm.{fn}",
+                   return_value={"status": "up", "requests_processing": 2.0}):
+            data = collector._collect_one(collector.llm_targets[0])
+        assert data["backend"] == backend
+        assert data["active_requests"] == 2
+        assert isinstance(data["active_requests"], int)
+
+
+def test_active_requests_vllm_and_strata_emit_zero_when_idle():
+    """W6: vllm and strata emit 0 (the key IS PRESENT), not absent,
+    when idle — absent means unknown, never "zero" (deliberately the
+    inverse of W2's emit-only-when-false rule, which is right for a
+    policy flag and wrong for a measurement)."""
+    from app import LLMTarget, MetricsCollector
+
+    for backend, fn in (("vllm", "collect_vllm_metrics"),
+                       ("strata", "collect_strata_metrics")):
+        collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+            LLMTarget("t", backend, "http://h:8080")])
+        with patch(f"collectors.llm.{fn}",
+                   return_value={"status": "up", "requests_processing": 0.0}):
+            data = collector._collect_one(collector.llm_targets[0])
+        assert "active_requests" in data
+        assert data["active_requests"] == 0
+
+
+def test_active_requests_litellm_never_carries():
+    """W6 (load-bearing): the litellm proxy NEVER carries
+    active_requests — its requests_processing is
+    litellm_in_flight_requests, which counts ALL HTTP (health checks,
+    model listing, the UI, this dashboard's own 1 Hz /metrics scrape)
+    and must not feed a concurrency total. The existing
+    requests_processing field is untouched."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("p", "litellm", "http://p:4000")])
+    with patch("collectors.llm.collect_litellm_metrics",
+               return_value={"status": "up", "requests_processing": 7.0}):
+        data = collector._collect_one(collector.llm_targets[0])
+    assert "active_requests" not in data
+    assert data["requests_processing"] == 7.0
+
+
+def test_active_requests_auto_path_reads_concrete_backend():
+    """W6: on the auto path target.backend is the literal "auto"; the
+    gate must read the CONCRETE data["backend"] — an auto-resolved
+    strata engine carries active_requests (gating on target.backend
+    would silently drop every auto-resolved engine from the total)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto",
+                                 llm_targets=[LLMTarget("primary", "auto",
+                                                       None)])
+    with patch("collectors.llm.collect_vllm_metrics", return_value=None), \
+         patch("collectors.llm.collect_litellm_metrics", return_value=None), \
+         patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up", "requests_processing": 4.0}):
+        data = collector._collect_one(collector.llm_targets[0])
+    assert data["backend"] == "strata"
+    assert data["active_requests"] == 4
+
+
+def test_active_requests_unknown_backend_omitted():
+    """W6: a backend not in _ACTIVE_GAUGE_BACKENDS (a future 6th
+    backend) must not contribute an unverified meaning — the entry is
+    a down placeholder without active_requests."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("x", "quantum", "http://x:8080")])
+    data = collector._collect_one(collector.llm_targets[0])
+    assert data["status"] == "down"
+    assert "active_requests" not in data
+
+
+def test_active_requests_down_placeholder_omitted():
+    """W6: a down placeholder never carries active_requests (absent =
+    unknown, never a false zero)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "strata", "http://s:8080")])
+    with patch("collectors.llm.collect_strata_metrics", return_value=None):
+        data = collector._collect_one(collector.llm_targets[0])
+    assert data["status"] == "down"
+    assert "active_requests" not in data
+
+
+def test_fleet_llm_entry_carries_active_and_waiting():
+    """W6: _fleet_llm_entry carries both new keys; 0 is carried as 0
+    (a true zero, not unknown) and an absent source value stays absent
+    (None — never a fabricated 0)."""
+    from app import _fleet_llm_entry
+
+    e = _fleet_llm_entry({"name": "s", "status": "up", "backend": "strata",
+                         "active_requests": 0, "requests_waiting": 2})
+    assert e["active_requests"] == 0
+    assert e["requests_waiting"] == 2
+    e = _fleet_llm_entry({"name": "p", "status": "up", "backend": "litellm"})
+    assert e["active_requests"] is None
+    assert e["requests_waiting"] is None
+
+
+def test_active_requests_cross_tier_consistency():
+    """W6: systems[].metrics.llms[] values equal the top-level llms[]
+    values for the same entry name — 0 carried as 0, absent carried as
+    None (the projection's e.get() semantics)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "strata", "http://s:8080"),
+        LLMTarget("p", "litellm", "http://p:4000")])
+    with patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up", "requests_processing": 0.0}), \
+         patch("collectors.llm.collect_litellm_metrics",
+               return_value={"status": "up", "requests_processing": 7.0}):
+        collector._llm_latest = [
+            collector._collect_one(t) for t in collector.llm_targets]
+    with patch("collectors.gpu.collect_gpu_metrics", return_value=[]), \
+         patch("app.collect_swap_metrics", return_value=None), \
+         patch("app.collect_host_health_metrics",
+               return_value={"psi_mem_avg10": None, "d_state_procs": 0}):
+        snapshot = collector._collect()
+    top = {e["name"]: e for e in snapshot["llms"]}
+    proj = {e["name"]: e
+            for e in snapshot["systems"][0]["metrics"]["llms"]}
+    # strata idle: 0 is carried as 0 in BOTH tiers.
+    assert top["s"]["active_requests"] == 0
+    assert proj["s"]["active_requests"] == 0
+    # litellm: absent at top level, None in the projection.
+    assert "active_requests" not in top["p"]
+    assert proj["p"]["active_requests"] is None
+    # Cross-tier consistency (absent == None via .get()).
+    for name in ("s", "p"):
+        assert top[name].get("active_requests") == proj[name]["active_requests"]
+        assert (top[name].get("requests_waiting")
+                == proj[name]["requests_waiting"])
+
+
+# ---------------------------------------------------------------------------
+# W6 — STRUCTURAL guards (templates/index.html)
+# ---------------------------------------------------------------------------
+# STRUCTURAL, not behavioural: this repo has no JS test harness and CI
+# is Python-only, so these textually assert the W6 shapes (gap-fill,
+# column alignment, the mislabel fix). They catch a regression that
+# removes/misplaces the shape; they do not execute the JS.
+
+def test_structural_gaptick_fills_active_and_waiting():
+    """W6 (STRUCTURAL): gapTick must push null into BOTH new history
+    arrays (a buffer created by freshHist() but not gap-filled would
+    permanently drift out of tail alignment and draw a
+    plausible-but-wrong series — invisible to CI), and freshHist must
+    define both."""
+    html = _read_index_html()
+    m = re.search(r"function gapTick\(h\) \{(.*?)\n\}", html, re.S)
+    assert m, "gapTick not found"
+    assert "h.active.push(null)" in m.group(1), (
+        "W6: gapTick must gap-fill h.active")
+    assert "h.waiting.push(null)" in m.group(1), (
+        "W6: gapTick must gap-fill h.waiting")
+    m = re.search(r"function freshHist\(\) \{(.*?)\n\}", html, re.S)
+    assert m, "freshHist not found"
+    assert "active: []" in m.group(1), "W6: freshHist must define active"
+    assert "waiting: []" in m.group(1), "W6: freshHist must define waiting"
+
+
+def test_structural_fleet_strip_column_counts_match():
+    """W6 (STRUCTURAL): the strip header cell count, the row cell
+    count and the .fleet-row grid track count must all agree (catches
+    a column off-by-one). The 6th cell (Active) is
+    DOM-constructed and appended, so it is counted from its
+    construction (exactly one cell, no nested span)."""
+    html = _read_index_html()
+    m = re.search(r"\.fleet-row \{[^}]*?grid-template-columns:\s*([^;]+);",
+                 html)
+    assert m, ".fleet-row grid-template-columns not found"
+    tracks = len(m.group(1).split())
+    m = re.search(r"head\.innerHTML = (.*?)strip\.appendChild\(head\);",
+                 html, re.S)
+    assert m, "head.innerHTML not found"
+    head = m.group(1)
+    head_cells = (head.count('class="fleet-val"')
+                  + head.count("<span>System</span>"))
+    m = re.search(r"row\.innerHTML =\n(.*?)\n\s*row\.appendChild\(activeCell\);",
+                 html, re.S)
+    assert m, "row.innerHTML not found"
+    row = m.group(1)
+    row_cells = (row.count('class="fleet-name"')
+                 + row.count('class="fleet-val"'))
+    assert "row.appendChild(activeCell)" in html, (
+        "W6: the Active cell must be appended to the row")
+    m = re.search(
+        r"const activeCell = document\.createElement\('span'\);(.*?)"
+        r"\n\s*row\.innerHTML =", html, re.S)
+    assert m, "activeCell construction not found"
+    active = m.group(1)
+    assert "activeCell.className = 'fleet-val'" in active
+    assert "createElement('span')" not in active, (
+        "W6: the Active cell must be a single cell (no nested span)")
+    assert "<span" not in active
+    row_cells += 1  # the activeCell
+    assert tracks == head_cells == row_cells, (
+        f"W6 column off-by-one: {tracks} tracks, {head_cells} header "
+        f"cells, {row_cells} row cells")
+
+
+def test_structural_litellm_busy_label_dynamic():
+    """W6 (STRUCTURAL): the busy-gauge mislabel is fixed — no "in
+    flight" string remains attached to requests_processing, the gauge
+    label has its own class (mirrors .llm-prompt-label /
+    .llm-ctx-label), the engines get the per-backend label, and the
+    litellm label is set dynamically."""
+    html = _read_index_html()
+    assert "requests_processing ?? 0} in flight" not in html, (
+        "W6: no 'in flight' may remain attached to requests_processing")
+    assert 'class="gauge-label llm-busy-label"' in html, (
+        "W6: the busy-gauge label must have its own class")
+    assert (html.count("textContent = 'Requests (active / waiting)'")
+            == 4), (
+        "W6: all four engine branches must set the per-backend label")
+    assert "textContent = 'HTTP requests in flight'" in html, (
+        "W6: the litellm label must be set dynamically")

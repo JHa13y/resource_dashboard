@@ -340,13 +340,15 @@
     /* ---- Fleet summary strip ---- */
     .fleet-row {
       display: grid;
-      grid-template-columns: 2fr 1fr 1fr 1fr 1.2fr;
+      grid-template-columns: 2fr 1fr 1fr 1fr 1.2fr 1fr;
       gap: 8px;
       align-items: center;
       padding: 6px 0;
       border-bottom: 1px solid rgba(255,255,255,.06);
       font-size: 0.85rem;
     }
+
+    .fleet-wait { color: var(--muted); font-size: 0.7em; }
 
     .fleet-row.head {
       color: var(--muted);
@@ -424,7 +426,7 @@
         </div>
         <div class="gauge">
           <div class="gauge-value llm-busy">–</div>
-          <div class="gauge-label">Requests (processing/deferred)</div>
+          <div class="gauge-label llm-busy-label">Requests (processing/deferred)</div>
         </div>
         <div class="gauge">
           <div class="gauge-value llm-ctx">–</div>
@@ -544,7 +546,7 @@ function detailMetrics(name) {
 }
 
 function freshHist() {
-  return { labels: [], gen: [], prompt: [], perModel: {} };
+  return { labels: [], gen: [], prompt: [], active: [], waiting: [], perModel: {} };
 }
 
 /* Per-system line colors (stable: color = position in the sorted
@@ -639,6 +641,10 @@ function updateSystemEntry(name, status, metrics) {
       h.labels.push(nowLabel());
       h.gen.push(entry.gen_tokens_per_s ?? null);
       h.prompt.push(entry.prompt_tokens_per_s ?? null);
+      // W6: the concurrency buffers grow on the same tick (?? null so
+      // a missing key — older peer/build — is a gap, not a zero).
+      h.active.push(entry.active_requests ?? null);
+      h.waiting.push(entry.requests_waiting ?? null);
       const byModel = entry.gen_tokens_per_s_by_model;
       if (byModel && Object.keys(byModel).length > 1) {
         for (const model of Object.keys(byModel)) {
@@ -651,6 +657,8 @@ function updateSystemEntry(name, status, metrics) {
       h.labels.shift();
       h.gen.shift();
       h.prompt.shift();
+      h.active.shift();
+      h.waiting.shift();
       for (const k of Object.keys(h.perModel)) h.perModel[k].shift();
     }
   }
@@ -660,6 +668,11 @@ function gapTick(h) {
   h.labels.push(nowLabel());
   h.gen.push(null);
   h.prompt.push(null);
+  // W6: gap-fill BOTH new arrays — a buffer created by freshHist() but
+  // not gap-filled here would permanently drift out of tail alignment
+  // and draw a plausible-but-wrong series (invisible to CI).
+  h.active.push(null);
+  h.waiting.push(null);
   for (const k of Object.keys(h.perModel)) h.perModel[k].push(null);
 }
 
@@ -704,6 +717,22 @@ function systemLabels(s) {
   return best;
 }
 
+/* Fleet Active column (W6): sum of the system's per-target
+   concurrency gauges over the LATEST payload (the strip renders from
+   mm.llms, not the trend buffers, so a plain reduce over
+   normalizeLlms(mm) entries is correct here). W2: targets flagged
+   count_in_fleet_total: false are excluded (absent key == counted).
+   Skips null/undefined; returns null when nothing contributes — a
+   null gap, never a false zero: a proxy-only system (litellm never
+   carries active_requests) must not read as "0 active". */
+function fleetSum(mm, key, systemName) {
+  const vals = normalizeLlms(mm, systemName)
+    .filter(e => e.count_in_fleet_total !== false)
+    .filter(e => e.status === 'up' || e.status === 'stale')
+    .map(e => e[key]).filter(v => v != null);
+  return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+}
+
 /* Fleet summary strip: one row per system
    (name + status dot + CPU % + mem % + GPU % max + LLM gen tokens/s). */
 function updateFleetStrip(systems) {
@@ -713,7 +742,8 @@ function updateFleetStrip(systems) {
   head.className = 'fleet-row head';
   head.innerHTML = '<span>System</span><span class="fleet-val">CPU</span>' +
     '<span class="fleet-val">Mem</span><span class="fleet-val">GPU</span>' +
-    '<span class="fleet-val">Gen tok/s</span>';
+    '<span class="fleet-val">Gen tok/s</span>' +
+    '<span class="fleet-val">Active</span>';
   strip.appendChild(head);
   for (const s of systems) {
     const mm = s.metrics || {};
@@ -737,12 +767,33 @@ function updateFleetStrip(systems) {
       .map(e => e.gen_tokens_per_s).filter(v => v != null);
     const genVal = gens.length
       ? Math.round(gens.reduce((a, b) => a + b, 0) * 10) / 10 : null;
+    // Active (W6): summed concurrency gauge; null when nothing
+    // contributes (a proxy-only system must read as a gap, never
+    // "0 active"). Waiting > 0 appends a muted +N superscript.
+    const activeVal = fleetSum(mm, 'active_requests', s.name);
+    const waitingVal = fleetSum(mm, 'requests_waiting', s.name);
+    const activeCell = document.createElement('span');
+    activeCell.className = 'fleet-val';
+    if (activeVal == null) {
+      activeCell.textContent = '–';
+      activeCell.title = 'No locally-scraped engine on this system exposes a concurrency gauge (a proxy-only system does not report running generations)';
+    } else {
+      activeCell.textContent = String(activeVal);
+      if (waitingVal != null && waitingVal > 0) {
+        const sup = document.createElement('sup');
+        sup.className = 'fleet-wait';
+        sup.title = `${waitingVal} waiting`;
+        sup.textContent = `+${waitingVal}`;
+        activeCell.appendChild(sup);
+      }
+    }
     row.innerHTML =
       `<span class="fleet-name"><span class="dot ${dotClass(s.status)}"></span>${s.name}</span>` +
       `<span class="fleet-val">${mm.cpu != null ? `${mm.cpu}%` : '–'}</span>` +
       `<span class="fleet-val">${mm.memory && mm.memory.percent != null ? `${mm.memory.percent}%` : '–'}</span>` +
       `<span class="fleet-val">${gpuVal != null ? gpuVal : '–'}</span>` +
       `<span class="fleet-val">${genVal != null ? genVal : '–'}</span>`;
+    row.appendChild(activeCell);
     strip.appendChild(row);
   }
 }
@@ -1461,6 +1512,10 @@ class LLMCard {
       this.q('.llm-saber-details').style.display = 'none';
       this.q('.llm-usage').style.display = 'none';
       this.q('.llm-proc').style.display = 'none';
+      // W6: the busy-gauge label falls back to the static neutral
+      // default for the down case (the value keeps its last state).
+      this.q('.llm-busy-label').textContent = 'Requests (processing/deferred)';
+      this.q('.llm-busy-label').removeAttribute('title');
       this.updateSlots([]);
       this.q('.llm-slots-note').style.display = 'none';
       this.setSeries(tstate && tstate.hist);
@@ -1536,8 +1591,14 @@ class LLMCard {
     const genEl = this.q('.llm-gen');
     const promptEl = this.q('.llm-prompt');
     const busyEl = this.q('.llm-busy');
+    const busyLabelEl = this.q('.llm-busy-label');
     const ctxEl = this.q('.llm-ctx');
     const ctxLabelEl = ctxEl.parentElement.querySelector('.gauge-label');
+
+    // W6: the busy-gauge label defaults to the static neutral text
+    // (the unknown-backend case); each known backend overrides it.
+    busyLabelEl.textContent = 'Requests (processing/deferred)';
+    busyLabelEl.removeAttribute('title');
 
     genEl.textContent = m.gen_tokens_per_s != null ? m.gen_tokens_per_s : '–';
     promptEl.textContent = m.prompt_tokens_per_s != null ? m.prompt_tokens_per_s : '–';
@@ -1548,12 +1609,14 @@ class LLMCard {
         ? `Prompt tokens/s (last 5 reqs) · last ${fmtTok(m.prompt_last.total)} tok · ${m.prompt_last.pct_cached}% cached`
         : `Prompt tokens/s (last 5 reqs) · cached ${m.prompt_cached_tokens_per_s != null ? m.prompt_cached_tokens_per_s : '–'}`;
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_deferred ?? 0}`;
+      busyLabelEl.textContent = 'Requests (active / waiting)';
       ctxEl.textContent = m.context_tokens_max != null ? m.context_tokens_max : '–';
       ctxEl.style.color = '';
       ctxLabelEl.textContent = 'Context high-water (tokens)';
     } else if (backend === 'vllm') {
       this.q('.llm-prompt-label').textContent = 'Prompt tokens/s (last 5 reqs)';
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_waiting ?? 0}`;
+      busyLabelEl.textContent = 'Requests (active / waiting)';
       const kvPct = m.kv_cache_usage_pct;
       ctxEl.textContent = kvPct != null ? `${kvPct}%` : '–';
       ctxEl.style.color = kvPct != null ? colorFor(kvPct) : '';
@@ -1565,6 +1628,7 @@ class LLMCard {
       // time, vLLM-style).
       this.q('.llm-prompt-label').textContent = 'Prompt tokens/s (last 5 reqs)';
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_waiting ?? 0}`;
+      busyLabelEl.textContent = 'Requests (active / waiting)';
       const reusePct = m.prefix_cache_hit_pct;
       ctxEl.textContent = reusePct != null ? `${reusePct}%` : '–';
       ctxEl.style.color = reusePct != null ? colorFor(reusePct) : '';
@@ -1577,6 +1641,7 @@ class LLMCard {
       // last-5-requests aggregate.
       this.q('.llm-prompt-label').textContent = 'Prompt tokens/s';
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_waiting ?? 0}`;
+      busyLabelEl.textContent = 'Requests (active / waiting)';
       const kvPct = m.kv_cache_usage_pct;
       ctxEl.textContent = kvPct != null ? `${kvPct}%` : '–';
       ctxEl.style.color = kvPct != null ? colorFor(kvPct) : '';
@@ -1584,13 +1649,27 @@ class LLMCard {
     } else {
       // LiteLLM: provider-side prompt-cache % replaces context high-water
       this.q('.llm-prompt-label').textContent = 'Prompt tokens/s';
-      busyEl.textContent = `${m.requests_processing ?? 0} in flight`;
+      // W6: the old value suffix ("in flight" appended to
+      // m.requests_processing) was a mislabel — the gauge counts ALL
+      // HTTP, not generations. The label (not the value) says what it
+      // is.
+      busyEl.textContent = `${m.requests_processing ?? 0}`;
+      busyLabelEl.textContent = 'HTTP requests in flight';
+      busyLabelEl.title = 'Counts every HTTP request the proxy is handling — /health checks, /v1/models, the proxy UI, and this dashboard\'s own 1 Hz /metrics scrape. Not a count of running generations.';
       const pcPct = m.prefix_cache_hit_pct;
       ctxEl.textContent = pcPct != null ? `${pcPct}%` : '–';
       ctxEl.style.color = '';
       ctxEl.title = pcPct != null ? '' :
           'No cached-token reports from the provider (prompt caching not in use)';
       ctxLabelEl.textContent = 'Prompt cache % (provider)';
+    }
+
+    // W6: saturation tooltip on the busy gauge (llama/strata carry
+    // total_slots): "3 of 3 slots busy" — no new payload keys.
+    if (m.total_slots != null && m.requests_processing != null) {
+      busyEl.title = `${m.requests_processing} of ${m.total_slots} slots busy`;
+    } else {
+      busyEl.removeAttribute('title');
     }
 
     /* Spec-decode accept rate (lifetime); hidden when spec decode is off */

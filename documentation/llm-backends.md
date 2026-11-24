@@ -160,3 +160,18 @@ against a real multi-engine deployment**.
 
 Saber is a separate project:
 [github.com/GGZ14/saber-engine](https://github.com/GGZ14/saber-engine).
+
+## Concurrency gauge (`active_requests`)
+
+The fleet strip's **Active** column shows how many LLM generations are running
+right now. Only the four engine backends expose a concurrency gauge
+(`requests_processing`): llama.cpp (busy slots), vLLM
+(`vllm:num_requests_running`, **summed** across engines), Strata (`live.running`)
+and Saber (`saber:num_requests_running`, **max-aggregated** across engines —
+frozen O1). Because vLLM sums and Saber takes the max, a TP>1 box can read
+differently per backend. The **LiteLLM proxy never contributes**: its
+`requests_processing` is `litellm_in_flight_requests`, which counts all HTTP
+(health checks, model listing, the UI, this dashboard's own 1 Hz `/metrics`
+scrape), not running generations — so a proxy-only system contributes a gap,
+not a zero. vLLM's `kv_cache_max_concurrency` ceiling is **not** parsed
+(deferred), so the column is a bare count, never a `n/m` fraction.

@@ -60,7 +60,7 @@ merges. No agents, no SSH, no new software — collection stays local where the 
 
 The UI adds a tab row (**Fleet** + one tab per system) with a status dot per system (green
 up / yellow stale / red down). The Fleet view shows a summary strip (per-system CPU / mem /
-GPU / LLM tokens/s) and a fleet **tokens/s chart** (total as a filled area, each system a
+GPU / LLM tokens/s / **Active**) and a fleet **tokens/s chart** (total as a filled area, each system a
 non-filled line over it). Per-system tabs render the full detail view from that system's own
 data, and trend buffers are kept **per system**, so switching tabs restores history instead
 of resetting it. Fleet aggregation sums each system's `llms` entries (`up` + `stale`),
@@ -72,6 +72,15 @@ a false zero. Engines differ in time base: a request-windowed engine (litellm) *
 rate between completions while wall-clock engines fall to `0` at once, so a system's
 `Gen tok/s` can stay elevated for up to the 120 s hold window (`_LITELLM_RATE_HOLD_S`, a
 constant) after traffic stops.
+
+The strip's **Active** column (per-system running generations, with a muted `+N`
+superscript for waiting requests) sums each system's `llms` entries'
+`active_requests` the same way the tokens/s total does — `up` + `stale`, omitting
+`count_in_fleet_total: false` — and **excludes proxies for the same reason**: the
+litellm in-flight gauge counts all HTTP, including this dashboard's own 1 Hz `/metrics`
+scrape, so it must never feed a concurrency total. A system whose engines are all
+remote/proxied contributes a **gap, not a zero** (the column renders `–`, and the sum
+skips it).
 
 To keep the payload small, `systems[].metrics` is a **slim projection** — just what the fleet
 strip needs — and the local entry's data is not re-embedded (the local detail tab reads the

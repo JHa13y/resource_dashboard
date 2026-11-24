@@ -81,6 +81,15 @@ _CONFIG_VIEWS = ("local", "fleet")
 # Backend set for named multi-LLM targets (no auto: auto is probe-chain
 # sugar for the implicit single "primary" target only).
 _CONFIG_TARGET_BACKENDS = ("llama", "vllm", "litellm", "strata", "saber")
+# Backends whose `requests_processing` is a genuine concurrency gauge
+# (busy slots / in-batch requests, instantaneous). litellm is
+# deliberately EXCLUDED: its `requests_processing` is
+# `litellm_in_flight_requests`, which counts ALL HTTP the proxy is
+# handling — /health, /v1/models, the proxy UI, and this dashboard's
+# own 1 Hz /metrics scrape (measured: reported = engine_concurrency +
+# poller_count) — so it must never feed a concurrency total. A future
+# 6th backend must not contribute an unverified meaning either.
+_ACTIVE_GAUGE_BACKENDS = ("llama", "vllm", "strata", "saber")
 _LLM_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}$")
 
 # Legacy single-backend settings keys; `llms` conflicts with any of them
@@ -527,14 +536,23 @@ def _fleet_llm_entry(e: dict[str, Any]) -> dict[str, Any]:
 
     W2: ``count_in_fleet_total`` is carried **only when false** — the
     wire contract is absent == counted (the JS reads ``!== false`` as
-    counted, so version skew is safe in both directions), and the
-    counted entries keep the exact slim key set (status, name,
-    gen_tokens_per_s, backend) the UI keys its buffers by.
+    counted, so version skew is safe in both directions).
+
+    W6 contract extension: the projection also carries the two
+    measurement keys the fleet strip consumes (``active_requests``,
+    ``requests_waiting``). ``e.get(...)`` keeps the semantics: an absent
+    source value stays absent (``None`` — unknown) and ``0`` is carried
+    as ``0`` (a true zero, not unknown). Version skew stays safe:
+    an older peer's entry lacks both keys, the JS treats missing as
+    unknown (renders ``–`` and the sum skips it), so a system whose
+    engines are all remote/proxied contributes a gap, not a zero.
     """
     entry = {"status": e.get("status"),
              "name": e.get("name"),
              "gen_tokens_per_s": e.get("gen_tokens_per_s"),
-             "backend": e.get("backend")}
+             "backend": e.get("backend"),
+             "active_requests": e.get("active_requests"),
+             "requests_waiting": e.get("requests_waiting")}
     if e.get("count_in_fleet_total") is False:
         entry["count_in_fleet_total"] = False
     return entry
@@ -888,6 +906,23 @@ class MetricsCollector(threading.Thread):
         # projection's exact-key-set contract relies on this).
         if not target.count_in_fleet_total:
             data["count_in_fleet_total"] = False
+        # W6: the fleet concurrency gauge. Gate on the CONCRETE backend
+        # (data["backend"]): on the auto path target.backend is the
+        # literal "auto" and gating on it would silently drop every
+        # auto-resolved engine from the total.
+        #
+        # Semantics that are load-bearing: emit `0` when the engine
+        # reports 0 — absent means UNKNOWN, never "zero". This
+        # deliberately diverges from W2's emit-only-when-false rule:
+        # that rule is right for a policy flag (absent == default) and
+        # wrong for a measurement (absent == unknown). Omitted for
+        # litellm (see _ACTIVE_GAUGE_BACKENDS), for any backend not in
+        # the tuple, and when the source key is missing. int():
+        # requests_processing is round(x, 1); a concurrency count must
+        # be an int.
+        if (data.get("backend") in _ACTIVE_GAUGE_BACKENDS
+                and data.get("requests_processing") is not None):
+            data["active_requests"] = int(data["requests_processing"])
         return data
 
     def stop(self, timeout: float = 2.0) -> None:
