@@ -540,12 +540,15 @@ def _fleet_llm_entry(e: dict[str, Any]) -> dict[str, Any]:
 
     W6 contract extension: the projection also carries the two
     measurement keys the fleet strip consumes (``active_requests``,
-    ``requests_waiting``). ``e.get(...)`` keeps the semantics: an absent
-    source value stays absent (``None`` — unknown) and ``0`` is carried
+    ``requests_waiting``). ``e.get(...)`` keeps the value semantics,
+    but the key is ALWAYS present: an absent source value is emitted
+    as a present key with ``None`` (unknown — the top-level
+    ``llms[]`` instead omits the key entirely), and ``0`` is carried
     as ``0`` (a true zero, not unknown). Version skew stays safe:
-    an older peer's entry lacks both keys, the JS treats missing as
-    unknown (renders ``–`` and the sum skips it), so a system whose
-    engines are all remote/proxied contributes a gap, not a zero.
+    an older peer's entry lacks both keys, the JS treats missing and
+    ``null`` alike (renders ``–`` and the sum skips it), so a system
+    whose engines are all remote/proxied contributes a gap, not a
+    zero.
     """
     entry = {"status": e.get("status"),
              "name": e.get("name"),
@@ -917,12 +920,12 @@ class MetricsCollector(threading.Thread):
         # that rule is right for a policy flag (absent == default) and
         # wrong for a measurement (absent == unknown). Omitted for
         # litellm (see _ACTIVE_GAUGE_BACKENDS), for any backend not in
-        # the tuple, and when the source key is missing. int():
+        # the tuple, and when the source key is missing. round():
         # requests_processing is round(x, 1); a concurrency count must
-        # be an int.
+        # be an int, rounded to nearest (not truncated).
         if (data.get("backend") in _ACTIVE_GAUGE_BACKENDS
                 and data.get("requests_processing") is not None):
-            data["active_requests"] = int(data["requests_processing"])
+            data["active_requests"] = round(data["requests_processing"])
         return data
 
     def stop(self, timeout: float = 2.0) -> None:

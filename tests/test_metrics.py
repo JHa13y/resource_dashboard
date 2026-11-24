@@ -496,7 +496,9 @@ def test_fleet_projection_local_llms_carry_name():
     fleet strip consumes (`active_requests`, `requests_waiting`), so the
     counted entries' exact key set grows from 4 to 6 keys. The values
     are `None` here because the fixture entries carry no measurement
-    keys — absent stays absent, and a true 0 would be carried as 0.
+    keys — in the projection, unknown is a PRESENT key with `null`
+    (the top-level `llms[]` omits the key instead), and a true 0
+    would be carried as 0.
     """
     from app import MetricsCollector
 
@@ -525,7 +527,9 @@ def test_fleet_projection_local_llms_carry_name():
     # carries the two measurement keys the fleet strip consumes
     # (active_requests, requests_waiting). The counted entries keep the
     # exact slim key set — now six keys — with None values here (the
-    # fixture entries carry no measurement keys; absent stays absent).
+    # fixture entries carry no measurement keys; in the projection,
+    # unknown is a PRESENT key with null — the top-level llms[] omits
+    # the key instead; a true 0 would be carried as 0).
     for e in lm["llms"]:
         assert set(e.keys()) == {"status", "name", "gen_tokens_per_s",
                                  "backend", "active_requests",
@@ -9462,8 +9466,8 @@ def test_active_requests_down_placeholder_omitted():
 
 def test_fleet_llm_entry_carries_active_and_waiting():
     """W6: _fleet_llm_entry carries both new keys; 0 is carried as 0
-    (a true zero, not unknown) and an absent source value stays absent
-    (None — never a fabricated 0)."""
+    (a true zero, not unknown) and an absent source value comes out
+    as a PRESENT key with None (never a fabricated 0)."""
     from app import _fleet_llm_entry
 
     e = _fleet_llm_entry({"name": "s", "status": "up", "backend": "strata",
@@ -9509,6 +9513,55 @@ def test_active_requests_cross_tier_consistency():
         assert top[name].get("active_requests") == proj[name]["active_requests"]
         assert (top[name].get("requests_waiting")
                 == proj[name]["requests_waiting"])
+
+
+def test_unknown_value_encoding_asymmetry_top_vs_projection():
+    """W6b: the two payload surfaces encode unknown differently — the
+    test that makes the api.md sentence true. For a single unknown
+    entry, the keys the projection carries (active_requests,
+    requests_waiting, and the projected rate key gen_tokens_per_s)
+    are ABSENT from the top-level llms[] entry's key set but PRESENT
+    with null in systems[].metrics.llms[] (the projection's e.get()
+    always inserts the key); a true 0 is preserved as 0 on BOTH
+    surfaces (never encoded as unknown)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("u", "strata", "http://u:8080"),
+        LLMTarget("z", "strata", "http://z:8080")])
+    with patch("collectors.llm.collect_strata_metrics",
+               side_effect=[
+                   {"status": "up"},  # unknown: no measurement keys
+                   {"status": "up", "requests_processing": 0.0,
+                    "requests_waiting": 0.0,
+                    "gen_tokens_per_s": 0.0},  # a true zero
+               ]):
+        collector._llm_latest = [
+            collector._collect_one(t) for t in collector.llm_targets]
+    with patch("collectors.gpu.collect_gpu_metrics", return_value=[]), \
+         patch("app.collect_swap_metrics", return_value=None), \
+         patch("app.collect_host_health_metrics",
+               return_value={"psi_mem_avg10": None, "d_state_procs": 0}):
+        snapshot = collector._collect()
+    top = {e["name"]: e for e in snapshot["llms"]}
+    proj = {e["name"]: e
+            for e in snapshot["systems"][0]["metrics"]["llms"]}
+    keys = ("active_requests", "requests_waiting", "gen_tokens_per_s")
+    # Unknown entry: absent at top level, present with null in the
+    # projection.
+    for k in keys:
+        assert k not in top["u"], (
+            f"W6b: unknown {k} must be ABSENT from the top-level "
+            "entry (never a false zero)")
+        assert k in proj["u"] and proj["u"][k] is None, (
+            f"W6b: unknown {k} must be PRESENT with null in the "
+            "projection (e.get() always inserts the key)")
+    # Zero entry: 0 preserved as 0 on BOTH surfaces.
+    for k in keys:
+        assert top["z"][k] == 0, (
+            f"W6b: a true 0 for {k} must be 0 at top level")
+        assert proj["z"][k] == 0, (
+            f"W6b: a true 0 for {k} must be 0 in the projection")
 
 
 # ---------------------------------------------------------------------------
@@ -9579,18 +9632,58 @@ def test_structural_fleet_strip_column_counts_match():
 
 
 def test_structural_litellm_busy_label_dynamic():
-    """W6 (STRUCTURAL): the busy-gauge mislabel is fixed — no "in
-    flight" string remains attached to requests_processing, the gauge
-    label has its own class (mirrors .llm-prompt-label /
-    .llm-ctx-label), the engines get the per-backend label, and the
-    litellm label is set dynamically."""
+    """W6b (STRUCTURAL): the busy-gauge label must name the value it
+    sits on — per-branch label↔value pairing. The llama branch pairs
+    'Requests (active / deferred)' with requests_deferred (its second
+    number is deferred — slots refused for insufficient context, not
+    queued); the vllm/strata/saber branches pair 'Requests (active /
+    waiting)' with requests_waiting; the fallback (litellm) branch
+    sets 'HTTP requests in flight'. W6b: this replaces the W6 count
+    assertion (a count of identical strings pinned the llama
+    mislabel); per-branch pairing cannot re-pin a mislabel. CI cannot
+    execute the template, so this greps the branch bodies."""
     html = _read_index_html()
     assert "requests_processing ?? 0} in flight" not in html, (
         "W6: no 'in flight' may remain attached to requests_processing")
     assert 'class="gauge-label llm-busy-label"' in html, (
         "W6: the busy-gauge label must have its own class")
-    assert (html.count("textContent = 'Requests (active / waiting)'")
-            == 4), (
-        "W6: all four engine branches must set the per-backend label")
-    assert "textContent = 'HTTP requests in flight'" in html, (
+    # The per-backend busy-gauge branch chain (scoped: the file has
+    # other `if (backend === 'llama')` blocks, e.g. peak ctx).
+    m = re.search(
+        r"(if \(backend === 'llama'\) \{.*?\n    \}\n\n"
+        r"    // W6: saturation tooltip)", html, re.S)
+    assert m, "W6b: the per-backend busy-gauge branch chain not found"
+    chain = m.group(1)
+    branches = {}
+    for bm in re.finditer(
+            r"backend === '(\w+)'\) \{(.*?)(?=\} else if \(backend === "
+            r"|\} else \{)", chain, re.S):
+        branches[bm.group(1)] = bm.group(2)
+    assert set(branches) == {"llama", "vllm", "strata", "saber"}, (
+        "W6b: the four named busy-gauge branches must be present")
+    # llama: the label names the value — deferred, not waiting.
+    assert "requests_deferred" in branches["llama"], (
+        "W6b: the llama busy value must be requests_processing/"
+        "requests_deferred")
+    assert ("textContent = 'Requests (active / deferred)'"
+            in branches["llama"]), (
+        "W6b: the llama branch label must be 'Requests (active / "
+        "deferred)' (its second number is deferred, not queued)")
+    # vllm / strata / saber: the label names the value — waiting.
+    for name in ("vllm", "strata", "saber"):
+        assert "requests_waiting" in branches[name], (
+            f"W6b: the {name} busy value must be "
+            "requests_processing/requests_waiting")
+        assert ("textContent = 'Requests (active / waiting)'"
+                in branches[name]), (
+            f"W6b: the {name} branch label must be 'Requests (active / "
+            "waiting')")
+    # litellm (the fallback branch): its own label, set dynamically.
+    m2 = re.search(r"\} else \{(.*)$", chain, re.S)
+    assert m2, "W6b: the fallback (litellm) busy branch not found"
+    assert ("textContent = 'HTTP requests in flight'" in m2.group(1)), (
         "W6: the litellm label must be set dynamically")
+    for name, body in branches.items():
+        assert "textContent = 'HTTP requests in flight'" not in body, (
+            f"W6b: 'HTTP requests in flight' belongs to the fallback "
+            f"(litellm) branch, not {name}")

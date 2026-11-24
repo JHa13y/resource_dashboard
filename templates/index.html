@@ -268,6 +268,13 @@
         grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
       }
 
+      /* W6b: the 6-track strip is tight on narrow screens — keep the
+         tracks (the column-count contract), shrink gap + type. */
+      .fleet-row {
+        gap: 4px;
+        font-size: 0.7rem;
+      }
+
       .chart-wrap {
         height: 150px;
       }
@@ -776,7 +783,13 @@ function updateFleetStrip(systems) {
     activeCell.className = 'fleet-val';
     if (activeVal == null) {
       activeCell.textContent = '–';
-      activeCell.title = 'No locally-scraped engine on this system exposes a concurrency gauge (a proxy-only system does not report running generations)';
+      // W6b: a down system (or one with no metrics at all)
+      // contributes nothing because it is UNREACHABLE — say that.
+      // The "no engine exposes a gauge" wording is for the
+      // genuinely-unknown case (an up, proxy-only system).
+      activeCell.title = (s.status === 'down' || !s.metrics)
+        ? 'System unreachable (no metrics reported)'
+        : 'No locally-scraped engine on this system exposes a concurrency gauge (a proxy-only system does not report running generations)';
     } else {
       activeCell.textContent = String(activeVal);
       if (waitingVal != null && waitingVal > 0) {
@@ -1609,7 +1622,9 @@ class LLMCard {
         ? `Prompt tokens/s (last 5 reqs) · last ${fmtTok(m.prompt_last.total)} tok · ${m.prompt_last.pct_cached}% cached`
         : `Prompt tokens/s (last 5 reqs) · cached ${m.prompt_cached_tokens_per_s != null ? m.prompt_cached_tokens_per_s : '–'}`;
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_deferred ?? 0}`;
-      busyLabelEl.textContent = 'Requests (active / waiting)';
+      // W6b: the second number is DEFERRED (slots refused for
+      // insufficient context), not queued — the label says so.
+      busyLabelEl.textContent = 'Requests (active / deferred)';
       ctxEl.textContent = m.context_tokens_max != null ? m.context_tokens_max : '–';
       ctxEl.style.color = '';
       ctxLabelEl.textContent = 'Context high-water (tokens)';

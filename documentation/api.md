@@ -77,11 +77,18 @@ Notes:
   `requests_waiting` alongside the rate keys; fleet consumers (the strip's **Active**
   column, the sums) exclude `count_in_fleet_total: false` entries and skip absent/
   `null` values — a system whose engines are all remote/proxied contributes a gap,
-  not a zero.
+  not a zero. Unknown is encoded two ways on the wire for `active_requests`,
+  `requests_waiting` and `gen_tokens_per_s` (the keys the projection carries)
+  alike: **absent** in the top-level `llms[]` and **present with `null`** in
+  `systems[].metrics.llms[]` (the projection's `e.get(...)` always inserts the
+  key); `0` is always `0` on both surfaces.
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
-  is unknown — the first scrape, and a litellm proxy that is up but has completed nothing
-  since process start or a window reseed — never reported as `0`. A litellm `0.0` means
-  specifically *idle past the hold window*, not "no tokens this second".
+  is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
+  `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —
+  the projection's `e.get(...)` always inserts the key) — the first scrape, and a
+  litellm proxy that is up but has completed nothing since process start or a window
+  reseed — never reported as `0`. A litellm `0.0` means specifically *idle past the
+  hold window*, not "no tokens this second".
 - **`llm`** — the **primary target's entry** (or `null` when it is unreachable). It is *not*
   an aggregate; fleet consumers sum `llms`.
 - **`systems`** — the local entry first, then one per upstream. The local entry's
