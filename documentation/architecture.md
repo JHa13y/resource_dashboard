@@ -68,7 +68,10 @@ of resetting it. Fleet aggregation sums each system's `llms` entries (`up` + `st
 e.g. a proxy fronting the other targets — from the fleet tokens/s total without hiding
 its own card/trend). The key is emitted only when false, so an older peer (key absent)
 is always counted; a system whose targets are all excluded contributes a null gap, not
-a false zero.
+a false zero. Engines differ in time base: a request-windowed engine (litellm) **holds** its
+rate between completions while wall-clock engines fall to `0` at once, so a system's
+`Gen tok/s` can stay elevated for up to the 120 s hold window (`_LITELLM_RATE_HOLD_S`, a
+constant) after traffic stops.
 
 To keep the payload small, `systems[].metrics` is a **slim projection** — just what the fleet
 strip needs — and the local entry's data is not re-embedded (the local detail tab reads the

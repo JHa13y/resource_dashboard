@@ -65,6 +65,10 @@ Notes:
   so version skew is safe in both directions); fleet consumers (strip, chart, total)
   omit those entries — a system whose targets are all excluded sums to a null gap,
   not a zero.
+- **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
+  is unknown — the first scrape, and a litellm proxy that is up but has completed nothing
+  since process start or a window reseed — never reported as `0`. A litellm `0.0` means
+  specifically *idle past the hold window*, not "no tokens this second".
 - **`llm`** — the **primary target's entry** (or `null` when it is unreachable). It is *not*
   an aggregate; fleet consumers sum `llms`.
 - **`systems`** — the local entry first, then one per upstream. The local entry's
