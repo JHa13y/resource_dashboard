@@ -6810,6 +6810,72 @@ def test_validate_llms_token_kept_for_strata(caplog):
     assert not any("token ignored" in m for m in caplog.messages)
 
 
+def test_llms_block_per_entry_token_reaches_wire_end_to_end(tmp_path):
+    """W8 (pins W7b): multi-``llms:`` config -> ``load_config`` ->
+    ``resolve_settings`` -> ``_collect_one`` -> outgoing HTTP headers.
+    Each entry's ``token:`` must reach only its own wire request, and a
+    tokenless entry must send no Authorization header at all. A shared
+    or cross-assigned credential (the W7b leak) is the failure this
+    test prevents."""
+    import urllib.request as _ur
+    from app import MetricsCollector, load_config, resolve_settings
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: s\n"
+        "    backend: strata\n"
+        "    url: http://s:8081\n"
+        "    token: sk-AAA\n"
+        "    primary: true\n"
+        "  - name: v\n"
+        "    backend: vllm\n"
+        "    url: http://v:8080\n"
+        "  - name: p\n"
+        "    backend: litellm\n"
+        "    url: http://p:4000\n"
+        "    token: sk-PROXY\n"
+        "    count_in_fleet_total: false\n"
+    )
+    settings = resolve_settings(_ns(), load_config(str(p)))
+    collector = MetricsCollector(poll_interval=0.1,
+                                llm_targets=settings["llm_targets"])
+
+    calls: list[tuple[str, dict]] = []
+
+    def fake_urlopen(req, timeout=None):
+        url = str(getattr(req, "full_url", req))
+        headers = dict(req.header_items()) \
+            if isinstance(req, _ur.Request) else {}
+        calls.append((url, headers))
+        return _http_response(b"{}")
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=fake_urlopen):
+        for target in collector.llm_targets:
+            collector._collect_one(target)
+
+    assert len(calls) == 3
+    by_url = dict(calls)
+    assert set(by_url) == {"http://s:8081/metrics",
+                          "http://v:8080/metrics",
+                          "http://p:4000/metrics"}
+
+    def auth(headers: dict) -> str | None:
+        for k, v in headers.items():
+            if k.lower() == "authorization":
+                return v
+        return None
+
+    # strata entry: its own key on its own URL
+    assert auth(by_url["http://s:8081/metrics"]) == "Bearer sk-AAA"
+    # tokenless vllm entry: no Authorization header at all (a
+    # "Bearer None" or an empty value both count as failures)
+    assert auth(by_url["http://v:8080/metrics"]) is None
+    # litellm entry: its own key — no cross-assignment between entries
+    assert auth(by_url["http://p:4000/metrics"]) == "Bearer sk-PROXY"
+
+
 def test_llms_config_count_in_fleet_total_defaults_true(tmp_path):
     """W2: absent `count_in_fleet_total` resolves to True (absent ==
     counted; positive polarity is the version-skew-safe default)."""
