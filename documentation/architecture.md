@@ -93,7 +93,11 @@ does — `up` + `stale`, **omitting any entry with `count_in_fleet_total: false`
 names the excluded target(s)), and with the same **null-gap semantics** (a key no engine
 reports is `null`/`–`, never a false zero; a genuine all-zero set is `0`). It is derived
 entirely client-side from the existing per-engine keys (no new wire key) and is hidden
-when no engine contributes.
+when no engine contributes. A counted target that is not `up`/`stale` (e.g. a down
+engine) no longer silently lowers the totals: the summary header shows `N of M
+reporting` (naming the silent engines in a tooltip) and the strip's `Gen tok/s` and
+`Active` cells carry a partial-total tooltip, so a partial total is surfaced as such
+rather than silently lowered.
 
 To keep the payload small, `systems[].metrics` is a **slim projection** — just what the fleet
 strip needs — and the local entry's data is not re-embedded (the local detail tab reads the

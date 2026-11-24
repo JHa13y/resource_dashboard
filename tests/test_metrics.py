@@ -10094,3 +10094,149 @@ def test_w9_payload_carries_all_summary_tile_keys_mixed_engines():
     assert "active_requests" not in top["p"]
     assert "requests_waiting" not in top["p"]
     assert "requests_deferred" not in top["p"]
+
+
+# ---------------------------------------------------------------------------
+# W10 — partial-total structural guards (templates/index.html)
+# ---------------------------------------------------------------------------
+# STRUCTURAL, not behavioural: this repo has no JS test harness and CI
+# is Python-only, so these textually assert the W10 shapes (the
+# reportingStatus filter order, the summary suffix pairing, the strip
+# cell tooltips). They catch a regression that removes/misplaces the
+# shape; they do not execute the JS. (A throwaway local node check
+# extracts reportingStatus and runs the spec cases behaviourally; it
+# is not part of CI.)
+
+def test_w10_reporting_status_flag_filter_precedes_missing():
+    """W10 (STRUCTURAL): reportingStatus must filter on
+    count_in_fleet_total !== false BEFORE computing missing, and
+    missing must be derived from the flag-filtered set (counted),
+    not the raw entries — a flagged target is intentionally
+    excluded, so it must appear in neither the denominator
+    (shouldCount) nor missing. reportingStatus, engineTotals and
+    fleetSum share one filter semantics and must stay in
+    agreement."""
+    html = _read_index_html()
+    m = re.search(r"function reportingStatus\(entries\) \{(.*?)\n\}",
+                 html, re.S)
+    assert m, "reportingStatus not found"
+    body = m.group(1)
+    flag_idx = body.index("e.count_in_fleet_total !== false")
+    miss_lines = [ln for ln in body.splitlines()
+                 if ln.strip().startswith("missing:")]
+    assert len(miss_lines) == 1, "W10: exactly one missing derivation"
+    miss_line = miss_lines[0]
+    assert "counted" in miss_line, (
+        "W10: missing must be derived from the flag-filtered set "
+        "(counted), not the raw entries")
+    assert flag_idx < body.index(miss_line), (
+        "W10: the flag filter must precede the missing computation")
+    # denominator and contributing pairings.
+    assert "shouldCount: counted.length" in body, (
+        "W10: shouldCount must be the flag-filtered count")
+    assert "contributing: live.length" in body, (
+        "W10: contributing must be the live count")
+    live_lines = [ln for ln in body.splitlines() if "const live" in ln]
+    assert live_lines, "W10: the live filter must exist"
+    assert "counted" in live_lines[0] and \
+        "e.status === 'up' || e.status === 'stale'" in live_lines[0], (
+        "W10: live must be the up/stale filter over counted")
+
+
+def test_w10_summary_reporting_suffix_pairing():
+    """W10 (STRUCTURAL): the summary header's reporting suffix —
+    label<->derivation pairing, per element (NEVER a count of
+    identical strings). The #llm-summary-reporting span is a
+    sibling in the h2 (after the exclusion badge), starts hidden,
+    and renderLlmSummary sets its text from
+    reportingStatus's contributing/shouldCount and its tooltip
+    from missing — shown only when missing is non-empty."""
+    html = _read_index_html()
+    s_open = html.index('<div class="card" id="llm-summary"')
+    s_block = html[s_open:_div_close_after(html, s_open)]
+    h2 = re.search(r"<h2>All engines — .*?</h2>", s_block, re.S).group(0)
+    ex_idx = h2.index('id="llm-summary-excluded"')
+    rp_idx = h2.index('id="llm-summary-reporting"')
+    assert rp_idx > ex_idx, (
+        "W10: the reporting suffix must be a sibling after the "
+        "exclusion badge in the h2")
+    assert 'id="llm-summary-reporting" style="display:none' in h2, (
+        "W10: the reporting suffix must start hidden")
+    m = re.search(r"function renderLlmSummary\(sys, entries\) \{(.*?)\n\}",
+                 html, re.S)
+    assert m, "renderLlmSummary not found"
+    body = m.group(1)
+    assert "reportingStatus(entries)" in body, (
+        "W10: the suffix must be derived from reportingStatus")
+    assert "getElementById('llm-summary-reporting')" in body, (
+        "W10: the suffix element must be looked up by id")
+    # the 'N of M reporting' text is set from contributing/shouldCount.
+    assert ("` · ${rep.contributing} of ${rep.shouldCount} reporting`"
+            in body), (
+        "W10: the 'N of M reporting' text must be set from "
+        "contributing/shouldCount")
+    # the tooltip names the missing engines.
+    assert "`not reporting: ${rep.missing.join(', ')}`" in body, (
+        "W10: the suffix tooltip must name rep.missing")
+    # shown only when missing is non-empty.
+    assert "rep.missing.length > 0" in body, (
+        "W10: the suffix must be hidden when everything reports")
+
+
+def test_w10_strip_cells_partial_tooltip():
+    """W10 (STRUCTURAL): both the Active and the Gen tok/s strip
+    cells must have a code path that sets the partial-total
+    tooltip (naming the silent engines) when
+    reportingStatus.missing is non-empty — per-cell pairing, not a
+    count of identical strings. Active: the partial title sits in
+    BOTH branches — between the W6b unreachable and no-gauge
+    titles in the null branch, and after the value assignment in
+    the value branch. Gen tok/s: the title attribute is
+    interpolated from genTitle, whose branches run unreachable ->
+    partial -> unknown (so an all-down system keeps the
+    unreachability wording, not the no-gauge misattribution)."""
+    html = _read_index_html()
+    start = html.index("function updateFleetStrip(")
+    end = html.index("let fleetChart", start)
+    body = html[start:end]
+    assert "reportingStatus(" in body, (
+        "W10: the strip must consult reportingStatus")
+    # Active cell block.
+    m = re.search(
+        r"const activeCell = document\.createElement\('span'\);(.*?)"
+        r"\n\s*row\.innerHTML =", html, re.S)
+    assert m, "activeCell construction not found"
+    active = m.group(1)
+    # null branch: the partial title sits between the W6b
+    # unreachable and no-gauge titles.
+    down_idx = active.index("'System unreachable (no metrics reported)'")
+    unk_idx = active.index(
+        "No locally-scraped engine on this system exposes")
+    assert down_idx < unk_idx
+    part_idx = active.index("partialTotalTitle(rep.missing)", down_idx)
+    assert part_idx < unk_idx, (
+        "W10: the Active null branch must offer the partial "
+        "tooltip between the unreachable and no-gauge titles")
+    # value branch: the partial title is set after the value
+    # assignment.
+    val_idx = active.index("activeCell.textContent = String(activeVal)")
+    assert val_idx > part_idx
+    part_val_idx = active.index("partialTotalTitle(rep.missing)",
+                               val_idx)
+    assert part_val_idx > val_idx, (
+        "W10: the Active value branch must set the partial "
+        "tooltip")
+    # Gen tok/s cell: the title attribute is interpolated from
+    # genTitle, whose branches run unreachable -> partial ->
+    # unknown.
+    gdown = body.index(
+        "genTitle = 'System unreachable (no metrics reported)'")
+    gpart = body.index("genTitle = partialTotalTitle(rep.missing)")
+    gunk = body.index(
+        "genTitle = 'No engine on this system reports a "
+        "generation rate'")
+    assert gdown < gpart < gunk, (
+        "W10: the Gen tok/s cell must keep the down-vs-partial-"
+        "vs-unknown distinction")
+    assert 'title="${genTitle}"' in body, (
+        "W10: the Gen tok/s cell must carry the title attribute")

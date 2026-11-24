@@ -419,7 +419,7 @@
        slot; requests_deferred = llama refusing for insufficient context —
        a refusal, not a queue) and are never summed. -->
   <div class="card" id="llm-summary" style="display:none;margin-top:16px;">
-    <h2>All engines — <span id="llm-summary-sys"></span><span id="llm-summary-excluded" style="display:none;font-weight:normal;font-size:0.75rem;color:#94a3b8;"></span></h2>
+    <h2>All engines — <span id="llm-summary-sys"></span><span id="llm-summary-excluded" style="display:none;font-weight:normal;font-size:0.75rem;color:#94a3b8;"></span><span id="llm-summary-reporting" style="display:none;font-weight:normal;font-size:0.75rem;color:#94a3b8;"></span></h2>
     <div class="gauges">
       <div class="gauge">
         <div class="gauge-value" id="llm-summary-gen">–</div>
@@ -777,6 +777,37 @@ function fleetSum(mm, key, systemName) {
   return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
 }
 
+/* Engine reporting status (W10): of the system's configured
+   engines, how many are counted (the denominator), how many of
+   those actually contribute (up or stale), and which counted ones
+   are silent (their names). PURE over the normalized entry array.
+   Shares ONE filter semantics with engineTotals and fleetSum —
+   the count_in_fleet_total flag (absent == counted) and the
+   up/stale status — and the three must stay in agreement: a
+   target flagged count_in_fleet_total: false is intentionally
+   excluded, so it must appear in NEITHER the denominator NOR
+   missing (it is excluded, not absent); a counted target that is
+   not up/stale is missing and must be named. */
+function reportingStatus(entries) {
+  const counted = entries.filter(e => e.count_in_fleet_total !== false);
+  const live = counted.filter(e => e.status === 'up' || e.status === 'stale');
+  return {
+    shouldCount: counted.length,
+    contributing: live.length,
+    missing: counted.filter(e => e.status !== 'up' && e.status !== 'stale')
+      .map(e => e.name),
+  };
+}
+
+/* W10: the partial-total tooltip wording, shared by the strip's
+   Active and Gen tok/s cells (the summary suffix reuses the same
+   missing names). */
+function partialTotalTitle(missing) {
+  return `partial total — ${missing.length} ` +
+    (missing.length === 1 ? 'target' : 'targets') +
+    ` not reporting: ${missing.join(', ')}`;
+}
+
 /* Fleet summary strip: one row per system
    (name + status dot + CPU % + mem % + GPU % max + LLM gen tokens/s). */
 function updateFleetStrip(systems) {
@@ -791,6 +822,11 @@ function updateFleetStrip(systems) {
   strip.appendChild(head);
   for (const s of systems) {
     const mm = s.metrics || {};
+    // W10: which counted engines are silent — the strip totals are
+    // partial when any of them is, and the cells say so (a
+    // tooltip, not inline text: the grid columns are narrow).
+    const entries = normalizeLlms(mm, s.name);
+    const rep = reportingStatus(entries);
     // GPU column: one percentage per GPU card, in GPU-index order,
     // comma-separated (unreported cards show '–'; no GPUs '–').
     const gpus = mm.gpus || [];
@@ -805,12 +841,26 @@ function updateFleetStrip(systems) {
     // which displayed the held mm.llm value). W2: targets flagged
     // count_in_fleet_total: false are excluded from the sum (absent key
     // == counted); all-excluded falls through to the null/– branch below.
-    const gens = normalizeLlms(mm, s.name)
+    const gens = entries
       .filter(e => e.count_in_fleet_total !== false)
       .filter(e => e.status === 'up' || e.status === 'stale')
       .map(e => e.gen_tokens_per_s).filter(v => v != null);
     const genVal = gens.length
       ? Math.round(gens.reduce((a, b) => a + b, 0) * 10) / 10 : null;
+    // W10: the Gen tok/s cell had no title at all — silent in both
+    // failure modes. Give it the same down-vs-partial-vs-unknown
+    // distinction W6b gave the Active cell: a down system (or one
+    // with no metrics at all) is UNREACHABLE; a partial total
+    // names the silent engines; an up system whose engines report
+    // no rate is genuinely unknown.
+    let genTitle = '';
+    if (s.status === 'down' || !s.metrics) {
+      genTitle = 'System unreachable (no metrics reported)';
+    } else if (rep.missing.length > 0) {
+      genTitle = partialTotalTitle(rep.missing);
+    } else if (genVal == null) {
+      genTitle = 'No engine on this system reports a generation rate';
+    }
     // Active (W6): summed concurrency gauge; null when nothing
     // contributes (a proxy-only system must read as a gap, never
     // "0 active"). Waiting > 0 appends a muted +N superscript.
@@ -824,11 +874,24 @@ function updateFleetStrip(systems) {
       // contributes nothing because it is UNREACHABLE — say that.
       // The "no engine exposes a gauge" wording is for the
       // genuinely-unknown case (an up, proxy-only system).
-      activeCell.title = (s.status === 'down' || !s.metrics)
-        ? 'System unreachable (no metrics reported)'
-        : 'No locally-scraped engine on this system exposes a concurrency gauge (a proxy-only system does not report running generations)';
+      // W10: a partially-reporting system (a counted engine down)
+      // is neither — the total is partial; name the silent
+      // engines.
+      if (s.status === 'down' || !s.metrics) {
+        activeCell.title = 'System unreachable (no metrics reported)';
+      } else if (rep.missing.length > 0) {
+        activeCell.title = partialTotalTitle(rep.missing);
+      } else {
+        activeCell.title = 'No locally-scraped engine on this system exposes a concurrency gauge (a proxy-only system does not report running generations)';
+      }
     } else {
       activeCell.textContent = String(activeVal);
+      // W10: the total is partial when a counted engine is silent —
+      // say so (tooltip only; the number and its width are
+      // unchanged).
+      if (rep.missing.length > 0) {
+        activeCell.title = partialTotalTitle(rep.missing);
+      }
       if (waitingVal != null && waitingVal > 0) {
         const sup = document.createElement('sup');
         sup.className = 'fleet-wait';
@@ -842,7 +905,7 @@ function updateFleetStrip(systems) {
       `<span class="fleet-val">${mm.cpu != null ? `${mm.cpu}%` : '–'}</span>` +
       `<span class="fleet-val">${mm.memory && mm.memory.percent != null ? `${mm.memory.percent}%` : '–'}</span>` +
       `<span class="fleet-val">${gpuVal != null ? gpuVal : '–'}</span>` +
-      `<span class="fleet-val">${genVal != null ? genVal : '–'}</span>`;
+      `<span class="fleet-val"${genTitle ? ` title="${genTitle}"` : ''}>${genVal != null ? genVal : '–'}</span>`;
     row.appendChild(activeCell);
     strip.appendChild(row);
   }
@@ -2024,6 +2087,22 @@ function renderLlmSummary(sys, entries) {
   } else {
     badge.style.display = 'none';
     badge.removeAttribute('title');
+  }
+  // Reporting suffix (W10): when a counted engine is silent, the
+  // totals are partial — say so ("· 2 of 3 reporting") and name
+  // the silent engines in the tooltip. Hidden when everything
+  // reports. (No status dot on the card: a summary is not a host,
+  // and a green dot on it would be a false health signal.)
+  const rep = reportingStatus(entries);
+  const suffix = document.getElementById('llm-summary-reporting');
+  if (rep.missing.length > 0) {
+    suffix.textContent =
+      ` · ${rep.contributing} of ${rep.shouldCount} reporting`;
+    suffix.title = `not reporting: ${rep.missing.join(', ')}`;
+    suffix.style.display = '';
+  } else {
+    suffix.style.display = 'none';
+    suffix.removeAttribute('title');
   }
   card.style.display = '';
 }
