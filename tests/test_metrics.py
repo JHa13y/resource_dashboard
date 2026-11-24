@@ -9883,3 +9883,214 @@ def test_llm_entry_keys_drift_guard():
     assert read_keys == app_mod._LLM_ENTRY_KEYS, (
         f"W5 drift: _validate_llms reads {sorted(read_keys)} but "
         f"_LLM_ENTRY_KEYS is {sorted(app_mod._LLM_ENTRY_KEYS)}")
+
+
+# ---------------------------------------------------------------------------
+# W9 — engine-total summary tile (templates/index.html)
+# ---------------------------------------------------------------------------
+# STRUCTURAL, not behavioural: this repo has no JS test harness and CI
+# is Python-only, so these textually assert the W9 shapes (the summary
+# tile's placement, the Queued/Deferred label<->value pairing, the
+# engineTotals filters and null-gap path, the Deferred hidden-by-
+# default). They catch a regression that removes/misplaces the shape;
+# they do not execute the JS. (A throwaway local node check extracts
+# engineTotals and runs the 7 spec cases behaviourally; it is not part
+# of CI.)
+
+def _div_close_after(text: str, open_tag_idx: int) -> int:
+    """Index of the ``</div>`` that closes the ``<div>`` whose opening
+    tag starts at ``open_tag_idx`` (relative to *text*), counting nested
+    ``<div>``/``</div>`` depth. Only a real div tag (``<div`` followed
+    by whitespace or ``>``) counts, so ``<divider`` never does."""
+    i = text.index('>', open_tag_idx) + 1
+    depth = 1
+    for m in re.finditer(r'<div[\s>]|</div>', text[i:]):
+        if m.group(0).startswith('</div'):
+            depth -= 1
+            if depth == 0:
+                return i + m.start()
+        else:
+            depth += 1
+    raise AssertionError("no matching </div>")
+
+
+def _gauge_block_containing(block: str, label: str) -> str:
+    """The ``.gauge`` block (opening tag through its matching ``</div>``)
+    that contains *label*, within *block*."""
+    idx = block.index(label)
+    open_idx = block.rindex('<div class="gauge"', 0, idx)
+    close_idx = _div_close_after(block, open_idx)
+    return block[open_idx:close_idx + len('</div>')]
+
+
+def test_w9_summary_is_sibling_before_cards_container():
+    """W9 (STRUCTURAL): #llm-summary is a sibling IMMEDIATELY BEFORE
+    #llm-cards-container, not a descendant (inside the grid it would
+    render as one more equal-size tile among the engines). Asserted via
+    div nesting: the summary's closing </div> precedes the container's
+    opening tag, and the summary opens before the container."""
+    html = _read_index_html()
+    s_open = html.index('<div class="card" id="llm-summary"')
+    c_open = html.index(
+        '<div class="gpu-section" id="llm-cards-container"')
+    assert s_open < c_open, (
+        "W9: the summary must open before the cards container")
+    s_close = _div_close_after(html, s_open)
+    assert s_close < c_open, (
+        "W9: the summary's closing </div> must precede the container's "
+        "opening tag (a sibling before, not a descendant)")
+
+
+def test_w9_queued_deferred_label_value_pairing():
+    """W9 (STRUCTURAL): label<->value pairing, per element — NEVER a
+    count of identical strings (that pattern pinned the W6 llama
+    mislabel). The 'Queued' label sits in the same .gauge as
+    #llm-summary-queued, which renderLlmSummary sets from totals.queued,
+    which engineTotals derives from requests_waiting. The 'Deferred'
+    label sits in the same .gauge as #llm-summary-deferred, set from
+    totals.deferred, derived from requests_deferred. Two tiles, two
+    keys, two labels — never summed into one number."""
+    html = _read_index_html()
+    pairs = [
+        ("Queued", "llm-summary-queued", "queued", "requests_waiting"),
+        ("Deferred", "llm-summary-deferred", "deferred",
+         "requests_deferred"),
+    ]
+    s_open = html.index('<div class="card" id="llm-summary"')
+    s_block = html[s_open:_div_close_after(html, s_open)]
+    et = re.search(r"function engineTotals\(entries\) \{(.*?)\n\}",
+                  html, re.S)
+    assert et, "engineTotals not found"
+    rs = re.search(r"function renderLlmSummary\(sys, entries\) \{(.*?)\n\}",
+                  html, re.S)
+    assert rs, "renderLlmSummary not found"
+    for label, value_id, field, key in pairs:
+        # (a) markup: the label and the value id are co-located in one
+        # .gauge (the label sits with its value element).
+        gauge = _gauge_block_containing(s_block, label)
+        assert f'id="{value_id}"' in gauge, (
+            f"W9: the {label!r} label must sit in the same .gauge as "
+            f"#{value_id}")
+        # (b) engineTotals: the field is derived from the source key.
+        assert f"{field}: sum('{key}')" in et.group(1), (
+            f"W9: engineTotals {field!r} must be derived from {key!r}")
+        # (c) renderLlmSummary: the value element is set from
+        # totals.<field> (the label<->value pairing, end to end).
+        assert (f"getElementById('{value_id}').textContent =\n"
+                f"    totals.{field} != null ? totals.{field}"
+                in rs.group(1)), (
+            f"W9: #{value_id} must be set from totals.{field}")
+
+
+def test_w9_engine_totals_filters_and_null_gap():
+    """W9 (STRUCTURAL): engineTotals must filter on
+    count_in_fleet_total !== false AND on up/stale status, and its
+    no-contributors path must return null (a null gap, never a false
+    zero — a genuine all-zero set is 0). Grep the body (CI cannot
+    execute the template)."""
+    html = _read_index_html()
+    m = re.search(r"function engineTotals\(entries\) \{(.*?)\n\}",
+                 html, re.S)
+    assert m, "engineTotals not found"
+    body = m.group(1)
+    assert "e.count_in_fleet_total !== false" in body, (
+        "W9: engineTotals must filter on count_in_fleet_total "
+        "!== false")
+    assert "e.status === 'up' || e.status === 'stale'" in body, (
+        "W9: engineTotals must filter on up/stale status")
+    assert "entries.length - counted.length" in body, (
+        "W9: excludedCount must be the entries the flag filter "
+        "excludes")
+    assert ("vals.length ? vals.reduce((a, b) => a + b, 0) : null"
+            in body), (
+        "W9: an all-null key must yield null (never a false zero)")
+
+
+def test_w9_deferred_tile_starts_hidden():
+    """W9 (STRUCTURAL): the Deferred tile starts display:none
+    (hidden-unless-applicable, mirror .llm-spec-gauge) — revealed only
+    when an engine reports requests_deferred."""
+    html = _read_index_html()
+    assert ('id="llm-summary-deferred-gauge" style="display:none;"'
+            in html), (
+        "W9: the Deferred tile must start display:none")
+    m = re.search(r"function renderLlmSummary\(sys, entries\) \{(.*?)\n\}",
+                 html, re.S)
+    assert m, "renderLlmSummary not found"
+    assert ("llm-summary-deferred-gauge').style.display =\n"
+            "    totals.deferred != null ? '' : 'none'" in m.group(1)), (
+        "W9: the Deferred tile must be revealed only when "
+        "totals.deferred != null")
+
+
+def test_w9_payload_carries_all_summary_tile_keys_mixed_engines():
+    """W9 (behavioural): the snapshot payload already carries everything
+    the engine-total summary tile needs for a mixed engine set — no
+    hidden Python dependency. A strata + vllm + llama + litellm
+    ``llms[]`` fixture: the engine entries carry ``active_requests``
+    (strata/vllm also ``requests_waiting``; all three also the rate
+    keys), the llama entry carries ``requests_deferred`` (and NOT
+    ``requests_waiting``), and the litellm proxy carries NEITHER
+    ``active_requests`` NOR ``requests_waiting`` NOR
+    ``requests_deferred`` (its ``requests_processing`` is
+    ``litellm_in_flight_requests`` — all HTTP, not running
+    generations)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "strata", "http://s:8080"),
+        LLMTarget("v", "vllm", "http://v:8080"),
+        LLMTarget("l", "llama", "http://l:8080"),
+        LLMTarget("p", "litellm", "http://p:4000")])
+    with patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up",
+                            "requests_processing": 2.0,
+                            "requests_waiting": 3.0,
+                            "gen_tokens_per_s": 10.0,
+                            "prompt_tokens_per_s": 20.0}), \
+         patch("collectors.llm.collect_vllm_metrics",
+               return_value={"status": "up",
+                            "requests_processing": 4.0,
+                            "requests_waiting": 5.0,
+                            "gen_tokens_per_s": 30.0,
+                            "prompt_tokens_per_s": 40.0}), \
+         patch("collectors.llm.collect_llama_metrics",
+               return_value={"status": "up",
+                            "requests_processing": 6.0,
+                            "requests_deferred": 7.0,
+                            "gen_tokens_per_s": 50.0,
+                            "prompt_tokens_per_s": 60.0}), \
+         patch("collectors.llm.collect_litellm_metrics",
+               return_value={"status": "up",
+                            "requests_processing": 8.0}):
+        collector._llm_latest = [
+            collector._collect_one(t) for t in collector.llm_targets]
+    with patch("collectors.gpu.collect_gpu_metrics", return_value=[]), \
+         patch("app.collect_swap_metrics", return_value=None), \
+         patch("app.collect_host_health_metrics",
+               return_value={"psi_mem_avg10": None, "d_state_procs": 0}):
+        snapshot = collector._collect()
+    top = {e["name"]: e for e in snapshot["llms"]}
+    # strata: active_requests + requests_waiting + the rate keys.
+    assert top["s"]["active_requests"] == 2
+    assert top["s"]["requests_waiting"] == 3
+    assert top["s"]["gen_tokens_per_s"] == 10.0
+    assert top["s"]["prompt_tokens_per_s"] == 20.0
+    # vllm: active_requests + requests_waiting + the rate keys.
+    assert top["v"]["active_requests"] == 4
+    assert top["v"]["requests_waiting"] == 5
+    assert top["v"]["gen_tokens_per_s"] == 30.0
+    assert top["v"]["prompt_tokens_per_s"] == 40.0
+    # llama: active_requests + requests_deferred + the rate keys, and
+    # NOT requests_waiting (llama defers, it does not queue).
+    assert top["l"]["active_requests"] == 6
+    assert top["l"]["requests_deferred"] == 7
+    assert top["l"]["gen_tokens_per_s"] == 50.0
+    assert top["l"]["prompt_tokens_per_s"] == 60.0
+    assert "requests_waiting" not in top["l"]
+    # litellm: NEITHER active_requests NOR requests_waiting NOR
+    # requests_deferred (its requests_processing is in-flight HTTP, not
+    # running generations — it must never feed a concurrency total).
+    assert "active_requests" not in top["p"]
+    assert "requests_waiting" not in top["p"]
+    assert "requests_deferred" not in top["p"]

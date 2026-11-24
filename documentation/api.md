@@ -82,6 +82,14 @@ Notes:
   alike: **absent** in the top-level `llms[]` and **present with `null`** in
   `systems[].metrics.llms[]` (the projection's `e.get(...)` always inserts the
   key); `0` is always `0` on both surfaces.
+- **Engine-total summary tile (W9)** — the per-system detail view's full-width
+  summary tile (total Gen/Prompt tokens/s, Active, Queued, Deferred) is **derived
+  entirely client-side** from the existing per-engine keys above
+  (`gen_tokens_per_s`, `prompt_tokens_per_s`, `active_requests`,
+  `requests_waiting`, `requests_deferred`). **No new wire key is added** for it —
+  do not go looking for one. It honours `count_in_fleet_total` (absent == counted)
+  and the null-gap-means-unknown rule, and keeps Queued (`requests_waiting`) and
+  Deferred (`requests_deferred`) as two separate tiles (never summed).
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
   `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —

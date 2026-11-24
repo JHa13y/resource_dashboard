@@ -82,6 +82,19 @@ scrape, so it must never feed a concurrency total. A system whose engines are al
 remote/proxied contributes a **gap, not a zero** (the column renders `–`, and the sum
 skips it).
 
+The per-system **detail view** shows, above the per-engine card grid, a full-width
+**engine-total summary tile** (W9): total **Gen tokens/s**, **Prompt tokens/s**, **Active**
+(a snapshot, not a rate), **Queued** (`requests_waiting` — work queued behind a running
+slot, vLLM/strata/saber) and **Deferred** (`requests_deferred` — llama refusing a request
+for insufficient context, a refusal not a queue). **Queued and Deferred are two separate
+tiles and are never summed** (adding them would recreate the label-says-X-value-is-Y
+defect class). The tile sums the system's `llms` entries the same way the fleet total
+does — `up` + `stale`, **omitting any entry with `count_in_fleet_total: false`** (a badge
+names the excluded target(s)), and with the same **null-gap semantics** (a key no engine
+reports is `null`/`–`, never a false zero; a genuine all-zero set is `0`). It is derived
+entirely client-side from the existing per-engine keys (no new wire key) and is hidden
+when no engine contributes.
+
 To keep the payload small, `systems[].metrics` is a **slim projection** — just what the fleet
 strip needs — and the local entry's data is not re-embedded (the local detail tab reads the
 top-level keys).

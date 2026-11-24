@@ -407,6 +407,43 @@
     </div>
   </div>
 
+  <!-- Engine-total summary (W9): a full-width card ABOVE the per-engine
+       grid (a sibling before #llm-cards-container, not a grid item —
+       inside the grid it would render as one more equal-size tile among
+       the engines). Sums the selected system's configured engines,
+       honouring count_in_fleet_total (absent == counted) and the
+       null-gap-means-unknown rule. The header is unmistakably a total
+       ("All engines — <system>"), not a sixth engine card. Hidden until
+       at least one engine contributes. Queued and Deferred are two
+       separate tiles (requests_waiting = work queued behind a running
+       slot; requests_deferred = llama refusing for insufficient context —
+       a refusal, not a queue) and are never summed. -->
+  <div class="card" id="llm-summary" style="display:none;margin-top:16px;">
+    <h2>All engines — <span id="llm-summary-sys"></span><span id="llm-summary-excluded" style="display:none;font-weight:normal;font-size:0.75rem;color:#94a3b8;"></span></h2>
+    <div class="gauges">
+      <div class="gauge">
+        <div class="gauge-value" id="llm-summary-gen">–</div>
+        <div class="gauge-label">Gen tokens/s</div>
+      </div>
+      <div class="gauge">
+        <div class="gauge-value" id="llm-summary-prompt">–</div>
+        <div class="gauge-label">Prompt tokens/s</div>
+      </div>
+      <div class="gauge" title="Snapshot: how many generations are running right now (a point-in-time count, not a rate).">
+        <div class="gauge-value" id="llm-summary-active">–</div>
+        <div class="gauge-label">Active</div>
+      </div>
+      <div class="gauge">
+        <div class="gauge-value" id="llm-summary-queued">–</div>
+        <div class="gauge-label">Queued <span style="font-size:0.7rem;color:#94a3b8;">(vLLM / strata / saber)</span></div>
+      </div>
+      <div class="gauge" id="llm-summary-deferred-gauge" style="display:none;">
+        <div class="gauge-value" id="llm-summary-deferred">–</div>
+        <div class="gauge-label">Deferred <span style="font-size:0.7rem;color:#94a3b8;">(llama)</span></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Local LLM section (hidden when the dashboard runs with --no-llama).
        Multi-LLM: one card per configured target, cloned from the
        template by renderLLMCards() and keyed per (system, llm name). -->
@@ -1908,6 +1945,89 @@ class LLMCard {
 const llmCards = new Map();   // llm target name -> LLMCard
 let llmCardsOwner = null;     // system the current cards belong to
 
+/* Engine-total summary (W9): sum the selected system's configured
+   engines into one full-width tile. PURE over the normalized entry
+   array — the detail view already ran normalizeLlms, so it does NOT
+   reuse fleetSum (fleetSum takes the raw `mm` and re-runs
+   normalizeLlms; re-normalizing here would be a second, redundant
+   version-skew shim and a second data path). Honours
+   count_in_fleet_total (absent == counted) and up/stale status. Per
+   key it skips null/undefined; an all-null key is null (unknown, never
+   a false zero) while a genuine all-zero set is 0. `contributing` is
+   the count of entries that passed BOTH filters (drives the hide rule).
+   `excludedCount` is the count excluded by the flag (drives the badge). */
+function engineTotals(entries) {
+  const counted = entries.filter(e => e.count_in_fleet_total !== false);
+  const excludedCount = entries.length - counted.length;
+  const live = counted.filter(e => e.status === 'up' || e.status === 'stale');
+  const sum = (key) => {
+    const vals = live.map(e => e[key]).filter(v => v != null);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+  };
+  return {
+    gen: sum('gen_tokens_per_s'),
+    prompt: sum('prompt_tokens_per_s'),
+    active: sum('active_requests'),
+    queued: sum('requests_waiting'),
+    deferred: sum('requests_deferred'),
+    excludedCount,
+    contributing: live.length,
+  };
+}
+
+/* Render the engine-total summary tile (W9) from the selected system's
+   normalized entries. Called from renderLLMCards() (same call site, so
+   it follows the selected tab and inherits the fleet early-return and
+   the --no-llama / llm_enabled === false hiding). Hidden when zero
+   engines contribute. Queued and Deferred are two separate tiles and
+   are never summed: requests_waiting is work queued behind a running
+   slot, requests_deferred is llama refusing a request for insufficient
+   context (a refusal, not a queue). The Deferred tile is hidden when no
+   engine reports it (mirror .llm-spec-gauge). */
+function renderLlmSummary(sys, entries) {
+  const card = document.getElementById('llm-summary');
+  if (!card) return;
+  const totals = engineTotals(entries);
+  if (totals.contributing === 0) {
+    card.style.display = 'none';
+    return;
+  }
+  document.getElementById('llm-summary-sys').textContent = sys;
+  // Gen / Prompt (null gap, never a false zero).
+  document.getElementById('llm-summary-gen').textContent =
+    totals.gen != null ? totals.gen : '–';
+  document.getElementById('llm-summary-prompt').textContent =
+    totals.prompt != null ? totals.prompt : '–';
+  // Active (a snapshot, not a rate — the tooltip says so).
+  document.getElementById('llm-summary-active').textContent =
+    totals.active != null ? totals.active : '–';
+  // Queued (requests_waiting: work queued behind a running slot).
+  document.getElementById('llm-summary-queued').textContent =
+    totals.queued != null ? totals.queued : '–';
+  // Deferred (requests_deferred: llama refusal, not a queue) — a
+  // separate tile, never added to Queued. Hidden when no engine
+  // reports it (mirror .llm-spec-gauge).
+  document.getElementById('llm-summary-deferred-gauge').style.display =
+    totals.deferred != null ? '' : 'none';
+  document.getElementById('llm-summary-deferred').textContent =
+    totals.deferred != null ? totals.deferred : '–';
+  // Exclusion badge (only when something was excluded; names the
+  // excluded target(s) in the tooltip).
+  const badge = document.getElementById('llm-summary-excluded');
+  if (totals.excludedCount > 0) {
+    const names = entries.filter(e => e.count_in_fleet_total === false)
+      .map(e => e.name).join(', ');
+    badge.textContent = `· excludes ${totals.excludedCount} ` +
+      (totals.excludedCount === 1 ? 'target' : 'targets') + ' from totals';
+    badge.title = names;
+    badge.style.display = '';
+  } else {
+    badge.style.display = 'none';
+    badge.removeAttribute('title');
+  }
+  card.style.display = '';
+}
+
 /* Reconcile the visible cards against the selected system's targets:
    enter (clone + chart), exit (chart.destroy FIRST, then DOM removal),
    update in place. Called from the SSE tick and on tab switch. */
@@ -1929,6 +2049,10 @@ function renderLLMCards() {
   const dm = detailMetrics(sys);
   const entries = (dm && dm.llm_enabled === false) ? []
     : (dm ? normalizeLlms(dm, sys) : []);
+  // W9: the engine-total summary tile (same call site, so it follows the
+  // selected tab and inherits the llm_enabled === false hiding — entries
+  // is [] then, so the tile hides on zero contributors).
+  renderLlmSummary(sys, entries);
   const wanted = new Map(entries.map(e => [e.name, e]));
   for (const [name, card] of [...llmCards]) {
     if (!wanted.has(name)) {
