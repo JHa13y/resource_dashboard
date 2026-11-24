@@ -9687,3 +9687,199 @@ def test_structural_litellm_busy_label_dynamic():
         assert "textContent = 'HTTP requests in flight'" not in body, (
             f"W6b: 'HTTP requests in flight' belongs to the fallback "
             f"(litellm) branch, not {name}")
+
+
+# ---------------------------------------------------------------------------
+# W5: unknown llms: per-entry keys are loud (log.error + /health
+# config_warnings) but not fatal
+# ---------------------------------------------------------------------------
+
+def test_unknown_llm_key_not_fatal_warns_and_loads(tmp_path, caplog):
+    """W5: an unknown per-entry key is ignored (the entry still loads
+    with defaults — not fatal) but is logged at error and collected.
+    """
+    import logging
+
+    import app as app_mod
+    from app import load_config, resolve_settings
+
+    app_mod._LLM_CONFIG_WARNINGS.clear()
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: proxy\n"
+        "    backend: litellm\n"
+        "    url: http://127.0.0.1:4000\n"
+        "    bogus_key: true\n"
+    )
+    with caplog.at_level(logging.ERROR, logger="app"):
+        cfg = load_config(str(p))  # not fatal
+    settings = resolve_settings(_ns(), cfg)
+    target = settings["llm_targets"][0]
+    assert target.name == "proxy"
+    # the entry loaded with defaults (the unknown key was ignored)
+    assert target.count_in_fleet_total is True
+    # the warning was collected ... (key name only, never a token value)
+    warnings = [w for w in app_mod._LLM_CONFIG_WARNINGS
+               if "bogus_key" in w]
+    assert len(warnings) == 1
+    assert "valid keys:" in warnings[0]
+    # ... and logged at error (not warning)
+    errors = [r for r in caplog.records
+             if r.levelno == logging.ERROR
+             and "bogus_key" in r.getMessage()]
+    assert len(errors) == 1
+
+
+def test_count_in_fleet_typo_double_count_pinned(tmp_path, caplog):
+    """W5: the hazard, pinned — a typo'd `count_in_fleet: false` is
+    ignored, so the target keeps the default and IS counted in the fleet
+    total (the ~2x double-count), and the warning names the bad key and
+    suggests the real one."""
+    import logging
+
+    import app as app_mod
+    from app import load_config, resolve_settings
+
+    app_mod._LLM_CONFIG_WARNINGS.clear()
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: proxy\n"
+        "    backend: litellm\n"
+        "    url: http://127.0.0.1:4000\n"
+        "    count_in_fleet: false\n"
+    )
+    with caplog.at_level(logging.ERROR, logger="app"):
+        cfg = load_config(str(p))
+    settings = resolve_settings(_ns(), cfg)
+    target = settings["llm_targets"][0]
+    # the double-counting outcome, pinned: the typo is ignored, so the
+    # target keeps its default and is counted in the fleet total.
+    assert target.count_in_fleet_total is True
+    warnings = [w for w in app_mod._LLM_CONFIG_WARNINGS
+               if "count_in_fleet" in w]
+    assert len(warnings) == 1
+    w = warnings[0]
+    assert "'count_in_fleet'" in w  # names the bad key
+    assert "did you mean 'count_in_fleet_total'?" in w  # suggests the real key
+    errors = [r for r in caplog.records
+             if r.levelno == logging.ERROR
+             and "'count_in_fleet'" in r.getMessage()]
+    assert len(errors) == 1
+
+
+def test_annotation_keys_no_warning(tmp_path, caplog):
+    """W5: the annotation allowlist (comment, _comment, note, _note,
+    owner — case-sensitive) produces no warning and no log.error."""
+    import logging
+
+    import app as app_mod
+    from app import load_config, resolve_settings
+
+    app_mod._LLM_CONFIG_WARNINGS.clear()
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: proxy\n"
+        "    backend: litellm\n"
+        "    url: http://127.0.0.1:4000\n"
+        "    comment: mine\n"
+        "    _comment: also mine\n"
+        "    note: see docs\n"
+        "    _note: also see docs\n"
+        "    owner: joshua\n"
+    )
+    with caplog.at_level(logging.ERROR, logger="app"):
+        cfg = load_config(str(p))
+    settings = resolve_settings(_ns(), cfg)
+    assert settings["llm_targets"][0].name == "proxy"
+    assert app_mod._LLM_CONFIG_WARNINGS == []
+    errors = [r for r in caplog.records
+             if r.levelno == logging.ERROR
+             and "unknown key" in r.getMessage()]
+    assert errors == []
+
+
+def test_health_config_warnings_absent_when_clean(monkeypatch):
+    """W5: a clean config -> config_warnings ABSENT from /health (not an
+    always-present empty list — the absence is the contract, so an
+    accidental always-present empty list is caught as a contract
+    change)."""
+    import app as app_mod
+    from app import MetricsCollector
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    monkeypatch.setattr(app_mod, "collector", collector)
+
+    resp = app_mod.app.test_client().get("/health")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert "config_warnings" not in body
+
+
+def test_health_config_warnings_present_status_still_ok(monkeypatch,
+                                                      tmp_path):
+    """W5: a typo'd config -> config_warnings present in /health, but
+    status stays "ok" when scrapes are healthy (a typo is not a scrape
+    failure — it must not flip status to "degraded")."""
+    import app as app_mod
+    from app import MetricsCollector
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    monkeypatch.setattr(app_mod, "collector", collector)
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: proxy\n"
+        "    backend: litellm\n"
+        "    url: http://127.0.0.1:4000\n"
+        "    count_in_fleet: false\n"
+    )
+    app_mod.load_config(str(p))
+
+    resp = app_mod.app.test_client().get("/health")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert any("count_in_fleet" in w for w in body["config_warnings"])
+    assert body["status"] == "ok"
+
+
+def test_suggestion_helper_close_and_unrelated():
+    """W5: the 'did you mean' helper suggests count_in_fleet_total for a
+    1-edit typo and nothing for an unrelated key."""
+    from app import _llm_key_suggestion
+
+    assert _llm_key_suggestion("count_in_fleet_totalt") == \
+        "count_in_fleet_total"
+    assert _llm_key_suggestion("zzz") is None
+
+
+def test_llm_entry_keys_drift_guard():
+    """W5 (DRIFT GUARD): _LLM_ENTRY_KEYS must equal the set of keys
+    _validate_llms actually reads via entry.get("..."). Fails if someone
+    adds entry.get("xyz") without extending the constant (or vice
+    versa)."""
+    import ast
+    import inspect
+
+    import app as app_mod
+
+    tree = ast.parse(inspect.getsource(app_mod._validate_llms))
+    read_keys = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "entry"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)):
+            read_keys.add(node.args[0].value)
+    assert read_keys == app_mod._LLM_ENTRY_KEYS, (
+        f"W5 drift: _validate_llms reads {sorted(read_keys)} but "
+        f"_LLM_ENTRY_KEYS is {sorted(app_mod._LLM_ENTRY_KEYS)}")

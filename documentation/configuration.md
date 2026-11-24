@@ -117,6 +117,27 @@ Rules:
   names, two `primary:` entries, or a non-boolean `count_in_fleet_total` exit with an error
   (unlike `upstreams:`, which warns
   and skips).
+- **Per-entry keys**: the valid keys are `name`, `backend`, `url`, `token`,
+  `primary`, `count_in_fleet_total`; the annotation keys `comment`, `_comment`,
+  `note`, `_note`, `owner` are also accepted (case-sensitive) so you can
+  annotate your config without tripping validation. Unknown keys are
+  **ignored — not fatal** (a fleet-wide dashboard must not refuse to boot
+  over one typo'd key) but are **logged at `error` at startup** and listed
+  in `/health`'s `config_warnings` (absent when clean). A typo in
+  `count_in_fleet_total` is therefore dangerous: it is silently ignored, the
+  target keeps its `true` default, and a proxy that fronts the other targets
+  **double-counts the fleet `tok/s` (≈2× reality)** with nothing saying so:
+
+  ```yaml
+  llms:
+    - name: proxy
+      backend: litellm
+      url: http://127.0.0.1:4000
+      count_in_fleet: false      # typo — the real key is count_in_fleet_total
+  ```
+
+  Known remaining gap: unknown *top-level* config keys are only warned about
+  (not surfaced in `config_warnings`).
 - `count_in_fleet_total` (default `true`): when `false`, the target is excluded from the
   fleet aggregation — the fleet strip's `Gen tok/s` column, its system's line in the
   Fleet tokens/s chart, and the chart's `Total` — while its own card, trend chart,

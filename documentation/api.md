@@ -123,13 +123,19 @@ Notes:
     "node-a": "down (http://node-a.example.com:5001 returned None)",
     "main": "…"
   },
-  "upstream_removed": 0               // upstreams dropped after N consecutive failures
+  "upstream_removed": 0,            // upstreams dropped after N consecutive failures
+  "config_warnings": [ "…" ]         // unknown llms: per-entry keys (ignored); ABSENT when clean
 }
 ```
 
 Keys in `last_errors` are each LLM target's name, each upstream's name, and `"main"` for the
 main collection cycle. A value is the most recent failure — the exception string, or
 `"down (…returned None)"` for a stale-hold expiry.
+
+`config_warnings` (additive; **absent when clean** — not an always-present empty list)
+lists unknown per-entry keys in `llms:` that were ignored at startup, each with a
+"did you mean" suggestion when one is close. A config warning is not a scrape failure:
+it does **not** flip `status` to `"degraded"`.
 
 `/health` never consumes or mutates the metrics snapshot, so it stays readable even when
 collection is wedged.

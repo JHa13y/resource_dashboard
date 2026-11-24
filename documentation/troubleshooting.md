@@ -22,6 +22,7 @@
 | A fleet system disappeared | After 30 consecutive failures its fetch thread exits (`upstream_removed` on `/health`); the interval doubles per failure up to 60 s first. Fix reachability and restart the dashboard. |
 | Startup exits with `llms: configured; drop the legacy LLM settings …` | `llms:` and a legacy key (`llm_backend`, `llama_url`, `vllm_url`, `litellm_url`, `litellm_token`, `strata_url`, `saber_url`) were both set. `llms:` replaces them — remove the legacy keys. |
 | Startup exits on a config value | Validation is strict: wrong type, unknown backend, non-positive `poll_interval`, bad target name, duplicate name, or two `primary:` entries all fail loudly. Unknown *keys* are only warned about. |
+| Fleet `tok/s` looks ≈2× what the engines report | An unknown per-entry key in `llms:` was silently ignored — typically a typo of `count_in_fleet_total` (e.g. `count_in_fleet: false`), which leaves the target counted in the fleet total. Check `config_warnings` on `/health` (or the startup log, which logs it at `error`). |
 | `/api/metrics` returns `503 {"error": "no data yet"}` | Normal before the first collection cycle completes. Persistent 503 means the collector never completed a cycle — check `/health`. |
 
 ## Reading the logs

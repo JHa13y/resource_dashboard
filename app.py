@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import logging
 import os
@@ -99,6 +100,34 @@ _LLM_LEGACY_KEYS = ("llm_backend", "llama_url", "vllm_url", "litellm_url",
                     "litellm_token", "strata_url", "saber_url")
 
 
+# W5: the per-entry keys _validate_llms actually reads. A new entry key
+# MUST be added here too — the drift guard in tests/test_metrics.py
+# fails otherwise.
+_LLM_ENTRY_KEYS = {"name", "backend", "url", "token", "primary",
+                  "count_in_fleet_total"}
+# W5: annotation keys allowed in an llms: entry without tripping the
+# unknown-key error (case-sensitive): people may annotate their config
+# (e.g. `owner: joshua`) without that being a typo.
+_LLM_ENTRY_ANNOTATION_KEYS = {"comment", "_comment", "note", "_note",
+                             "owner"}
+# W5: unknown per-entry llms: keys are ignored (not fatal — a fleet
+# dashboard must not refuse to boot over one typo'd key) but must be
+# loud. Collected here (reset by load_config per config load) and served
+# by /health as config_warnings (absent when clean, so a clean config's
+# payload stays byte-identical).
+_LLM_CONFIG_WARNINGS: list[str] = []
+
+
+def _llm_key_suggestion(key: str) -> str | None:
+    """W5: a 'did you mean' suggestion for an unknown llms: entry key —
+    the closest valid/annotation key within edit distance ~1–2
+    (difflib's cutoff 0.6 approximates that for key-length strings);
+    None when nothing is close (e.g. an unrelated 'zzz')."""
+    close = difflib.get_close_matches(
+        key, sorted(_LLM_ENTRY_KEYS | _LLM_ENTRY_ANNOTATION_KEYS), n=1)
+    return close[0] if close else None
+
+
 class LLMTarget(NamedTuple):
     """One LLM scrape target (multi-LLM).
 
@@ -135,6 +164,22 @@ def _validate_llms(entries: Any, fail) -> list[dict[str, Any]]:
     for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
             fail(f"llms[{i}] must be a mapping")
+        # W5: an unknown per-entry key is ignored (not fatal — a fleet
+        # dashboard must not refuse to boot over one typo'd key) but
+        # must be loud: a typo'd count_in_fleet_total silently
+        # double-counts the fleet tok/s. Key names only — never echo a
+        # token value.
+        # Alternative: fail(...) here instead — one line, hard-fails startup; not chosen (see W5 spec).
+        for key in sorted(set(entry) - _LLM_ENTRY_KEYS
+                         - _LLM_ENTRY_ANNOTATION_KEYS):
+            msg = (f"llms[{i}] has unknown key {key!r} (ignored); "
+                   f"valid keys: "
+                   f"{', '.join(sorted(_LLM_ENTRY_KEYS | _LLM_ENTRY_ANNOTATION_KEYS))}")
+            suggestion = _llm_key_suggestion(key)
+            if suggestion:
+                msg += f"; did you mean {suggestion!r}?"
+            log.error(msg)
+            _LLM_CONFIG_WARNINGS.append(msg)
         name = entry.get("name")
         if not isinstance(name, str) or not _LLM_NAME_RE.fullmatch(name):
             fail(f"llms[{i}].name must match [A-Za-z0-9._-]{{1,64}}")
@@ -186,6 +231,9 @@ def load_config(path: str | None = None,
     * unknown keys -> warn + ignore (forward compatibility).
     * invalid known keys -> log error + exit 1.
     """
+    # W5: each config load replaces the unknown-key warnings (they
+    # reflect the most recent load_config call).
+    _LLM_CONFIG_WARNINGS.clear()
     if path is None:
         if not os.path.isfile("config.yaml"):
             return {}
@@ -1312,7 +1360,14 @@ def health() -> Response:
     per-target last-error map (a target with no recent error is absent),
     and a few sensible extras. Read-only; does not consume or mutate the
     metrics snapshot."""
-    return Response(json.dumps(collector.health()),
+    payload = collector.health()
+    # W5: unknown llms: config keys are surfaced additively. They are
+    # NOT scrape failures — they must not flip status to "degraded" —
+    # and the key is absent when clean (a clean config's payload stays
+    # byte-identical; it is not an always-present empty list).
+    if _LLM_CONFIG_WARNINGS:
+        payload["config_warnings"] = list(_LLM_CONFIG_WARNINGS)
+    return Response(json.dumps(payload),
                     mimetype="application/json")
 
 
