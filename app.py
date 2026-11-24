@@ -349,8 +349,13 @@ def resolve_settings(args: argparse.Namespace,
                    "litellm": pick("litellm_url", args.litellm_url),
                    "strata": pick("strata_url", args.strata_url),
                    "saber": pick("saber_url", args.saber_url)}
+        # W7b: the legacy token is a credential named for the litellm
+        # backend — attach it to the implicit primary target only for
+        # that backend (mirrors _validate_llms' per-entry policy); a
+        # pinned strata/other backend must never receive it.
         targets = [LLMTarget("primary", backend, url_map.get(backend),
-                             pick_token("litellm_token", args.litellm_token))]
+                             pick_token("litellm_token", args.litellm_token)
+                             if backend == "litellm" else None)]
 
     return {
         "host": pick("host", args.host),
@@ -801,8 +806,12 @@ class MetricsCollector(threading.Thread):
                    "litellm": self.litellm_url,
                    "strata": self.strata_url,
                    "saber": self.saber_url}.get(self.llm_backend)
+            # W7b: same scoping as build_settings — the legacy token
+            # rides the implicit primary target only when the backend
+            # is litellm; never forwarded to a pinned strata/other.
             targets = [LLMTarget("primary", self.llm_backend, url,
-                                 self.litellm_token)]
+                                 self.litellm_token
+                                 if self.llm_backend == "litellm" else None)]
         return list(targets)
 
     def _collect_one(self, target: LLMTarget) -> dict[str, Any]:

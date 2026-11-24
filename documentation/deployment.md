@@ -11,8 +11,11 @@ can route to the port can read your hostnames, GPU/model names, LLM traffic rate
 - Bind local-only when that is enough: `python app.py --host 127.0.0.1`.
 - There is no CSRF/session surface (read-only GETs), but there is also no access
   control or TLS — terminate TLS at a proxy if you expose it.
-- `litellm_token` / `RD_LITELLM_TOKEN` is the only credential the app handles, and it is
-  only sent to your LiteLLM proxy's `/metrics` endpoint.
+- There are two credential sources, and each is sent only to **its own**
+  target's `/metrics` endpoint: the legacy `litellm_token` /
+  `RD_LITELLM_TOKEN` (sent only to the litellm target) and per-entry
+  `token:` in `llms:` (honoured for `litellm` and `strata` entries only).
+  A credential named for one backend is never forwarded to another.
 
 ## systemd
 

@@ -6505,6 +6505,35 @@ def test_collect_llm_pinned_strata_skips_others():
     fake_llama.assert_not_called()
 
 
+def test_collect_one_strata_forwards_token_positionally():
+    """W7b: the strata token wiring is end-to-end — a pinned strata
+    target's token reaches collect_strata_metrics positionally (deleting
+    the argument from the call would fail this test)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "strata", "http://s:8080", "sk-123")])
+    with patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up"}) as fake_strata:
+        data = collector._collect_one(collector.llm_targets[0])
+    assert data["backend"] == "strata"
+    fake_strata.assert_called_once_with("http://s:8080", "sk-123",
+                                        state_key="s")
+
+
+def test_security_pin_legacy_litellm_token_never_reaches_strata_target():
+    """SECURITY PIN (W7b): the legacy ``litellm_token`` is a credential
+    named for the litellm backend; a legacy ``llm_backend: strata``
+    target must never carry it (pre-W7b it was forwarded to the strata
+    scrape across a boundary the operator never configured)."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="strata",
+                                 strata_url="http://s:8080",
+                                 litellm_token="sk-123")
+    assert collector._targets_snapshot()[0].token is None
+
+
 def test_config_strata_and_default_view(tmp_path):
     from app import load_config, resolve_settings
 
@@ -6771,12 +6800,14 @@ def test_validate_llms_token_kept_for_strata(caplog):
     def fail(msg):
         raise SystemExit(msg)
 
-    clean = _validate_llms(
-        [{"name": "s", "backend": "strata",
-          "url": "http://192.0.2.1:8080", "token": "sk-123"}],
-        fail)
+    with caplog.at_level(logging.WARNING, logger="app"):
+        clean = _validate_llms(
+            [{"name": "s", "backend": "strata",
+              "url": "http://192.0.2.1:8080", "token": "sk-123"}],
+            fail)
 
     assert clean[0]["token"] == "sk-123"
+    assert not any("token ignored" in m for m in caplog.messages)
 
 
 def test_llms_config_count_in_fleet_total_defaults_true(tmp_path):
