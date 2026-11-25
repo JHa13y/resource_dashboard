@@ -530,10 +530,15 @@ def test_fleet_projection_local_llms_carry_name():
     # fixture entries carry no measurement keys; in the projection,
     # unknown is a PRESENT key with null — the top-level llms[] omits
     # the key instead; a true 0 would be carried as 0).
+    # W11 contract extension (intentional, not collateral to get green):
+    # the projection now also carries the saturation denominator
+    # (total_slots), so a peer system's saber card gets the
+    # max_sessions ceiling too — the counted entries' exact key set
+    # grows from 6 to 7 keys.
     for e in lm["llms"]:
         assert set(e.keys()) == {"status", "name", "gen_tokens_per_s",
                                  "backend", "active_requests",
-                                 "requests_waiting"}
+                                 "requests_waiting", "total_slots"}
 
 
 def test_fleet_projection_local_carries_count_flag_only_when_excluded():
@@ -572,10 +577,13 @@ def test_fleet_projection_local_carries_count_flag_only_when_excluded():
     # test_fleet_projection_local_llms_carry_name): the set now
     # includes the two measurement keys the fleet strip consumes
     # (active_requests, requests_waiting).
+    # W11 contract extension (same intentional extension): the set now
+    # also includes the saturation denominator (total_slots).
     assert set(by_name["primary"].keys()) == {"status", "name",
                                              "gen_tokens_per_s",
                                              "backend", "active_requests",
-                                             "requests_waiting"}
+                                             "requests_waiting",
+                                             "total_slots"}
 
 
 def test_fleet_projection_peer_full():
@@ -9562,6 +9570,190 @@ def test_unknown_value_encoding_asymmetry_top_vs_projection():
             f"W6b: a true 0 for {k} must be 0 at top level")
         assert proj["z"][k] == 0, (
             f"W6b: a true 0 for {k} must be 0 in the projection")
+
+
+# ---------------------------------------------------------------------------
+# W11 — max_sessions: a config-supplied concurrency ceiling
+# ---------------------------------------------------------------------------
+
+def test_max_sessions_saber_entry_sets_total_slots():
+    """W11: `max_sessions: 8` on a saber entry -> the entry's
+    total_slots == 8, riding the existing key (no new payload key).
+    The tooltip data is present: both total_slots and
+    requests_processing are set, so the template's
+    `busyEl.title = `${m.requests_processing} of ${m.total_slots}
+    slots busy`` fires for saber with no template change."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "saber", "http://s:8080", None, True, 8)])
+    with patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up", "requests_processing": 3.0}):
+        data = collector._collect_one(collector.llm_targets[0])
+    assert data["backend"] == "saber"
+    assert data["total_slots"] == 8
+    # Tooltip data present: both halves of the tooltip are set.
+    assert data["requests_processing"] == 3.0
+    assert data["total_slots"] is not None
+
+
+def test_max_sessions_overrides_engine_reported_ceiling():
+    """W11 (OVERRIDE DIRECTION): an engine that reports its own ceiling
+    (strata's live.parallel -> total_slots: 4) PLUS max_sessions: 5 ->
+    total_slots == 5. The config value is an override, not a fallback:
+    the operator wrote a number deliberately."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "strata", "http://s:8080", "sk-123", True, 5)])
+    with patch("collectors.llm.collect_strata_metrics",
+               return_value={"status": "up", "total_slots": 4,
+                            "requests_processing": 2.0}):
+        data = collector._collect_one(collector.llm_targets[0])
+    assert data["total_slots"] == 5, (
+        "W11: max_sessions must OVERRIDE the engine-reported ceiling, "
+        "not be a fallback behind it")
+
+
+def test_max_sessions_absent_when_down_or_neither_source():
+    """W11: never emitted on a `down` placeholder (a ceiling for a dead
+    engine would be a lie), and absent when neither the engine nor the
+    config supplies one — absent means unknown, per the standing rule."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "saber", "http://s:8080", None, True, 8)])
+    with patch("collectors.llm.collect_saber_metrics", return_value=None):
+        data = collector._collect_one(collector.llm_targets[0])
+    assert data["status"] == "down"
+    assert "total_slots" not in data
+
+    collector2 = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "saber", "http://s:8080")])
+    with patch("collectors.llm.collect_saber_metrics",
+               return_value={"status": "up", "requests_processing": 1.0}):
+        data2 = collector2._collect_one(collector2.llm_targets[0])
+    assert data2["status"] == "up"
+    assert "total_slots" not in data2
+
+
+def test_max_sessions_validation(tmp_path):
+    """W11: 0, -1, "8", 8.5 and True each fail(...) (hard error at
+    startup); 8 is accepted; absent is accepted (None)."""
+    from app import load_config, resolve_settings
+
+    for bad in ("max_sessions: 0\n",
+                "max_sessions: -1\n",
+                'max_sessions: "8"\n',
+                "max_sessions: 8.5\n",
+                "max_sessions: true\n"):
+        p = tmp_path / "bad.yaml"
+        p.write_text("llms:\n"
+                     "  - name: s\n"
+                     "    backend: saber\n"
+                     "    url: http://192.0.2.1:8080\n"
+                     f"    {bad}")
+        with pytest.raises(SystemExit):
+            load_config(str(p))
+
+    # 8 accepted -> rides the target
+    p = tmp_path / "ok.yaml"
+    p.write_text("llms:\n"
+                 "  - name: s\n"
+                 "    backend: saber\n"
+                 "    url: http://192.0.2.1:8080\n"
+                 "    max_sessions: 8\n")
+    cfg = load_config(str(p))
+    settings = resolve_settings(_ns(), cfg)
+    assert settings["llm_targets"][0].max_sessions == 8
+
+    # absent accepted -> None (no configured ceiling)
+    p = tmp_path / "absent.yaml"
+    p.write_text("llms:\n"
+                 "  - name: s\n"
+                 "    backend: saber\n"
+                 "    url: http://192.0.2.1:8080\n")
+    cfg = load_config(str(p))
+    settings = resolve_settings(_ns(), cfg)
+    assert settings["llm_targets"][0].max_sessions is None
+
+
+def test_fleet_llm_entry_carries_total_slots():
+    """W11: _fleet_llm_entry carries total_slots (the third measurement
+    key in the slim projection), so a PEER system's saber card gets the
+    max_sessions ceiling too. 8 is carried as 8; an absent source value
+    comes out as a PRESENT key with None (never a fabricated 0)."""
+    from app import _fleet_llm_entry
+
+    e = _fleet_llm_entry({"name": "s", "status": "up", "backend": "saber",
+                         "total_slots": 8, "requests_processing": 3.0})
+    assert e["total_slots"] == 8
+    e = _fleet_llm_entry({"name": "p", "status": "up", "backend": "litellm"})
+    assert "total_slots" in e and e["total_slots"] is None
+
+
+def test_total_slots_cross_tier_consistency():
+    """W11: systems[].metrics.llms[] total_slots equals the top-level
+    llms[] value for the same entry name — 8 carried as 8, absent
+    carried as None (the projection's e.get() semantics)."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("s", "saber", "http://s:8080", None, True, 8),
+        LLMTarget("u", "saber", "http://u:8080")])
+    with patch("collectors.llm.collect_saber_metrics",
+               side_effect=[
+                   {"status": "up", "requests_processing": 3.0},
+                   {"status": "up", "requests_processing": 1.0},
+               ]):
+        collector._llm_latest = [
+            collector._collect_one(t) for t in collector.llm_targets]
+    with patch("collectors.gpu.collect_gpu_metrics", return_value=[]), \
+         patch("app.collect_swap_metrics", return_value=None), \
+         patch("app.collect_host_health_metrics",
+               return_value={"psi_mem_avg10": None, "d_state_procs": 0}):
+        snapshot = collector._collect()
+    top = {e["name"]: e for e in snapshot["llms"]}
+    proj = {e["name"]: e
+            for e in snapshot["systems"][0]["metrics"]["llms"]}
+    # Configured ceiling: 8 in BOTH tiers.
+    assert top["s"]["total_slots"] == 8
+    assert proj["s"]["total_slots"] == 8
+    # No ceiling from either source: absent at top level, None in the
+    # projection.
+    assert "total_slots" not in top["u"]
+    assert proj["u"]["total_slots"] is None
+    # Cross-tier consistency (absent == None via .get()).
+    for name in ("s", "u"):
+        assert top[name].get("total_slots") == proj[name]["total_slots"]
+
+
+def test_health_config_warnings_absent_with_max_sessions(monkeypatch,
+                                                          tmp_path):
+    """W11: a clean config that sets a valid max_sessions ->
+    config_warnings ABSENT from /health (the key is a known per-entry
+    key, not an unknown-key warning)."""
+    import app as app_mod
+    from app import MetricsCollector
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    monkeypatch.setattr(app_mod, "collector", collector)
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: saber-1\n"
+        "    backend: saber\n"
+        "    url: http://192.0.2.1:8080\n"
+        "    max_sessions: 8\n"
+    )
+    app_mod.load_config(str(p))
+
+    resp = app_mod.app.test_client().get("/health")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert "config_warnings" not in body
 
 
 # ---------------------------------------------------------------------------

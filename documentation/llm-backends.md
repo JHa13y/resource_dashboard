@@ -147,6 +147,12 @@ collector accepts the body.
   card says nothing rather than `–` for those fields.
 - No per-slot context bars (Saber exposes no per-slot data), and uptime is
   unavailable (no start-time metric).
+- **No session ceiling is exported** (verified live on a benchmarked
+  engine: no session-cap metric anywhere in the `saber:` family dump —
+  the upstream `max_seqs` exists in `saber-engine` but `saber-serve`'s
+  `/metrics` does not export it). The per-entry `max_sessions` config
+  key is how a Saber target gets a saturation denominator (it rides
+  `total_slots`, which the card's "N of M slots busy" tooltip consumes).
 - Diagnostics (`aborts_total`, `admission_refused_kv_total`,
   `admission_refused_gdn_total`, `admission_refused_batch_total`,
   `kv_lazy_preemptions_total`, `kv_lazy_recompute_tokens_total`) are emitted
@@ -174,4 +180,9 @@ differently per backend. The **LiteLLM proxy never contributes**: its
 (health checks, model listing, the UI, this dashboard's own 1 Hz `/metrics`
 scrape), not running generations — so a proxy-only system contributes a gap,
 not a zero. vLLM's `kv_cache_max_concurrency` ceiling is **not** parsed
-(deferred), so the column is a bare count, never a `n/m` fraction.
+(deferred), so the column is a bare count, never a `n/m` fraction. The
+card's saturation tooltip ("N of M slots busy") needs a denominator:
+llama.cpp (`/props`) and Strata (`live.parallel`) report one, but Saber
+exports none and vLLM's is unparsed — for those two, the per-entry
+`max_sessions` config key supplies it (as `total_slots`; an override,
+not a fallback — see `configuration.md`).

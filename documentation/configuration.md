@@ -102,6 +102,7 @@ llms:
   - name: saber-1
     backend: saber
     url: http://192.168.1.30:8080
+    max_sessions: 8       # optional; concurrency ceiling (see below)
 ```
 
 Rules:
@@ -114,11 +115,12 @@ Rules:
   the single-backend mode behaves exactly as before (one implicit target named
   `primary`, auto-detect allowed).
 - Validation is **strict**: bad names, unknown/missing backends, empty URLs, duplicate
-  names, two `primary:` entries, or a non-boolean `count_in_fleet_total` exit with an error
+  names, two `primary:` entries, a non-boolean `count_in_fleet_total`, or a
+  non-integer-`>= 1` `max_sessions` exit with an error
   (unlike `upstreams:`, which warns
   and skips).
 - **Per-entry keys**: the valid keys are `name`, `backend`, `url`, `token`,
-  `primary`, `count_in_fleet_total`; the annotation keys `comment`, `_comment`,
+  `primary`, `count_in_fleet_total`, `max_sessions`; the annotation keys `comment`, `_comment`,
   `note`, `_note`, `owner` are also accepted (case-sensitive) so you can
   annotate your config without tripping validation. Unknown keys are
   **ignored — not fatal** (a fleet-wide dashboard must not refuse to boot
@@ -146,6 +148,19 @@ Rules:
   older peers/clients treat the target as counted; a system whose targets are all
   excluded shows `–` in the strip and a gap (not a zero) in the chart. Use it for a
   proxy that fronts the other targets (its tokens would otherwise count twice).
+- `max_sessions` (default: unset): an explicit concurrency ceiling for the target —
+  an integer `>= 1` (`0`, negatives, floats, strings, and booleans are rejected
+  with a startup error; a silently-ignored ceiling is the failure mode this key
+  exists to eliminate). It rides the existing `total_slots` payload key and is
+  what the card's saturation tooltip ("3 of 8 slots busy") uses as its
+  denominator. **It is an override, not a fallback**: when set, it wins over
+  whatever ceiling the engine reports (e.g. strata's `live.parallel`) — the
+  operator wrote a number deliberately, and a measured value that contradicts
+  it should be visible, not silently preferred. It applies to any backend, but
+  its reason to exist is **saber** (which exports no session-cap metric) and
+  **vLLM** (whose `kv_cache_max_concurrency` ceiling is not parsed). `down`
+  placeholders never carry it, and when neither the engine nor the config
+  supplies a ceiling the key stays absent (absent means unknown).
 - Payload: `/api/metrics` gains an `llms` array (primary first), each entry with `name`,
   `backend`, `status` (`up`/`stale`/`down`) plus the backend fields. Unreachable targets
   appear as `{name, backend, status: "down"}` placeholders, never missing. The legacy

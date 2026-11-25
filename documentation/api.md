@@ -82,6 +82,20 @@ Notes:
   alike: **absent** in the top-level `llms[]` and **present with `null`** in
   `systems[].metrics.llms[]` (the projection's `e.get(...)` always inserts the
   key); `0` is always `0` on both surfaces.
+- **`total_slots`** — the saturation denominator (the card's "N of M slots
+  busy" tooltip consumes it; no new payload key was added). Supplied by
+  the engine when it reports one (llama.cpp `/props`, Strata
+  `live.parallel`) or by the per-entry `max_sessions` config key for
+  engines that don't (Saber exports no session-cap metric; vLLM's
+  `kv_cache_max_concurrency` is not parsed). **`max_sessions` is an
+  override, not a fallback**: when set, it wins over an engine-reported
+  ceiling — the operator wrote a number deliberately. `down`
+  placeholders never carry it, and when neither source supplies a
+  ceiling the key stays absent (absent means unknown). Unknown is
+  encoded two ways on the wire, like the other projection keys: **absent**
+  in the top-level `llms[]` and **present with `null`** in
+  `systems[].metrics.llms[]` (the projection's `e.get(...)` always
+  inserts the key); a configured `8` is `8` on both surfaces.
 - **Engine-total summary tile (W9)** — the per-system detail view's full-width
   summary tile (total Gen/Prompt tokens/s, Active, Queued, Deferred) is **derived
   entirely client-side** from the existing per-engine keys above

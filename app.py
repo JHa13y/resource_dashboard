@@ -104,7 +104,7 @@ _LLM_LEGACY_KEYS = ("llm_backend", "llama_url", "vllm_url", "litellm_url",
 # MUST be added here too — the drift guard in tests/test_metrics.py
 # fails otherwise.
 _LLM_ENTRY_KEYS = {"name", "backend", "url", "token", "primary",
-                  "count_in_fleet_total"}
+                  "count_in_fleet_total", "max_sessions"}
 # W5: annotation keys allowed in an llms: entry without tripping the
 # unknown-key error (case-sensitive): people may annotate their config
 # (e.g. `owner: joshua`) without that being a typo.
@@ -145,6 +145,11 @@ class LLMTarget(NamedTuple):
     # chart line + chart Total) while keeping its own card/trend.
     # Defaulted so the positional 3/4-arg constructions still compile.
     count_in_fleet_total: bool = True
+    # W11: config-supplied concurrency ceiling (denominator for the
+    # saturation tooltip). Defaulted so the positional 3/4/5-arg
+    # constructions (legacy implicit target, _targets_snapshot, test
+    # helpers) keep working.
+    max_sessions: int | None = None
 _CONFIG_KNOWN_KEYS = frozenset(set(_CONFIG_DEFAULTS) | {"upstreams"})
 
 
@@ -210,9 +215,20 @@ def _validate_llms(entries: Any, fail) -> list[dict[str, Any]]:
         count_in_fleet_total = entry.get("count_in_fleet_total", True)
         if not isinstance(count_in_fleet_total, bool):
             fail(f"llms[{i}].count_in_fleet_total must be a boolean")
+        # W11: optional concurrency ceiling. Integer >= 1; a boolean is
+        # rejected explicitly (True is an int in Python — same rule as
+        # `primary`), and 0/negative/float/string are rejected. A
+        # silently-ignored ceiling is the failure mode this key exists
+        # to eliminate, so invalid values hard-fail startup.
+        max_sessions = entry.get("max_sessions")
+        if max_sessions is not None and (
+                isinstance(max_sessions, bool)
+                or not isinstance(max_sessions, int) or max_sessions < 1):
+            fail(f"llms[{i}].max_sessions must be an integer >= 1")
         clean.append({"name": name, "backend": backend, "url": url,
                       "token": token, "primary": primary,
-                      "count_in_fleet_total": count_in_fleet_total})
+                      "count_in_fleet_total": count_in_fleet_total,
+                      "max_sessions": max_sessions})
     urls = [e["url"] for e in clean]
     for u in sorted({u for u in urls if urls.count(u) > 1}):
         log.warning("llms: url %s is configured for more than one target", u)
@@ -391,7 +407,8 @@ def resolve_settings(args: argparse.Namespace,
                       "(%s) or remove llms", ", ".join(sorted(clash)))
             sys.exit(1)
         targets = [LLMTarget(e["name"], e["backend"], e["url"], e["token"],
-                             e.get("count_in_fleet_total", True))
+                             e.get("count_in_fleet_total", True),
+                             e.get("max_sessions"))
                    for e in llms_cfg]
         primary_name = next((e["name"] for e in llms_cfg if e["primary"]),
                             None)
@@ -588,22 +605,28 @@ def _fleet_llm_entry(e: dict[str, Any]) -> dict[str, Any]:
 
     W6 contract extension: the projection also carries the two
     measurement keys the fleet strip consumes (``active_requests``,
-    ``requests_waiting``). ``e.get(...)`` keeps the value semantics,
-    but the key is ALWAYS present: an absent source value is emitted
-    as a present key with ``None`` (unknown — the top-level
-    ``llms[]`` instead omits the key entirely), and ``0`` is carried
-    as ``0`` (a true zero, not unknown). Version skew stays safe:
-    an older peer's entry lacks both keys, the JS treats missing and
-    ``null`` alike (renders ``–`` and the sum skips it), so a system
-    whose engines are all remote/proxied contributes a gap, not a
-    zero.
+    ``requests_waiting``). W11 contract extension: it also carries the
+    saturation denominator (``total_slots``), so a PEER system's saber
+    card gets the config-supplied ceiling too — without it the
+    ``max_sessions`` override would only work on the host that scraped
+    it.
+
+    ``e.get(...)`` keeps the value semantics, but the key is ALWAYS
+    present: an absent source value is emitted as a present key with
+    ``None`` (unknown — the top-level ``llms[]`` instead omits the key
+    entirely), and ``0`` is carried as ``0`` (a true zero, not
+    unknown). Version skew stays safe: an older peer's entry lacks the
+    keys, the JS treats missing and ``null`` alike (renders ``–`` and
+    the sum skips it), so a system whose engines are all remote/proxied
+    contributes a gap, not a zero.
     """
     entry = {"status": e.get("status"),
              "name": e.get("name"),
              "gen_tokens_per_s": e.get("gen_tokens_per_s"),
              "backend": e.get("backend"),
              "active_requests": e.get("active_requests"),
-             "requests_waiting": e.get("requests_waiting")}
+             "requests_waiting": e.get("requests_waiting"),
+             "total_slots": e.get("total_slots")}
     if e.get("count_in_fleet_total") is False:
         entry["count_in_fleet_total"] = False
     return entry
@@ -957,6 +980,19 @@ class MetricsCollector(threading.Thread):
         # projection's exact-key-set contract relies on this).
         if not target.count_in_fleet_total:
             data["count_in_fleet_total"] = False
+        # W11: the config-supplied concurrency ceiling rides the existing
+        # total_slots key (no new payload key). max_sessions is an
+        # OVERRIDE, not a fallback: when set, it wins over whatever the
+        # engine reports (e.g. strata's live.parallel), because the
+        # operator wrote a number deliberately — a measured value that
+        # contradicts it should be visible, not silently preferred.
+        # Applies to any backend; its reason to exist is saber (no
+        # session-cap metric exported) and vLLM (ceiling unparsed). A
+        # down placeholder returns before this line, so it never carries
+        # total_slots; absent means unknown (engine and config both
+        # silent -> key omitted).
+        if target.max_sessions is not None:
+            data["total_slots"] = target.max_sessions
         # W6: the fleet concurrency gauge. Gate on the CONCRETE backend
         # (data["backend"]): on the auto path target.backend is the
         # literal "auto" and gating on it would silently drop every
