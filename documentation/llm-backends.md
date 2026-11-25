@@ -119,8 +119,11 @@ Detected when `/metrics` responds with Prometheus text-format series prefixed
 can also serve a vLLM server), so only the series prefix decides which
 collector accepts the body.
 
-- Gen/prompt tokens/s from Prometheus counter deltas over the 0.5–15 s
-  window (absent on the first scrape and on a too-short gap). A
+- **Gen tokens/s** from the Δ of the **live engine counter**
+  (`engine_committed_tokens_total`) over the 0.5–15 s window; **prompt tokens/s**
+  from the Δ of `prompt_tokens_total` (completion-accounted — it reads 0 during
+  prefill; there is no live prefill-token counter to use instead, only
+  steps/µs/rows). Both are absent on the first scrape and on a too-short gap. A
   successful scrape more than 15 s after the previous one holds the
   last in-window rate if one was computed — otherwise the key is
   omitted (there is nothing to hold); a failed scrape holds the entire
@@ -128,6 +131,20 @@ collector accepts the body.
   a rate has been shown, neither a long gap nor an outage flashes it
   back to `–`; the first scrape still shows `–` until a second
   in-window scrape arrives.
+- **Two counter classes.** Saber's counters split into **completion-
+  accounted** — `generation_tokens_total`, `prompt_tokens_total` (they
+  advance when a request *finishes*) — and **live engine** —
+  `engine_committed_tokens_total`, `engine_decode_steps_total` (they
+  advance as the engine works). The **lifetime totals**
+  (`gen_tokens_total`, `prompt_tokens_total`, the usage summary, and the
+  fleet token totals) use the completion-accounted counters, so they lag
+  by up to one in-flight request's output; the **Gen tok/s rate** uses the
+  live committed counter, so it reads true during a long generation
+  (measured: 0 vs 386 tok/s on a 6-session engine). The rate and the
+  lifetime total deliberately come from different counters — do not
+  "unify" them. `committed_tokens_per_step` divides the same committed
+  counter by decode steps, so tok/s ÷ steps/s ≈ tok/step reconciles on
+  screen.
 - KV cache % = per-engine `(kv_blocks_total − kv_blocks_free) / kv_blocks_total`,
   worst (max) rank wins.
 - Always present alongside: requests in flight (processing / waiting, max over

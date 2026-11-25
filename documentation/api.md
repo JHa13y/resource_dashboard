@@ -110,7 +110,11 @@ Notes:
   the projection's `e.get(...)` always inserts the key) — the first scrape, and a
   litellm proxy that is up but has completed nothing since process start or a window
   reseed — never reported as `0`. A litellm `0.0` means specifically *idle past the
-  hold window*, not "no tokens this second".
+  hold window*, not "no tokens this second". For **saber**, `gen_tokens_per_s` is the Δ
+  of the live `engine_committed_tokens_total` counter over Δt (not the completion-
+  accounted `generation_tokens_total`); the lifetime `gen_tokens_total` stays
+  completion-accounted and lags by up to one in-flight request's output while the rate
+  is live.
 - **`llm`** — the **primary target's entry** (or `null` when it is unreachable). It is *not*
   an aggregate; fleet consumers sum `llms`.
 - **`systems`** — the local entry first, then one per upstream. The local entry's

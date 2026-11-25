@@ -2194,6 +2194,13 @@ _SABER_GAUGES = (
 
 # (payload key, metric) work counters: always engine-SUMmed (O1, frozen),
 # emitted as round(x, 1) when present.
+# gen_tokens_total is the LIFETIME accounting number: it is
+# completion-accounted (advances when a request finishes) and the fleet
+# token totals derive from it. It is deliberately NOT the source of
+# gen_tokens_per_s — the rate comes from the live
+# engine_committed_tokens_total (see the token-rates block in
+# collect_saber_metrics). The rate and the lifetime total now come from
+# different counters on purpose (W12); do not "unify" them.
 _SABER_COUNTERS = (
     ("gen_tokens_total", "saber:generation_tokens_total"),
     ("prompt_tokens_total", "saber:prompt_tokens_total"),
@@ -2450,14 +2457,29 @@ def collect_saber_metrics(
     # fabricated data). A counter reset reports 0.0 once; the held
     # value for that key becomes the 0.0 tick (the previous rate
     # belongs to the dead process). An elapsed < 0.5 s double scrape
-    # omits the rate (the hold carries over). ---
+    # omits the rate (the hold carries over).
+    #
+    # W12: gen_tokens_per_s is the Δ of the LIVE engine counter
+    # (engine_committed_tokens_total), NOT of gen_tokens_total:
+    # generation_tokens_total is completion-accounted (it advances when
+    # a request finishes) and reads 0/s for the whole duration of a long
+    # generation while the engine commits hundreds of tok/s (measured
+    # live: 0 vs 386 tok/s with 6 running sessions). Committed, not
+    # accepted: committed_tokens_per_step below divides committed by
+    # decode steps, so tok/s ÷ steps/s ≈ tok/step must reconcile on
+    # screen — a future reader will otherwise "fix" this to accepted.
+    # The lifetime gen_tokens_total stays completion-accounted on
+    # purpose (see _SABER_COUNTERS). prompt_tokens_per_s stays derived
+    # from prompt_tokens_total: it is likewise completion-accounted and
+    # reads 0 during prefill; there is no live prefill-token counter to
+    # use instead (only steps/µs/rows). ---
     gen_rate: float | None = None
     prompt_rate: float | None = None
     last_rate: dict[str, Any] | None = None
     if rate_ok:
-        if gen_total is not None and prev.get("gen") is not None:
-            gen_rate = 0.0 if gen_total < prev["gen"] else round(
-                max(0.0, gen_total - prev["gen"]) / elapsed, 1)
+        if committed is not None and prev.get("committed") is not None:
+            gen_rate = 0.0 if committed < prev["committed"] else round(
+                max(0.0, committed - prev["committed"]) / elapsed, 1)
         if prompt_total is not None and prev.get("prompt") is not None:
             prompt_rate = 0.0 if prompt_total < prev["prompt"] else round(
                 max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)

@@ -7776,7 +7776,11 @@ def test_collect_saber_first_scrape_omits_rates(reset_saber_state):
 def test_collect_saber_rates_and_step_ratios_second_scrape(
         reset_saber_state):
     """Δ/elapsed token rates + the three windowed step ratios on the
-    second scrape (divide first, round once at the end)."""
+    second scrape (divide first, round once at the end). W12: the gen
+    rate is the Δ of the LIVE committed counter — deliberately a
+    different amount than the completion-accounted gen counter's Δ
+    (300 vs 100), so this test fails if the rate source regresses to
+    generation_tokens_total."""
     from collectors.llm import collect_saber_metrics
 
     second = SABER_METRICS_SAMPLE.replace(
@@ -7799,7 +7803,7 @@ def test_collect_saber_rates_and_step_ratios_second_scrape(
         'saber:sched_prefill_alone_us_total{engine="0",model_name="Qwen3.8"} 39090774.0'
     ).replace(
         'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1993.0',
-        'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1996.0'
+        'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 2293.0'
     )
 
     clock = _FakeClock()
@@ -7815,15 +7819,16 @@ def test_collect_saber_rates_and_step_ratios_second_scrape(
                side_effect=make_saber_server(second.encode())):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
-    # (1611 - 1511) / 1.0; (443550 - 442550) / 1.0
-    assert result["gen_tokens_per_s"] == 100.0
+    # (2293 - 1993) / 1.0 — the committed Δ (300), NOT the gen Δ (100);
+    # (443550 - 442550) / 1.0 stays completion-accounted.
+    assert result["gen_tokens_per_s"] == 300.0
     assert result["prompt_tokens_per_s"] == 1000.0
     # (21754624 - 21229624) / (620 - 605) / 1000 = 525000 / 15 / 1000
     assert result["decode_step_ms"] == 35.0
     # (39090774 - 38674874) / (94 - 93) / 1000 = 415900 / 1 / 1000
     assert result["prefill_step_ms"] == 415.9
-    # (1996 - 1993) / (620 - 605) = 3 / 15
-    assert result["committed_tokens_per_step"] == 0.2
+    # (2293 - 1993) / (620 - 605) = 300 / 15
+    assert result["committed_tokens_per_step"] == 20.0
 
 
 def test_collect_saber_counter_reset_clamps_token_rate(reset_saber_state):
@@ -7858,16 +7863,18 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
         reset_saber_state):
     """C3/P2: a gap > 15 s HOLDS the last good token rate but the
     windowed step ratios are omitted (a held step ratio is fabricated
-    data)."""
+    data). W12: the held rate is the committed-based one — committed
+    advances 400/2 s = 200.0 while gen advances 200/2 s = 100.0, so a
+    regression to the completion counter would read 100.0."""
     from collectors.llm import collect_saber_metrics
 
     clock = _FakeClock()
     body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
-                             30.0)
+                             100.0)
     body_b = _saber_rate_body(300.0, 3000.0, 20.0, 200000.0, 8.0, 800000.0,
-                             60.0)
+                             500.0)
     body_c = _saber_rate_body(500.0, 5000.0, 30.0, 300000.0, 12.0, 1200000.0,
-                             90.0)
+                             900.0)
 
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
@@ -7879,7 +7886,7 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
          patch("collectors.llm.urllib.request.urlopen",
                side_effect=make_saber_server(body_b.encode())):
         second = collect_saber_metrics("http://127.0.0.1:8080")
-    assert second["gen_tokens_per_s"] == 100.0   # (300-100)/2
+    assert second["gen_tokens_per_s"] == 200.0   # (500-100)/2 committed
     assert second["prompt_tokens_per_s"] == 1000.0
     assert "decode_step_ms" in second  # the hold source
 
@@ -7890,7 +7897,7 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
         third = collect_saber_metrics("http://127.0.0.1:8080")
     assert third is not None
     # Token rates held at the last good value.
-    assert third["gen_tokens_per_s"] == 100.0
+    assert third["gen_tokens_per_s"] == 200.0
     assert third["prompt_tokens_per_s"] == 1000.0
     # Windowed step ratios omitted.
     assert "decode_step_ms" not in third
@@ -7901,14 +7908,17 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
 def test_collect_saber_step_ratio_omitted_when_no_step_progress(
         reset_saber_state):
     """Δden == 0 (no step progress, µs still advancing) omits the step
-    ratio — it is not divided by zero nor clamped."""
+    ratio — it is not divided by zero nor clamped. W12: the rate is
+    committed-based — committed advances 300/1 s = 300.0 while gen
+    advances 100/1 s = 100.0, so a regression to the completion
+    counter would read 100.0."""
     from collectors.llm import collect_saber_metrics
 
     clock = _FakeClock()
     body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
-                             30.0)
+                             100.0)
     body_b = _saber_rate_body(200.0, 2000.0, 10.0, 200000.0, 4.0, 500000.0,
-                             33.0)
+                             400.0)
 
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
@@ -7921,7 +7931,7 @@ def test_collect_saber_step_ratio_omitted_when_no_step_progress(
                side_effect=make_saber_server(body_b.encode())):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
-    assert result["gen_tokens_per_s"] == 100.0  # the window is fine
+    assert result["gen_tokens_per_s"] == 300.0  # (400-100)/1 committed; the window is fine
     assert "decode_step_ms" not in result
     assert "committed_tokens_per_step" not in result
 
@@ -7951,6 +7961,186 @@ def test_collect_saber_rate_window_too_short(reset_saber_state):
     assert result is not None
     assert "gen_tokens_per_s" not in result
     assert "prompt_tokens_per_s" not in result
+
+
+def test_collect_saber_rate_from_live_committed_counter(reset_saber_state):
+    """W12 regression pin: `generation_tokens_total` is FLAT (a
+    completion-accounted counter, still mid-generation) while
+    `engine_committed_tokens_total` ADVANCES (the live engine counter).
+    `gen_tokens_per_s` must be the live rate (> 0), not 0.0.
+
+    On the pre-W12 code this fails: the rate was the Δ of the flat
+    completion counter, so it read 0.0 while the engine generated.
+    """
+    from collectors.llm import collect_saber_metrics
+
+    # gen stays flat at 100; committed advances 500 -> 800 (Δ 300).
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             500.0)
+    body_b = _saber_rate_body(100.0, 1000.0, 20.0, 200000.0, 4.0, 500000.0,
+                             800.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    # (800 - 500) / 1.0 = 300.0 — the live committed rate, not 0.0.
+    assert result["gen_tokens_per_s"] > 0
+
+
+def test_collect_saber_rate_reconciles_with_tokens_per_step(
+        reset_saber_state):
+    """W12 reconciliation: gen_tokens_per_s ÷ decode steps/s ≈
+    committed_tokens_per_step — the two displayed numbers cannot
+    silently diverge (tok/s ÷ steps/s = tok/step by construction)."""
+    from collectors.llm import collect_saber_metrics
+
+    # committed 500 -> 800 (Δ300); decode steps 10 -> 20 (Δ10); 1 s.
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             500.0)
+    body_b = _saber_rate_body(100.0, 1000.0, 20.0, 200000.0, 4.0, 500000.0,
+                             800.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["gen_tokens_per_s"] == 300.0      # Δcommitted / 1 s
+    assert result["committed_tokens_per_step"] == 30.0  # Δcommitted / Δsteps
+    steps_per_s = (20.0 - 10.0) / 1.0
+    assert abs(result["gen_tokens_per_s"] / steps_per_s
+               - result["committed_tokens_per_step"]) <= 0.05
+
+
+def test_collect_saber_committed_reset_clamps_rate(reset_saber_state):
+    """W12 reset: the committed counter decreases (process restart) →
+    gen_tokens_per_s is 0.0 — not negative, not omitted — even while
+    the completion-accounted gen counter still advances."""
+    from collectors.llm import collect_saber_metrics
+
+    # committed 100 -> 50 (reset); gen 100 -> 200 (still advancing).
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             100.0)
+    body_b = _saber_rate_body(200.0, 1000.0, 20.0, 200000.0, 4.0, 500000.0,
+                             50.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert "gen_tokens_per_s" in result
+    assert result["gen_tokens_per_s"] == 0.0
+
+
+def test_collect_saber_first_scrape_and_long_gap_hold_committed(
+        reset_saber_state):
+    """W12: first scrape omits the rate; a gap > _RATE_MAX_GAP_S HOLDS
+    the last good committed-based rate (C3/D9 preserved)."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             100.0)
+    body_b = _saber_rate_body(300.0, 3000.0, 20.0, 200000.0, 8.0, 800000.0,
+                             300.0)
+    body_c = _saber_rate_body(500.0, 5000.0, 30.0, 300000.0, 12.0, 1200000.0,
+                             500.0)
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        first = collect_saber_metrics("http://127.0.0.1:8080")
+    assert "gen_tokens_per_s" not in first  # first scrape: no prev
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        second = collect_saber_metrics("http://127.0.0.1:8080")
+    assert second["gen_tokens_per_s"] == 100.0  # (300-100)/2 committed
+
+    clock.advance(20.0)  # 22 s gap > _RATE_MAX_GAP_S
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_c.encode())):
+        third = collect_saber_metrics("http://127.0.0.1:8080")
+    # Held at the last good committed-based rate; step ratios omitted.
+    assert third["gen_tokens_per_s"] == 100.0
+    assert "decode_step_ms" not in third
+    assert "committed_tokens_per_step" not in third
+
+
+def test_collect_saber_prompt_rate_still_completion_accounted(
+        reset_saber_state):
+    """W12: prompt_tokens_per_s is UNCHANGED — still the Δ of
+    prompt_tokens_total (completion-accounted; reads 0 during prefill),
+    independent of the committed counter."""
+    from collectors.llm import collect_saber_metrics
+
+    # prompt 1000 -> 2000 (Δ1000); committed 500 -> 800; gen flat.
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             500.0)
+    body_b = _saber_rate_body(100.0, 2000.0, 20.0, 200000.0, 4.0, 500000.0,
+                             800.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["prompt_tokens_per_s"] == 1000.0  # Δprompt / 1 s
+    assert result["gen_tokens_per_s"] == 300.0      # Δcommitted, not prompt
+
+
+def test_collect_saber_lifetime_totals_pinned_to_completion_counters(
+        reset_saber_state):
+    """W12: gen_tokens_total / prompt_tokens_total are the lifetime
+    accounting numbers — exact values from the completion-accounted
+    counters, untouched by the rate-source change (and distinct from
+    the committed counter)."""
+    from collectors.llm import collect_saber_metrics
+
+    body = _saber_rate_body(1234.0, 5678.0, 10.0, 100000.0, 4.0, 400000.0,
+                           9012.0)
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["gen_tokens_total"] == 1234.0
+    assert result["prompt_tokens_total"] == 5678.0
+    assert result["usage"] == {"total_tokens": 6912, "gen_tokens": 1234}
 
 
 def test_collect_saber_multi_engine(reset_saber_state):
@@ -8400,7 +8590,10 @@ def test_config_saber_url_roundtrip_and_precedence(tmp_path):
 
 def test_multi_saber_state_keyed_per_target(reset_saber_state):
     """Two same-type (saber) targets keep independent rate windows and
-    stale holds, keyed by target name."""
+    stale holds, keyed by target name. W12: the rates are committed-
+    based, and each target's committed Δ differs from its gen Δ
+    (a: 400 vs 200, b: 800 vs 400 over 2 s), so a regression to the
+    completion counter would read 100.0/200.0 instead of 200.0/400.0."""
     from collectors.llm import collect_saber_metrics
 
     clock = _FakeClock()
@@ -8431,18 +8624,18 @@ def test_multi_saber_state_keyed_per_target(reset_saber_state):
 
     clock.advance(2.0)
     body_a2 = _saber_rate_body(gen=1200, prompt=10000, dsteps=100,
-                               dus=2000, psteps=10, pus=500, committed=100)
+                               dus=2000, psteps=10, pus=500, committed=500)
     body_b2 = _saber_rate_body(gen=2400, prompt=20000, dsteps=200,
                                dus=4000, psteps=20, pus=1000,
-                               committed=200)
+                               committed=1000)
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
                side_effect=router({"h1": body_a2, "h2": body_b2})):
         a2 = collect_saber_metrics("http://h1:8080", state_key="saber-a")
         b2 = collect_saber_metrics("http://h2:8080", state_key="saber-b")
-    # a: (1200 - 1000) / 2 s = 100 t/s ; b: (2400 - 2000) / 2 s = 200 t/s
-    assert a2["gen_tokens_per_s"] == 100.0
-    assert b2["gen_tokens_per_s"] == 200.0
+    # a: (500 - 100) / 2 s = 200 t/s (committed) ; b: (1000 - 200) / 2 s = 400 t/s
+    assert a2["gen_tokens_per_s"] == 200.0
+    assert b2["gen_tokens_per_s"] == 400.0
 
 
 def test_config_llm_backend_saber_accepted_and_invalid_lists_saber(

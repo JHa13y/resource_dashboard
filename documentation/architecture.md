@@ -28,6 +28,15 @@ The fixed-rate loop matters because every backend derives tokens/s from **counte
 over a 0.5–15 s window**: if the scrape cadence drifted with request load, the computed
 rates would drift with it.
 
+Saber's `Gen tok/s` is derived from the **live** `engine_committed_tokens_total`
+counter, not from `generation_tokens_total`: the per-request counter is
+completion-accounted — it only advances when a request *finishes* — so during a long
+generation it reads flat while the engine commits tokens. Measured live on a 6-session
+engine, the completion counter showed **0 tok/s** while the committed counter showed
+**~386 tok/s**. The lifetime `gen_tokens_total` stays completion-accounted (the fleet
+token totals derive from it), so the rate and the lifetime total deliberately come from
+different counters.
+
 ## Broadcast hub
 
 `/events` used to be a single-consumer queue: one blocked browser could starve the others
