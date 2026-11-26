@@ -2201,6 +2201,13 @@ _SABER_GAUGES = (
 # engine_committed_tokens_total (see the token-rates block in
 # collect_saber_metrics). The rate and the lifetime total now come from
 # different counters on purpose (W12); do not "unify" them.
+# prompt_tokens_total is the LIFETIME accounting number too: it is
+# completion-accounted (recorded when a request finishes) and the fleet
+# token totals derive from it. It is deliberately NOT the source of
+# prompt_tokens_per_s — the rate comes from the live
+# engine_prefill_live_rows_total (rows are token positions; W13). The
+# rate and the lifetime total come from different counters on purpose;
+# do not "unify" them.
 _SABER_COUNTERS = (
     ("gen_tokens_total", "saber:generation_tokens_total"),
     ("prompt_tokens_total", "saber:prompt_tokens_total"),
@@ -2433,6 +2440,20 @@ def collect_saber_metrics(
         "saber:sched_decode_step_us_total"))
     committed = _vllm_sum(_vllm_get_entry(metrics,
         "saber:engine_committed_tokens_total"))
+    # W13: the engine prefill census. live_rows are the prompt rows the
+    # prefill chunks actually carried (rows are TOKEN POSITIONS —
+    # live_rows ≤ plan_rows, the padding proof); plan_rows include
+    # padding; engine_prefill_steps is the ENGINE's own chunk count.
+    # These are the source of prompt_tokens_per_s and the numerator/
+    # denominator plane of prefill_tokens_per_step — deliberately a
+    # different plane from the sched_* pair below, which feeds
+    # prefill_step_ms. Do not "unify" the two planes.
+    prefill_live_rows = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:engine_prefill_live_rows_total"))
+    prefill_plan_rows = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:engine_prefill_plan_rows_total"))
+    engine_prefill_steps = _vllm_sum(_vllm_get_entry(metrics,
+        "saber:engine_prefill_steps_total"))
 
     def _pair_sum(a: float | None, b: float | None) -> float | None:
         if a is None and b is None:
@@ -2469,10 +2490,18 @@ def collect_saber_metrics(
     # decode steps, so tok/s ÷ steps/s ≈ tok/step must reconcile on
     # screen — a future reader will otherwise "fix" this to accepted.
     # The lifetime gen_tokens_total stays completion-accounted on
-    # purpose (see _SABER_COUNTERS). prompt_tokens_per_s stays derived
-    # from prompt_tokens_total: it is likewise completion-accounted and
-    # reads 0 during prefill; there is no live prefill-token counter to
-    # use instead (only steps/µs/rows). ---
+    # purpose (see _SABER_COUNTERS).
+    #
+    # W13: prompt_tokens_per_s is the Δ of the LIVE engine prefill
+    # census (engine_prefill_live_rows_total — rows are token
+    # positions), NOT of prompt_tokens_total: that counter is
+    # completion-accounted (recorded when a request finishes) and reads
+    # 0/s throughout a prefill, then spikes at completion (measured
+    # live: flat 0 during prefill, a 14,097.2 spike at completion in
+    # the W9 fleet tile). The rate answers "how fast does the engine
+    # chew through prompts", not "how many prompt tokens did clients
+    # send" — the lifetime prompt_tokens_total stays the accounting
+    # number on purpose (see _SABER_COUNTERS); do not "unify" them. ---
     gen_rate: float | None = None
     prompt_rate: float | None = None
     last_rate: dict[str, Any] | None = None
@@ -2480,9 +2509,12 @@ def collect_saber_metrics(
         if committed is not None and prev.get("committed") is not None:
             gen_rate = 0.0 if committed < prev["committed"] else round(
                 max(0.0, committed - prev["committed"]) / elapsed, 1)
-        if prompt_total is not None and prev.get("prompt") is not None:
-            prompt_rate = 0.0 if prompt_total < prev["prompt"] else round(
-                max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)
+        if prefill_live_rows is not None \
+                and prev.get("prefill_live_rows") is not None:
+            prompt_rate = 0.0 if prefill_live_rows < prev["prefill_live_rows"] \
+                else round(
+                max(0.0, prefill_live_rows - prev["prefill_live_rows"])
+                / elapsed, 1)
         last_rate = {"gen": gen_rate, "prompt": prompt_rate}
         if gen_rate is not None:
             out["gen_tokens_per_s"] = gen_rate
@@ -2532,6 +2564,29 @@ def collect_saber_metrics(
                          1.0, 2)
         if val is not None:
             out["committed_tokens_per_step"] = val
+        # W13: prefill tokens/step — ENGINE plane end to end: live rows
+        # over the engine's own prefill step count. The denominator is
+        # deliberately NOT the sched_* pair that feeds prefill_step_ms
+        # above (a mixed step is counted by the scheduler and may carry
+        # no prefill rows, so the two planes can diverge). The exact
+        # identity is prompt_tokens_per_s == prefill_tokens_per_step ×
+        # Δengine_steps/Δt; 1000/prefill_step_ms ×
+        # prefill_tokens_per_step spans two planes and is only
+        # approximate.
+        val = _step_ratio(prefill_live_rows, prev.get("prefill_live_rows"),
+                         engine_prefill_steps,
+                         prev.get("engine_prefill_steps"),
+                         1.0, 1)
+        if val is not None:
+            out["prefill_tokens_per_step"] = val
+        # W13/D3: padding overhead — plan rows (padding included) over
+        # live rows; the _step_ratio guards give rate_ok + both
+        # operands present + Δlive_rows > 0 (a reset omits, not 0.0).
+        val = _step_ratio(prefill_plan_rows, prev.get("prefill_plan_rows"),
+                         prefill_live_rows, prev.get("prefill_live_rows"),
+                         1.0, 3)
+        if val is not None:
+            out["prefill_padding_ratio"] = val
 
     # --- Lifetime ratios (monotone-accumulating; no prev) ---
     spec_draft = _vllm_sum(_vllm_get_entry(metrics,
@@ -2592,7 +2647,10 @@ def collect_saber_metrics(
                      ("decode_us", decode_us),
                      ("prefill_steps", prefill_steps),
                      ("prefill_us", prefill_us),
-                     ("committed", committed)):
+                     ("committed", committed),
+                     ("prefill_live_rows", prefill_live_rows),
+                     ("prefill_plan_rows", prefill_plan_rows),
+                     ("engine_prefill_steps", engine_prefill_steps)):
         if val is not None:
             new_prev[key] = val
     if last_rate is not None:

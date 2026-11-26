@@ -1751,10 +1751,12 @@ class LLMCard {
     } else if (backend === 'saber') {
       // Saber: the KV arena usage % (per-engine (total − free)/total,
       // worst rank) replaces context high-water. There is no token-based
-      // context % (the KV block size is not exposed). The prompt rate is
-      // a windowed Δ/Δ counter delta (0.5–15 s window), not a
-      // last-5-requests aggregate.
-      this.q('.llm-prompt-label').textContent = 'Prompt tokens/s';
+      // context % (the KV block size is not exposed). The prompt gauge
+      // is a windowed Δ/Δ counter delta (0.5–15 s window), not a
+      // last-5-requests aggregate. W13: it counts prompt tokens
+      // COMPUTED (Δ engine prefill rows), not prompt tokens received
+      // (the lifetime prompt_tokens_total) — the label says prefill.
+      this.q('.llm-prompt-label').textContent = 'Prefill tokens/s';
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_waiting ?? 0}`;
       busyLabelEl.textContent = 'Requests (active / waiting)';
       const kvPct = m.kv_cache_usage_pct;
@@ -1886,6 +1888,7 @@ class LLMCard {
       if (m.prefill_step_ms != null) a.push(`prefill ${m.prefill_step_ms}ms/step`);
       if (m.committed_tokens_per_step != null) a.push(`${m.committed_tokens_per_step} tok/step`);
       if (m.spec_accept_pct != null) a.push(`spec ${m.spec_accept_pct}%`);
+      if (m.prefill_tokens_per_step != null) a.push(`prefill ${m.prefill_tokens_per_step} tok/step`);
       d.querySelector('.saber-line-a').textContent = a.join(' · ');
       // Sub-line (b): engine health + conditional diagnostics (each
       // rendered only when present / non-zero).

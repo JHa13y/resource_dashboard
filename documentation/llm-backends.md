@@ -120,10 +120,11 @@ can also serve a vLLM server), so only the series prefix decides which
 collector accepts the body.
 
 - **Gen tokens/s** from the Δ of the **live engine counter**
-  (`engine_committed_tokens_total`) over the 0.5–15 s window; **prompt tokens/s**
-  from the Δ of `prompt_tokens_total` (completion-accounted — it reads 0 during
-  prefill; there is no live prefill-token counter to use instead, only
-  steps/µs/rows). Both are absent on the first scrape and on a too-short gap. A
+  (`engine_committed_tokens_total`) over the 0.5–15 s window; **prefill
+  tokens/s** from the Δ of the **live engine prefill census**
+  (`engine_prefill_live_rows_total` — rows are token positions, i.e. prompt
+  tokens *computed* during prefill, not *received*) over the same window.
+  Both are absent on the first scrape and on a too-short gap. A
   successful scrape more than 15 s after the previous one holds the
   last in-window rate if one was computed — otherwise the key is
   omitted (there is nothing to hold); a failed scrape holds the entire
@@ -134,27 +135,44 @@ collector accepts the body.
 - **Two counter classes.** Saber's counters split into **completion-
   accounted** — `generation_tokens_total`, `prompt_tokens_total` (they
   advance when a request *finishes*) — and **live engine** —
-  `engine_committed_tokens_total`, `engine_decode_steps_total` (they
-  advance as the engine works). The **lifetime totals**
-  (`gen_tokens_total`, `prompt_tokens_total`, the usage summary, and the
-  fleet token totals) use the completion-accounted counters, so they lag
-  by up to one in-flight request's output; the **Gen tok/s rate** uses the
-  live committed counter, so it reads true during a long generation
-  (measured: 0 vs 386 tok/s on a 6-session engine). The rate and the
-  lifetime total deliberately come from different counters — do not
-  "unify" them. `committed_tokens_per_step` divides the same committed
-  counter by decode steps, so tok/s ÷ steps/s ≈ tok/step reconciles on
-  screen.
+  `engine_committed_tokens_total`, `engine_decode_steps_total`,
+  `engine_prefill_live_rows_total` (they advance as the engine works). The
+  **lifetime totals** (`gen_tokens_total`, `prompt_tokens_total`, the usage
+  summary, and the fleet token totals) use the completion-accounted
+  counters, so they lag by up to one in-flight request's output; the **Gen
+  tok/s rate** uses the live committed counter, so it reads true during a
+  long generation (measured: 0 vs 386 tok/s on a 6-session engine), and the
+  **prefill tok/s rate** uses the live prefill rows, so it reads true during
+  a prefill (measured: 0 vs 631 tok/s while the completion counter was
+  flat). The rates and the lifetime totals deliberately come from
+  different counters — do not "unify" them. `committed_tokens_per_step`
+  divides the same committed counter by decode steps, so tok/s ÷ steps/s ≈
+  tok/step reconciles on screen; `prefill_tokens_per_step` divides the same
+  live rows by the engine's own prefill steps, so the prefill rate
+  reconciles with `prefill_tokens_per_step × steps/s` exactly.
+- **The 41% gap.** Lifetime `engine_prefill_live_rows_total` (223,418) runs
+  ~41% below lifetime `prompt_tokens_total` (540,138) on the captured box.
+  Rows count tokens *computed*; `prompt_tokens_total` counts tokens
+  *reported per request*. The cause is not asserted here (candidates: KV
+  reuse across turns on a session engine, or full-history prompts each
+  turn). The prefill rate answers "how fast does it chew through prompts",
+  not "how many prompt tokens did clients send".
 - KV cache % = per-engine `(kv_blocks_total − kv_blocks_free) / kv_blocks_total`,
   worst (max) rank wins.
 - Always present alongside: requests in flight (processing / waiting, max over
   engines), context tokens held and reserved KV tokens (max over engines), the
   cumulative counters (gen/prompt token totals, spec-decode draft/accepted token
   totals, engine-summed) and the usage summary (total / gen tokens).
-- Decode / prefill step time (ms) and committed tokens/step are **windowed Δ/Δ
-  batch means, not lifetime averages** — omitted on an idle engine (no step
+- Decode / prefill step time (ms), committed tokens/step, prefill
+  tokens/step and the prefill padding ratio are **windowed Δ/Δ batch
+  means, not lifetime averages** — omitted on an idle engine (no step
   delta), the first scrape, and a too-short or too-long gap (never held: a
-  held step ratio would be fabricated data).
+  held step ratio would be fabricated data). `prefill_tokens_per_step`
+  divides live rows by the **engine's own** prefill steps — a different
+  plane from `prefill_step_ms`'s scheduler pair, on purpose (a mixed step
+  is counted by the scheduler and may carry no prefill rows). The padding
+  ratio (`Δplan_rows / Δlive_rows`, 3 decimals) is the padding overhead:
+  1.085 (8.5%) on the captured box.
 - Spec-decode accept rate (lifetime) from the `spec_decode_num_*` counters, plus
   the per-position acceptance decay list.
 - `engine_clean` is a warn badge: `0` (any engine dirty) flags the engine

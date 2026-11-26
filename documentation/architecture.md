@@ -35,7 +35,12 @@ generation it reads flat while the engine commits tokens. Measured live on a 6-s
 engine, the completion counter showed **0 tok/s** while the committed counter showed
 **~386 tok/s**. The lifetime `gen_tokens_total` stays completion-accounted (the fleet
 token totals derive from it), so the rate and the lifetime total deliberately come from
-different counters.
+different counters. The same split applies to prefill: `prompt_tokens_per_s` is the Δ
+of the **live** `engine_prefill_live_rows_total` census (rows are token positions —
+prompt tokens *computed*), not of the completion-accounted `prompt_tokens_total`, which
+read flat 0/s throughout the measured prefill. `prefill_tokens_per_step` divides those
+rows by the **engine's own** prefill steps, a different plane from `prefill_step_ms`'
+scheduler pair, on purpose.
 
 ## Broadcast hub
 

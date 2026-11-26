@@ -114,7 +114,12 @@ Notes:
   of the live `engine_committed_tokens_total` counter over Δt (not the completion-
   accounted `generation_tokens_total`); the lifetime `gen_tokens_total` stays
   completion-accounted and lags by up to one in-flight request's output while the rate
-  is live.
+  is live. `prompt_tokens_per_s` is likewise a live rate — the Δ of
+  `engine_prefill_live_rows_total` (prompt tokens *computed*, not *received*) — while
+  the lifetime `prompt_tokens_total` stays completion-accounted. The windowed step
+  ratios (`decode_step_ms`, `prefill_step_ms`, `committed_tokens_per_step`,
+  `prefill_tokens_per_step`, `prefill_padding_ratio`) are absent whenever their window
+  is invalid, like the rates.
 - **`llm`** — the **primary target's entry** (or `null` when it is unreachable). It is *not*
   an aggregate; fleet consumers sum `llms`.
 - **`systems`** — the local entry first, then one per upstream. The local entry's

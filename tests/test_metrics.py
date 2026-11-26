@@ -7475,6 +7475,15 @@ SABER_METRICS_SAMPLE = (
     '# HELP saber:engine_committed_tokens_total Tokens committed to output.\n'
     '# TYPE saber:engine_committed_tokens_total counter\n'
     'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1993.0\n'
+    '# HELP saber:engine_prefill_live_rows_total Prompt rows the prefill chunks carried.\n'
+    '# TYPE saber:engine_prefill_live_rows_total counter\n'
+    'saber:engine_prefill_live_rows_total{engine="0",model_name="Qwen3.8"} 223418.0\n'
+    '# HELP saber:engine_prefill_plan_rows_total Rows the prefill chunks planned, padding included.\n'
+    '# TYPE saber:engine_prefill_plan_rows_total counter\n'
+    'saber:engine_prefill_plan_rows_total{engine="0",model_name="Qwen3.8"} 227328.0\n'
+    '# HELP saber:engine_prefill_steps_total Prefill chunks run.\n'
+    '# TYPE saber:engine_prefill_steps_total counter\n'
+    'saber:engine_prefill_steps_total{engine="0",model_name="Qwen3.8"} 100.0\n'
     '# HELP saber:sched_prefill_alone_steps_total Prefill-only steps.\n'
     '# TYPE saber:sched_prefill_alone_steps_total counter\n'
     'saber:sched_prefill_alone_steps_total{engine="0",model_name="Qwen3.8"} 93.0\n'
@@ -7519,9 +7528,12 @@ def reset_saber_state():
     yield
 
 
-def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed):
-    """A minimal single-engine body for the rate/step-ratio tests."""
-    return (
+def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed,
+                     erows=None, eplan=None, esteps=None):
+    """A minimal single-engine body for the rate/step-ratio tests.
+    W13: the engine prefill census lines (erows/eplan/esteps) are
+    omitted unless passed, so pre-W13 bodies stay byte-identical."""
+    body = (
         f'saber:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
         f'saber:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
         f'saber:engine_decode_steps_total{{engine="0",model_name="M"}} {dsteps}\n'
@@ -7531,6 +7543,35 @@ def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed):
         f'saber:sched_mixed_steps_total{{engine="0",model_name="M"}} 0.0\n'
         f'saber:sched_mixed_step_us_total{{engine="0",model_name="M"}} 0.0\n'
         f'saber:engine_committed_tokens_total{{engine="0",model_name="M"}} {committed}\n'
+    )
+    if erows is not None:
+        body += (f'saber:engine_prefill_live_rows_total'
+                 f'{{engine="0",model_name="M"}} {erows}\n')
+    if eplan is not None:
+        body += (f'saber:engine_prefill_plan_rows_total'
+                 f'{{engine="0",model_name="M"}} {eplan}\n')
+    if esteps is not None:
+        body += (f'saber:engine_prefill_steps_total'
+                 f'{{engine="0",model_name="M"}} {esteps}\n')
+    return body
+
+
+def _saber_prefill_body(prompt, erows, eplan, esteps, ssteps, sus):
+    """A single-engine body for the W13 prefill-rate tests: the
+    completion-accounted prompt counter (the rate's pre-W13 source)
+    plus the engine prefill census (live rows, plan rows, engine
+    steps) and the scheduler prefill pair (alone steps/µs; mixed 0).
+    gen/committed and the decode family stay absent — these tests pin
+    the prompt side only."""
+    return (
+        f'saber:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+        f'saber:engine_prefill_live_rows_total{{engine="0",model_name="M"}} {erows}\n'
+        f'saber:engine_prefill_plan_rows_total{{engine="0",model_name="M"}} {eplan}\n'
+        f'saber:engine_prefill_steps_total{{engine="0",model_name="M"}} {esteps}\n'
+        f'saber:sched_prefill_alone_steps_total{{engine="0",model_name="M"}} {ssteps}\n'
+        f'saber:sched_prefill_alone_us_total{{engine="0",model_name="M"}} {sus}\n'
+        f'saber:sched_mixed_steps_total{{engine="0",model_name="M"}} 0.0\n'
+        f'saber:sched_mixed_step_us_total{{engine="0",model_name="M"}} 0.0\n'
     )
 
 
@@ -7769,18 +7810,22 @@ def test_collect_saber_first_scrape_omits_rates(reset_saber_state):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
     for key in ("gen_tokens_per_s", "prompt_tokens_per_s", "decode_step_ms",
-               "prefill_step_ms", "committed_tokens_per_step"):
+               "prefill_step_ms", "committed_tokens_per_step",
+               "prefill_tokens_per_step", "prefill_padding_ratio"):
         assert key not in result
 
 
 def test_collect_saber_rates_and_step_ratios_second_scrape(
         reset_saber_state):
-    """Δ/elapsed token rates + the three windowed step ratios on the
+    """Δ/elapsed token rates + the windowed step ratios on the
     second scrape (divide first, round once at the end). W12: the gen
     rate is the Δ of the LIVE committed counter — deliberately a
     different amount than the completion-accounted gen counter's Δ
     (300 vs 100), so this test fails if the rate source regresses to
-    generation_tokens_total."""
+    generation_tokens_total. W13: the prompt rate is the Δ of the
+    LIVE engine prefill rows — deliberately a different amount than
+    the completion-accounted prompt counter's Δ (1500 vs 1000), so
+    this test fails if the rate source regresses to prompt_tokens_total."""
     from collectors.llm import collect_saber_metrics
 
     second = SABER_METRICS_SAMPLE.replace(
@@ -7804,6 +7849,15 @@ def test_collect_saber_rates_and_step_ratios_second_scrape(
     ).replace(
         'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 1993.0',
         'saber:engine_committed_tokens_total{engine="0",model_name="Qwen3.8"} 2293.0'
+    ).replace(
+        'saber:engine_prefill_live_rows_total{engine="0",model_name="Qwen3.8"} 223418.0',
+        'saber:engine_prefill_live_rows_total{engine="0",model_name="Qwen3.8"} 224918.0'
+    ).replace(
+        'saber:engine_prefill_plan_rows_total{engine="0",model_name="Qwen3.8"} 227328.0',
+        'saber:engine_prefill_plan_rows_total{engine="0",model_name="Qwen3.8"} 228978.0'
+    ).replace(
+        'saber:engine_prefill_steps_total{engine="0",model_name="Qwen3.8"} 100.0',
+        'saber:engine_prefill_steps_total{engine="0",model_name="Qwen3.8"} 109.0'
     )
 
     clock = _FakeClock()
@@ -7820,21 +7874,31 @@ def test_collect_saber_rates_and_step_ratios_second_scrape(
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
     # (2293 - 1993) / 1.0 — the committed Δ (300), NOT the gen Δ (100);
-    # (443550 - 442550) / 1.0 stays completion-accounted.
+    # (224918 - 223418) / 1.0 — the live prefill-rows Δ (1500), NOT the
+    # completion-accounted prompt Δ (1000).
     assert result["gen_tokens_per_s"] == 300.0
-    assert result["prompt_tokens_per_s"] == 1000.0
+    assert result["prompt_tokens_per_s"] == 1500.0
     # (21754624 - 21229624) / (620 - 605) / 1000 = 525000 / 15 / 1000
     assert result["decode_step_ms"] == 35.0
     # (39090774 - 38674874) / (94 - 93) / 1000 = 415900 / 1 / 1000
     assert result["prefill_step_ms"] == 415.9
     # (2293 - 1993) / (620 - 605) = 300 / 15
     assert result["committed_tokens_per_step"] == 20.0
+    # (224918 - 223418) / (109 - 100) = 1500 / 9 — ENGINE plane (the
+    # sched pair's Δ is 1; the planes are deliberately not unified).
+    assert result["prefill_tokens_per_step"] == 166.7
+    # (228978 - 227328) / (224918 - 223418) = 1650 / 1500
+    assert result["prefill_padding_ratio"] == 1.1
 
 
 def test_collect_saber_counter_reset_clamps_token_rate(reset_saber_state):
     """A counter reset (decrease vs prev) reports 0.0 once — not
     omitted, not negative — and the step ratios with a reset operand
-    are omitted."""
+    are omitted. W13: the prompt rate is the live prefill-rows Δ —
+    rows ADVANCE (1500/s) while the completion-accounted prompt
+    counter resets in the same window, so the rate reads the live
+    value, not 0.0 (a regression to prompt_tokens_total would read
+    0.0 here)."""
     from collectors.llm import collect_saber_metrics
 
     llm._saber_prev["primary"] = {
@@ -7842,9 +7906,10 @@ def test_collect_saber_counter_reset_clamps_token_rate(reset_saber_state):
         "decode_steps": 100, "decode_us": 1000000,
         "prefill_steps": 10, "prefill_us": 1000000,
         "committed": 100,
+        "prefill_live_rows": 100000.0,
     }
     body = _saber_rate_body(100.0, 200.0, 50.0, 500000.0, 5.0, 500000.0,
-                           50.0)
+                           50.0, erows=101500.0)
     clock = _FakeClock(1001.0)
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
@@ -7853,7 +7918,8 @@ def test_collect_saber_counter_reset_clamps_token_rate(reset_saber_state):
 
     assert result is not None
     assert result["gen_tokens_per_s"] == 0.0
-    assert result["prompt_tokens_per_s"] == 0.0
+    # Live rows advanced 100000 -> 101500 while prompt reset 10000 -> 200.
+    assert result["prompt_tokens_per_s"] == 1500.0
     assert "decode_step_ms" not in result
     assert "prefill_step_ms" not in result
     assert "committed_tokens_per_step" not in result
@@ -7865,16 +7931,20 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
     windowed step ratios are omitted (a held step ratio is fabricated
     data). W12: the held rate is the committed-based one — committed
     advances 400/2 s = 200.0 while gen advances 200/2 s = 100.0, so a
-    regression to the completion counter would read 100.0."""
+    regression to the completion counter would read 100.0. W13: the
+    held prompt rate is the live prefill-rows one — rows advance
+    3000/2 s = 1500.0 while the completion prompt counter advances
+    2000/2 s = 1000.0, so a regression to prompt_tokens_total would
+    read 1000.0."""
     from collectors.llm import collect_saber_metrics
 
     clock = _FakeClock()
     body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
-                             100.0)
+                             100.0, erows=100000.0, esteps=10.0)
     body_b = _saber_rate_body(300.0, 3000.0, 20.0, 200000.0, 8.0, 800000.0,
-                             500.0)
+                             500.0, erows=103000.0, esteps=14.0)
     body_c = _saber_rate_body(500.0, 5000.0, 30.0, 300000.0, 12.0, 1200000.0,
-                             900.0)
+                             900.0, erows=106000.0, esteps=20.0)
 
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
@@ -7887,7 +7957,8 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
                side_effect=make_saber_server(body_b.encode())):
         second = collect_saber_metrics("http://127.0.0.1:8080")
     assert second["gen_tokens_per_s"] == 200.0   # (500-100)/2 committed
-    assert second["prompt_tokens_per_s"] == 1000.0
+    assert second["prompt_tokens_per_s"] == 1500.0  # (103000-100000)/2 rows
+    assert second["prefill_tokens_per_step"] == 750.0  # 3000 / (14-10)
     assert "decode_step_ms" in second  # the hold source
 
     clock.advance(20.0)  # 22 s gap > _RATE_MAX_GAP_S
@@ -7898,11 +7969,13 @@ def test_collect_saber_long_gap_holds_token_rates_omits_step_ratios(
     assert third is not None
     # Token rates held at the last good value.
     assert third["gen_tokens_per_s"] == 200.0
-    assert third["prompt_tokens_per_s"] == 1000.0
+    assert third["prompt_tokens_per_s"] == 1500.0  # held live-rows rate
     # Windowed step ratios omitted.
     assert "decode_step_ms" not in third
     assert "prefill_step_ms" not in third
     assert "committed_tokens_per_step" not in third
+    assert "prefill_tokens_per_step" not in third  # W13: held like the rest
+    assert "prefill_padding_ratio" not in third
 
 
 def test_collect_saber_step_ratio_omitted_when_no_step_progress(
@@ -8095,18 +8168,23 @@ def test_collect_saber_first_scrape_and_long_gap_hold_committed(
     assert "committed_tokens_per_step" not in third
 
 
-def test_collect_saber_prompt_rate_still_completion_accounted(
+def test_collect_saber_prompt_rate_source_is_live_rows(
         reset_saber_state):
-    """W12: prompt_tokens_per_s is UNCHANGED — still the Δ of
-    prompt_tokens_total (completion-accounted; reads 0 during prefill),
-    independent of the committed counter."""
+    """W13: prompt_tokens_per_s is the Δ of the LIVE engine prefill
+    rows — deliberately a different amount than the
+    completion-accounted prompt counter's Δ (1500 vs 1000), so this
+    test fails if the rate source regresses to prompt_tokens_total.
+    (W12's predecessor pinned the opposite — the rate as the Δ of
+    prompt_tokens_total — which pinned the completion-accounted
+    artifact W13 removes.)"""
     from collectors.llm import collect_saber_metrics
 
-    # prompt 1000 -> 2000 (Δ1000); committed 500 -> 800; gen flat.
+    # prompt 1000 -> 2000 (Δ1000, completion); live rows 500 -> 2000
+    # (Δ1500, live); committed 500 -> 800; gen flat.
     body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
-                             500.0)
+                             500.0, erows=500.0)
     body_b = _saber_rate_body(100.0, 2000.0, 20.0, 200000.0, 4.0, 500000.0,
-                             800.0)
+                             800.0, erows=2000.0)
 
     clock = _FakeClock()
     with patch("app.time.monotonic", clock), \
@@ -8120,7 +8198,8 @@ def test_collect_saber_prompt_rate_still_completion_accounted(
                side_effect=make_saber_server(body_b.encode())):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
-    assert result["prompt_tokens_per_s"] == 1000.0  # Δprompt / 1 s
+    # Δlive rows / 1 s — NOT Δprompt (1000) and NOT Δcommitted.
+    assert result["prompt_tokens_per_s"] == 1500.0
     assert result["gen_tokens_per_s"] == 300.0      # Δcommitted, not prompt
 
 
@@ -8141,6 +8220,201 @@ def test_collect_saber_lifetime_totals_pinned_to_completion_counters(
     assert result["gen_tokens_total"] == 1234.0
     assert result["prompt_tokens_total"] == 5678.0
     assert result["usage"] == {"total_tokens": 6912, "gen_tokens": 1234}
+
+
+def test_collect_saber_prompt_rate_from_live_prefill_rows(reset_saber_state):
+    """W13 regression pin: `prompt_tokens_total` is FLAT (a
+    completion-accounted counter — it is recorded at request
+    completion, so it reads 0/s throughout a prefill) while the engine
+    prefill census ADVANCES. `prompt_tokens_per_s` must be the live
+    prefill rate, not 0.0.
+
+    On the pre-W13 code this fails: the rate was the Δ of the flat
+    completion counter, so it read 0.0 while the engine prefillled.
+
+    Fixture: the spec's captured 30 s window (Δlive_rows 18,931,
+    Δplan_rows 20,544, Δengine_steps 18, prompt flat at 540,138) run
+    at half scale over the 15 s rate window — the capture's 30 s
+    exceeds _RATE_MAX_GAP_S (15 s), where the rate is held, not
+    computed. The wall-clock rate is preserved: 9,465 rows / 15 s =
+    631.0 (the spec's 631.1 is 18,931/30 = 631.033 rounded up)."""
+    from collectors.llm import collect_saber_metrics
+
+    body_a = _saber_prefill_body(540138.0, 213953.0, 217056.0, 9.0,
+                                 9.0, 2311641.0)
+    body_b = _saber_prefill_body(540138.0, 223418.0, 227328.0, 18.0,
+                                 18.0, 4623282.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(15.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    # (223418 - 213953) / 15.0 = 9465 / 15 = 631.0 — the live prefill
+    # rate, not 0.0 (the completion counter is flat in this window).
+    assert result["prompt_tokens_per_s"] == 631.0
+
+
+def test_collect_saber_prefill_rate_reconciles_with_tokens_per_step(
+        reset_saber_state):
+    """W13 reconciliation: the exact identity — prompt_tokens_per_s ==
+    prefill_tokens_per_step × (Δengine_steps / Δt). Both sides divide
+    the same live-rows Δ, so they cannot silently diverge. (The
+    cross-plane 1000/prefill_step_ms × prefill_tokens_per_step is only
+    approximate — the step counters span two planes.)"""
+    from collectors.llm import collect_saber_metrics
+
+    body_a = _saber_prefill_body(540138.0, 213953.0, 217056.0, 9.0,
+                                 9.0, 2311641.0)
+    body_b = _saber_prefill_body(540138.0, 223418.0, 227328.0, 18.0,
+                                 18.0, 4623282.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(15.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["prefill_tokens_per_step"] == 1051.7  # 9465 / 9
+    steps_per_s = (18.0 - 9.0) / 15.0
+    assert abs(result["prefill_tokens_per_step"] * steps_per_s
+               - result["prompt_tokens_per_s"]) <= 0.05
+
+
+def test_collect_saber_prefill_tokens_per_step_uses_engine_plane(
+        reset_saber_state):
+    """W13/D2 plane separation: the engine prefill step count and the
+    scheduler step pair DELIBERATELY differ (Δ5 vs Δ8).
+    prefill_tokens_per_step must divide by the ENGINE counter (200.0)
+    while prefill_step_ms keeps dividing by the scheduler pair
+    (500.0). This pins D2: a future edit that "unifies" the
+    denominators would read 1000/8 = 125.0 and fail here."""
+    from collectors.llm import collect_saber_metrics
+
+    body_a = _saber_prefill_body(1000.0, 1000.0, 1200.0, 10.0, 0.0, 0.0)
+    body_b = _saber_prefill_body(1000.0, 2000.0, 1200.0, 15.0, 8.0,
+                                 4000000.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["prefill_tokens_per_step"] == 200.0  # 1000 / Δ5 engine steps
+    assert result["prefill_step_ms"] == 500.0  # 4000000 / Δ8 sched steps / 1000
+
+
+def test_collect_saber_prefill_rows_reset_clamps_rate(reset_saber_state):
+    """W13 reset: the live rows counter decreases (process restart) →
+    prompt_tokens_per_s is 0.0 — not negative, not omitted — even
+    while the completion-accounted prompt counter still advances
+    (a regression to prompt_tokens_total would read 10000.0)."""
+    from collectors.llm import collect_saber_metrics
+
+    body_a = _saber_prefill_body(50000.0, 100000.0, 108000.0, 100.0,
+                                 100.0, 25000000.0)
+    body_b = _saber_prefill_body(60000.0, 50000.0, 60000.0, 100.0,
+                                 100.0, 25000000.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert "prompt_tokens_per_s" in result
+    assert result["prompt_tokens_per_s"] == 0.0
+
+
+def test_collect_saber_prefill_tokens_per_step_omitted_on_no_engine_steps(
+        reset_saber_state):
+    """W13: Δengine_steps == 0 with rows moving →
+    prefill_tokens_per_step is omitted (no ZeroDivisionError); the
+    rate itself is unaffected."""
+    from collectors.llm import collect_saber_metrics
+
+    body_a = _saber_prefill_body(1000.0, 1000.0, 1200.0, 10.0, 10.0,
+                                 2500000.0)
+    body_b = _saber_prefill_body(1000.0, 2000.0, 1300.0, 10.0, 10.0,
+                                 5000000.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["prompt_tokens_per_s"] == 1000.0  # the window is fine
+    assert "prefill_tokens_per_step" not in result  # Δengine_steps 0: omit
+
+
+def test_collect_saber_prefill_padding_ratio(reset_saber_state):
+    """W13/D3: prefill_padding_ratio = Δplan_rows / Δlive_rows, 3
+    decimals — 1.085 on the captured fixture (half-scale, like the
+    regression pin); absent when Δlive_rows == 0."""
+    from collectors.llm import collect_saber_metrics
+
+    body_a = _saber_prefill_body(540138.0, 213953.0, 217056.0, 9.0,
+                                 9.0, 2311641.0)
+    body_b = _saber_prefill_body(540138.0, 223418.0, 227328.0, 18.0,
+                                 18.0, 4623282.0)
+    body_c = _saber_prefill_body(540138.0, 223418.0, 227428.0, 18.0,
+                                 18.0, 4623282.0)
+
+    clock = _FakeClock()
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(15.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result["prefill_padding_ratio"] == 1.085  # 10272 / 9465
+
+    # Δlive_rows == 0 (plan still moves) -> omitted, not 0.0/div-by-zero.
+    clock.advance(1.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_c.encode())):
+        third = collect_saber_metrics("http://127.0.0.1:8080")
+    assert "prefill_padding_ratio" not in third
 
 
 def test_collect_saber_multi_engine(reset_saber_state):
