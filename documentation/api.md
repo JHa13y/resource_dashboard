@@ -107,9 +107,13 @@ Notes:
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
   `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —
-  the projection's `e.get(...)` always inserts the key) — the first scrape, and a
-  litellm proxy that is up but has completed nothing since process start or a window
-  reseed — never reported as `0`. A litellm `0.0` means specifically *idle past the
+  the projection's `e.get(...)` always inserts the key) — the first scrape, a
+  litellm proxy that is up but has completed nothing since process start or a
+  window reseed, and (for saber's `prompt_tokens_per_s`) a scrape pair where
+  the engine prefill census (`engine_prefill_live_rows_total`) is absent from
+  both scrapes — a build predating that counter family; there is deliberately
+  no fallback to the completion-accounted `prompt_tokens_total` — never
+  reported as `0`. A litellm `0.0` means specifically *idle past the
   hold window*, not "no tokens this second". For **saber**, `gen_tokens_per_s` is the Δ
   of the live `engine_committed_tokens_total` counter over Δt (not the completion-
   accounted `generation_tokens_total`); the lifetime `gen_tokens_total` stays

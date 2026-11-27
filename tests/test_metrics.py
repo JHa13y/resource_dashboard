@@ -7529,10 +7529,14 @@ def reset_saber_state():
 
 
 def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed,
-                     erows=None, eplan=None, esteps=None):
+                     erows=None, eplan=None, esteps=None, eacc=None):
     """A minimal single-engine body for the rate/step-ratio tests.
     W13: the engine prefill census lines (erows/eplan/esteps) are
-    omitted unless passed, so pre-W13 bodies stay byte-identical."""
+    omitted unless passed, so pre-W13 bodies stay byte-identical.
+    W14: eacc (engine_accepted_tokens_total) is omitted unless
+    passed — the accepted counter appears in no fixture, so the
+    committed-vs-accepted rate-source decision is pinned by value
+    only where it is passed."""
     body = (
         f'saber:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
         f'saber:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
@@ -7553,6 +7557,9 @@ def _saber_rate_body(gen, prompt, dsteps, dus, psteps, pus, committed,
     if esteps is not None:
         body += (f'saber:engine_prefill_steps_total'
                  f'{{engine="0",model_name="M"}} {esteps}\n')
+    if eacc is not None:
+        body += (f'saber:engine_accepted_tokens_total'
+                 f'{{engine="0",model_name="M"}} {eacc}\n')
     return body
 
 
@@ -8102,6 +8109,46 @@ def test_collect_saber_rate_reconciles_with_tokens_per_step(
                - result["committed_tokens_per_step"]) <= 0.05
 
 
+def test_collect_saber_gen_rate_source_is_committed_not_accepted(
+        reset_saber_state):
+    """W14/R6: the gen rate is pinned BY VALUE to
+    engine_committed_tokens_total. The accepted counter appears in no
+    other fixture, so before this test a mutation of the rate source
+    to engine_accepted_tokens_total failed only as KeyError — metric
+    missing — not as a wrong value: the W12 decision made on the
+    measured 386/s-vs-285/s argument was untested by value. Here the
+    accepted counter carries a third, different delta (Δ200 vs
+    committed Δ400 over 2 s; the completion-accounted gen counter
+    carries a fourth, Δ100), and the emitted rate must equal the
+    committed-derived 200.0 and differ from the accepted-derived
+    100.0."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             100.0, eacc=100.0)
+    body_b = _saber_rate_body(200.0, 2000.0, 20.0, 200000.0, 8.0, 800000.0,
+                             500.0, eacc=300.0)
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    # (500 - 100) / 2 s = 200.0 — the committed-derived rate, by value.
+    assert result["gen_tokens_per_s"] == 200.0
+    # The accepted-derived rate would be (300 - 100) / 2 = 100.0 — a
+    # different value, so the source is pinned, not its absence.
+    assert result["gen_tokens_per_s"] != 100.0
+
+
 def test_collect_saber_committed_reset_clamps_rate(reset_saber_state):
     """W12 reset: the committed counter decreases (process restart) →
     gen_tokens_per_s is 0.0 — not negative, not omitted — even while
@@ -8166,6 +8213,73 @@ def test_collect_saber_first_scrape_and_long_gap_hold_committed(
     assert third["gen_tokens_per_s"] == 100.0
     assert "decode_step_ms" not in third
     assert "committed_tokens_per_step" not in third
+
+
+def test_collect_saber_hold_loses_gen_rate_when_committed_missing(
+        reset_saber_state):
+    """W14/R4: pin the hold's behaviour when the committed counter is
+    missing. Both operands of the gen rate are
+    engine_committed_tokens_total, so a scrape whose body lacks the
+    family sets last_rate["gen"] to None (the rate is omitted, not
+    0.0); a subsequent long-gap hold then has no gen rate to carry —
+    it stays absent until a scrape carrying the counter returns.
+    Losing the held rate is CORRECT, not a gap: holding a value
+    derived from a counter that has gone missing (an engine swapped
+    for a pre-W12 build) would present invented data as live. The
+    prompt axis (the census is still present) is unaffected: its rate
+    is still computed and still held."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             100.0, erows=100000.0, esteps=10.0)
+    body_b = _saber_rate_body(200.0, 2000.0, 20.0, 200000.0, 8.0, 800000.0,
+                             500.0, erows=104000.0, esteps=14.0)
+    # The committed line is GONE (a pre-W12 build); the census still
+    # advances.
+    body_c = _saber_rate_body(300.0, 3000.0, 30.0, 300000.0, 12.0, 1200000.0,
+                             500.0, erows=108000.0, esteps=20.0).replace(
+        'saber:engine_committed_tokens_total'
+        '{engine="0",model_name="M"} 500.0\n', '')
+    body_d = _saber_rate_body(400.0, 4000.0, 40.0, 400000.0, 16.0, 1600000.0,
+                             500.0, erows=112000.0, esteps=26.0).replace(
+        'saber:engine_committed_tokens_total'
+        '{engine="0",model_name="M"} 500.0\n', '')
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        second = collect_saber_metrics("http://127.0.0.1:8080")
+    assert second["gen_tokens_per_s"] == 200.0    # (500-100)/2 committed
+    assert second["prompt_tokens_per_s"] == 2000.0  # (104000-100000)/2 rows
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_c.encode())):
+        third = collect_saber_metrics("http://127.0.0.1:8080")
+    # Committed missing: the gen rate is omitted (not 0.0, not held)
+    # and last_rate["gen"] becomes None.
+    assert "gen_tokens_per_s" not in third
+    # The prompt axis is unaffected and still computed.
+    assert third["prompt_tokens_per_s"] == 2000.0  # (108000-104000)/2
+
+    clock.advance(20.0)  # 22 s gap > _RATE_MAX_GAP_S: the hold branch
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_d.encode())):
+        fourth = collect_saber_metrics("http://127.0.0.1:8080")
+    # The hold has no gen rate to carry (last_rate["gen"] is None):
+    # it stays absent — losing the held rate is correct (docstring).
+    assert "gen_tokens_per_s" not in fourth
+    # The prompt rate is still held at its last good value.
+    assert fourth["prompt_tokens_per_s"] == 2000.0
 
 
 def test_collect_saber_prompt_rate_source_is_live_rows(
@@ -8233,16 +8347,17 @@ def test_collect_saber_prompt_rate_from_live_prefill_rows(reset_saber_state):
     completion counter, so it read 0.0 while the engine prefillled.
 
     Fixture: the spec's captured 30 s window (Δlive_rows 18,931,
-    Δplan_rows 20,544, Δengine_steps 18, prompt flat at 540,138) run
-    at half scale over the 15 s rate window — the capture's 30 s
-    exceeds _RATE_MAX_GAP_S (15 s), where the rate is held, not
-    computed. The wall-clock rate is preserved: 9,465 rows / 15 s =
-    631.0 (the spec's 631.1 is 18,931/30 = 631.033 rounded up)."""
+    Δplan_rows 20,544, Δengine_steps 18, prompt flat at 540,138)
+    rescaled to the 14 s rate window — the capture's 30 s exceeds
+    _RATE_MAX_GAP_S (15 s), where the rate is held, not computed.
+    The wall-clock rate is preserved: 8,834 rows / 14 s = 631.0 (the
+    spec's 631.1 is 18,931/30 = 631.033 rounded up). W14/R5: the
+    advance is 14 s, deliberately off the inclusive 15 s boundary."""
     from collectors.llm import collect_saber_metrics
 
     body_a = _saber_prefill_body(540138.0, 213953.0, 217056.0, 9.0,
                                  9.0, 2311641.0)
-    body_b = _saber_prefill_body(540138.0, 223418.0, 227328.0, 18.0,
+    body_b = _saber_prefill_body(540138.0, 222787.0, 227328.0, 18.0,
                                  18.0, 4623282.0)
 
     clock = _FakeClock()
@@ -8251,16 +8366,57 @@ def test_collect_saber_prompt_rate_from_live_prefill_rows(reset_saber_state):
                side_effect=make_saber_server(body_a.encode())):
         assert collect_saber_metrics("http://127.0.0.1:8080") is not None
 
-    clock.advance(15.0)
+    clock.advance(14.0)
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
                side_effect=make_saber_server(body_b.encode())):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
     assert result is not None
-    # (223418 - 213953) / 15.0 = 9465 / 15 = 631.0 — the live prefill
+    # (222787 - 213953) / 14.0 = 8834 / 14 = 631.0 — the live prefill
     # rate, not 0.0 (the completion counter is flat in this window).
     assert result["prompt_tokens_per_s"] == 631.0
+
+
+def test_collect_saber_prompt_rate_omitted_when_census_absent(
+        reset_saber_state):
+    """W14/R1: a saber build predating the engine prefill census
+    family (engine_prefill_live_rows_total absent from BOTH scrapes)
+    emits no prompt_tokens_per_s and no prefill_tokens_per_step —
+    there is deliberately NO fallback to prompt_tokens_total: that
+    counter is completion-accounted, and a fallback would
+    reintroduce the 14,097.2 completion-spike artifact W13 removed.
+    The degradation is confined to the prompt axis: the gen rate
+    (committed counter) stays present and correct."""
+    from collectors.llm import collect_saber_metrics
+
+    clock = _FakeClock()
+    # No erows/eplan/esteps: the census family is absent from both
+    # scrapes (a pre-W13 build).
+    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             100.0)
+    body_b = _saber_rate_body(300.0, 3000.0, 20.0, 200000.0, 8.0, 800000.0,
+                             500.0)
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_a.encode())):
+        assert collect_saber_metrics("http://127.0.0.1:8080") is not None
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_saber_server(body_b.encode())):
+        result = collect_saber_metrics("http://127.0.0.1:8080")
+
+    assert result is not None
+    # Census absent from both scrapes: the prompt axis is omitted,
+    # never null, never fallen back onto the completion counter (a
+    # fallback would read (3000 - 1000) / 2 = 1000.0 here).
+    assert "prompt_tokens_per_s" not in result
+    assert "prefill_tokens_per_step" not in result
+    # The gen axis is unaffected: (500 - 100) / 2 = 200.0 committed.
+    assert result["gen_tokens_per_s"] == 200.0
 
 
 def test_collect_saber_prefill_rate_reconciles_with_tokens_per_step(
@@ -8283,14 +8439,14 @@ def test_collect_saber_prefill_rate_reconciles_with_tokens_per_step(
                side_effect=make_saber_server(body_a.encode())):
         assert collect_saber_metrics("http://127.0.0.1:8080") is not None
 
-    clock.advance(15.0)
+    clock.advance(14.0)  # W14/R5: off the inclusive 15 s boundary
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
                side_effect=make_saber_server(body_b.encode())):
         result = collect_saber_metrics("http://127.0.0.1:8080")
 
     assert result["prefill_tokens_per_step"] == 1051.7  # 9465 / 9
-    steps_per_s = (18.0 - 9.0) / 15.0
+    steps_per_s = (18.0 - 9.0) / 14.0
     assert abs(result["prefill_tokens_per_step"] * steps_per_s
                - result["prompt_tokens_per_s"]) <= 0.05
 
@@ -8400,7 +8556,7 @@ def test_collect_saber_prefill_padding_ratio(reset_saber_state):
                side_effect=make_saber_server(body_a.encode())):
         assert collect_saber_metrics("http://127.0.0.1:8080") is not None
 
-    clock.advance(15.0)
+    clock.advance(14.0)  # W14/R5: off the inclusive 15 s boundary
     with patch("app.time.monotonic", clock), \
          patch("collectors.llm.urllib.request.urlopen",
                side_effect=make_saber_server(body_b.encode())):
@@ -8972,6 +9128,35 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     saber_branch = chain[saber_idx:litellm_idx]
     assert "ctxLabelEl.textContent = 'KV cache %'" in saber_branch, (
         "C7: the saber branch must set the 'KV cache %' label")
+
+
+def test_saber_prefill_label_set_in_saber_branch():
+    """W14/R3 (structural): 'Prefill tokens/s' is set INSIDE the
+    explicit `backend === 'saber'` branch of the prompt-label chain,
+    not in the terminal default — so reverting the label, or
+    re-sourcing it into the shared default, fails this test with the
+    rest of the suite green. It asserts the label↔branch pairing by
+    slicing between the chain start and the terminal default label
+    (same shape as
+    test_saber_ctx_gauge_branch_precedes_litellm_default), not a
+    string count: a bare `in html` assertion would pass with the
+    label moved to the default and pin nothing."""
+    html = _read_index_html()
+    start = html.index(
+        "if (backend === 'llama') {\n      // The prompt rate counts cached")
+    default_label = ("this.q('.llm-prompt-label').textContent = "
+                     "'Prompt tokens/s';")
+    end = html.index(default_label) + len(default_label)
+    chain = html[start:end]
+    saber_idx = chain.index("backend === 'saber'")
+    default_idx = chain.index(default_label)
+    assert saber_idx < default_idx, (
+        "W14/R3: the saber branch must precede the terminal default")
+    saber_branch = chain[saber_idx:default_idx]
+    assert ("this.q('.llm-prompt-label').textContent = "
+            "'Prefill tokens/s';") in saber_branch, (
+        "W14/R3: 'Prefill tokens/s' must be set in the saber branch, "
+        "not the shared default")
 
 
 def test_saber_badge_unknown_backend_not_llama_cpp():
