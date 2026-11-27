@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: cached+uncached, strata: fresh tokens, vLLM/LiteLLM: received, saber: computed), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>
@@ -1884,11 +1884,16 @@ class LLMCard {
       // too-short/too-long gap); `spec` is a LIFETIME ratio (C4/O7),
       // not a windowed value.
       const a = [];
+      // W14/R4: grouped by plane — the decode pair, then the prefill
+      // pair, then the lifetime spec ratio — so each plane reads as a
+      // pair instead of interleaving (the bare tok/step figure is the
+      // decode plane's). The array + join(' · ') construction is
+      // preserved: an absent value cannot leave a dangling '·'.
       if (m.decode_step_ms != null) a.push(`decode ${m.decode_step_ms}ms/step`);
+      if (m.committed_tokens_per_step != null) a.push(`decode ${m.committed_tokens_per_step} tok/step`);
       if (m.prefill_step_ms != null) a.push(`prefill ${m.prefill_step_ms}ms/step`);
-      if (m.committed_tokens_per_step != null) a.push(`${m.committed_tokens_per_step} tok/step`);
-      if (m.spec_accept_pct != null) a.push(`spec ${m.spec_accept_pct}%`);
       if (m.prefill_tokens_per_step != null) a.push(`prefill ${m.prefill_tokens_per_step} tok/step`);
+      if (m.spec_accept_pct != null) a.push(`spec ${m.spec_accept_pct}%`);
       d.querySelector('.saber-line-a').textContent = a.join(' · ');
       // Sub-line (b): engine health + conditional diagnostics (each
       // rendered only when present / non-zero).

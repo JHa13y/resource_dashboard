@@ -42,6 +42,9 @@ read flat 0/s throughout the measured prefill. `prefill_tokens_per_step` divides
 rows by the **engine's own** prefill steps, a different plane from `prefill_step_ms`'
 scheduler pair, on purpose.
 
+Durable decisions that outlive the week they were made — and what each
+forbids — are recorded in [DECISIONS.md](DECISIONS.md).
+
 ## Broadcast hub
 
 `/events` used to be a single-consumer queue: one blocked browser could starve the others

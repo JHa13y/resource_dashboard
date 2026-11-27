@@ -7866,6 +7866,13 @@ def test_collect_saber_rates_and_step_ratios_second_scrape(
         'saber:engine_prefill_steps_total{engine="0",model_name="Qwen3.8"} 100.0',
         'saber:engine_prefill_steps_total{engine="0",model_name="Qwen3.8"} 109.0'
     )
+    # W14/R9: the plane-separation guarantee (prefill_tokens_per_step
+    # divides by the ENGINE step count, not the sched pair) is pinned
+    # load-bearing by
+    # test_collect_saber_prefill_tokens_per_step_uses_engine_plane;
+    # this fixture pins it only incidentally — the engine Δ (9) and
+    # the sched-pair Δ (1) are deliberately unequal, and equalising
+    # them would silently collapse the guarantee to one test.
 
     clock = _FakeClock()
     with patch("app.time.monotonic", clock), \
@@ -9157,6 +9164,23 @@ def test_saber_prefill_label_set_in_saber_branch():
             "'Prefill tokens/s';") in saber_branch, (
         "W14/R3: 'Prefill tokens/s' must be set in the saber branch, "
         "not the shared default")
+
+
+def test_w9_prompt_tile_carries_mixed_definition_tooltip():
+    """W14/R2 (structural): the W9 fleet prompt tile carries a title
+    tooltip disclosing that the total mixes per-backend definitions —
+    the same remedy the neighbouring tiles use. The label text stays
+    'Prompt tokens/s' (relabeling is a deliberate deferral, not a
+    fix). Pins the attribute to the prompt tile's own gauge div, so
+    a title added to the wrong tile (or deleted) fails."""
+    html = _read_index_html()
+    idx = html.index('id="llm-summary-prompt"')
+    start = html.rindex('<div class="gauge"', 0, idx)
+    tag_end = html.index('>', start)
+    gauge_tag = html[start:tag_end + 1]
+    assert 'title="' in gauge_tag, (
+        "W14/R2: the W9 prompt tile must carry a title tooltip "
+        "disclosing the mixed per-backend definitions")
 
 
 def test_saber_badge_unknown_backend_not_llama_cpp():

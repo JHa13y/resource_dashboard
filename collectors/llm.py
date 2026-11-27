@@ -2641,6 +2641,13 @@ def collect_saber_metrics(
 
     # --- Update previous state (windowed numerators/denominators only;
     # no gauges, no per-position values, no req_success) ---
+    # W12/W13: the "gen" and "prompt" entries are dead for saber — the
+    # rates read prev["committed"] and prev["prefill_live_rows"] now —
+    # but the keys stay: the stored state is shared machinery, a
+    # mid-upgrade scrape whose prev was written by the pre-W12 code
+    # path must not KeyError, and prev.get("gen") still serves the
+    # other backends. Do not delete the keys, and do not re-couple the
+    # saber rates to them.
     new_prev: dict[str, Any] = {"ts": now}
     for key, val in (("gen", gen_total), ("prompt", prompt_total),
                      ("decode_steps", decode_steps),
