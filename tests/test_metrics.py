@@ -9237,7 +9237,15 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     last-5-request mean (collectors/llm.py:781-785 samples
     prompt_processed only, and runs after the cached+uncached live rate
     at :680), so the clause must say `uncached` and must not claim the
-    cached+uncached live rate."""
+    cached+uncached live rate.
+
+    W17b binds every definition to its own backend. The tooltip already
+    named all five backends and said "differ" and "disclosure", so it
+    stayed green while the mapping itself was unpinned: swapping
+    `strata: computed` with `saber: fresh` misinformed the operator
+    about which engine does what and changed nothing the test could see.
+    Each clause is now asserted inside the clause it belongs to, and all
+    four clauses are required (the old `>= 3` permitted dropping saber)."""
     html = _read_index_html()
     idx = html.index('id="llm-summary-prompt"')
     start = html.rindex('<div class="gauge"', 0, idx)
@@ -9251,7 +9259,7 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     # gauge_tag` was satisfied by any tooltip at all (the neighbouring
     # Active tile carries one), so it pinned the attribute and proved
     # nothing about its content. Substance is case-folded keywords: the
-    # text must say the definitions differ, name most of what it mixes,
+    # text must say the definitions differ, name everything it mixes,
     # and call itself a disclosure. Punctuation, the em-dash and the
     # parenthetical order are deliberately unpinned — rewording must not
     # break this, gutting the meaning must.
@@ -9259,39 +9267,92 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     assert "differ" in text, (
         "W15a: the tooltip must disclose that the per-backend prompt "
         "definitions differ")
-    named = [b for b in ("llama", "strata", "vllm", "litellm", "saber")
-             if b in text]
-    assert len(named) >= 3, (
-        "W15a: the tooltip must name at least three of the backends whose "
-        f"definitions it mixes; found {named}")
     assert "disclosure" in text, (
         "W15a: the tooltip must state that the fleet total is a "
         "disclosure, not one quantity")
-    # W16: pin the LLAMA clause, not the whole tooltip. `cached` appears
-    # legitimately elsewhere in the sentence, and `cached+uncached` itself
-    # contains the substring `uncached` — so both assertions below run on
-    # the llama descriptor alone.
-    assert "llama" in text, (
-        "W16: the tooltip must disclose llama's prompt-rate definition")
-    tail = text[text.index("llama"):]
-    # The descriptor contains commas, so the NEXT BACKEND NAME delimits
-    # the clause, not a comma.
-    stops = [tail.index(b)
-             for b in ("strata", "vllm", "litellm", "saber") if b in tail]
-    clause = tail[:min(stops)] if stops else tail
-    assert ":" in clause, (
-        f"W16: the llama clause must state its definition; found {clause!r}")
-    descriptor = clause.split(":", 1)[1]
-    assert "uncached" in descriptor, (
-        "W16: llama's contribution is the uncached last-5-request mean "
-        f"(collectors/llm.py:758-761, :781-785); found {descriptor!r}")
-    # The cache may be mentioned only as *un*cached: once every `uncached`
-    # is removed, a cached-inclusive claim (`cached+uncached`,
+    # W17b: the disclosure IS the per-backend mapping, so each definition
+    # is asserted inside its own backend's clause. vLLM and LiteLLM share
+    # one clause ("vLLM/LiteLLM: received"), so they are one key.
+    clauses = {
+        "llama": (("llama",), "uncached"),
+        "strata": (("strata",), "fresh"),
+        "vllm/litellm": (("vllm", "litellm"), "received"),
+        "saber": (("saber",), "computed"),
+    }
+    names = [name for own, _ in clauses.values() for name in own]
+    missing = [name for name in names if name not in text]
+    assert not missing, (
+        "W17b: the tooltip must name every backend it mixes — the old "
+        "`>= 3` permitted dropping saber, the backend whose computed "
+        f"definition motivated the disclosure; missing {missing}")
+
+    def _clause(own):
+        """One backend's clause: from its name to the NEXT BACKEND NAME.
+        The descriptor itself contains commas, so a comma cannot delimit
+        it — which keeps clause order and punctuation unpinned."""
+        start = min(text.index(name) for name in own)
+        stops = [text.index(name) for name in names
+                 if name not in own and text.index(name) > start]
+        return text[start:min(stops)] if stops else text[start:]
+
+    found = {}
+    for backend, (own, definition) in clauses.items():
+        clause = _clause(own)
+        # The definition is what follows the backend's `:` when it uses
+        # one; otherwise the whole clause is the descriptor. Splitting is
+        # what stops the LAST clause (which runs to the end of the
+        # sentence) from being satisfied by a keyword in the trailing
+        # prose.
+        found[backend] = (clause.split(":", 1)[1] if ":" in clause
+                          else clause)
+        assert definition in found[backend], (
+            f"W17b: the {backend} clause must say {definition!r}. Presence "
+            "somewhere in the tooltip is not the guarantee — bound to the "
+            "wrong backend the words misinform the operator; found "
+            f"{found[backend]!r}")
+    # W16: the llama clause must state its definition, and the cache may
+    # be mentioned there only as *un*cached — once every `uncached` is
+    # removed, a cached-inclusive claim (`cached+uncached`,
     # `cached + uncached`, …) still leaves a bare `cached` behind.
-    assert "cached" not in descriptor.replace("uncached", ""), (
+    # `cached` also appears legitimately elsewhere in the sentence, so
+    # both checks run on the llama clause alone.
+    llama = _clause(("llama",))
+    assert ":" in llama, (
+        f"W16: the llama clause must state its definition; found {llama!r}")
+    assert "cached" not in found["llama"].replace("uncached", ""), (
         "W16: the llama clause must not claim cached+uncached — that is "
         "only the pre-first-request live-rate fallback; found "
-        f"{descriptor!r}")
+        f"{found['llama']!r}")
+
+
+def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():
+    """W17b (structural): the W9 fleet prompt tile's LABEL is pinned to
+    its own value element. DECISIONS.md records the prompt aggregate as a
+    disclosure, not a fix — relabelling it needs an owner decision, and
+    nothing enforced that: the tile's label could be rewritten (to
+    'Prefill tokens/s', which is the per-engine saber label) with the
+    whole suite green.
+
+    Same label<->element shape as
+    test_w9_queued_deferred_label_value_pairing: the label is located by
+    the .gauge block that contains #llm-summary-prompt, never by counting
+    identical strings (that pattern pinned the W6 llama mislabel). Scoped
+    to the FLEET tile deliberately — the per-engine `.llm-prompt-label`
+    is backend-dependent and pinned by
+    test_saber_prefill_label_set_in_saber_branch."""
+    html = _read_index_html()
+    s_open = html.index('<div class="card" id="llm-summary"')
+    s_block = html[s_open:_div_close_after(html, s_open)]
+    gauge = _gauge_block_containing(s_block, 'id="llm-summary-prompt"')
+    label = re.search(r'<div class="gauge-label">([^<]*)</div>', gauge)
+    assert label, (
+        "W17b: #llm-summary-prompt must sit in a .gauge with a "
+        ".gauge-label div — the label belongs to that value element")
+    assert label.group(1).strip() == "Prompt tokens/s", (
+        "W17b: the W9 fleet prompt tile reads 'Prompt tokens/s'. The "
+        "mixed-definition total is a disclosure, not a fix, so relabelling "
+        "it is an owner decision (DECISIONS.md); found "
+        f"{label.group(1)!r}")
 
 
 def test_saturation_tooltip_guard_is_backend_agnostic():
@@ -9304,7 +9365,15 @@ def test_saturation_tooltip_guard_is_backend_agnostic():
     tooltip and every other non-listed target's), and the `else` branch
     removes the attribute so a target that loses its ceiling keeps no
     stale tooltip. Slice, not count: the block is located by walking
-    back from the assignment, so relocating it does not evade the test."""
+    back from the assignment, so relocating it does not evade the test.
+
+    W17b closes the two evasions that shape left open. W17a's exact-string
+    assertion already kills a backend condition INSIDE the assignment, but
+    an outer `if (backend !== 'saber') { … }` wrapper and a `m.free_slots
+    != null` gate both keep the innermost guard and the assignment
+    byte-identical — so the window before the guard is scanned for backend
+    conditions, and the guard's null-checks and payload keys are pinned
+    exactly."""
     html = _read_index_html()
     assign = html.index("busyEl.title = ")
     assign_stmt = html[assign:html.index(";", assign)]
@@ -9339,6 +9408,33 @@ def test_saturation_tooltip_guard_is_backend_agnostic():
         "W15a: the saturation tooltip guard must not be restricted to a "
         "backend list — saber has no branch here and would lose its only "
         "denominator explanation")
+    # W17b: the innermost `if` is not the whole condition. An outer
+    # wrapper — `if (backend !== 'saber') { if (m.total_slots != null &&
+    # …) { busyEl.title = … } }` — leaves every assertion above untouched
+    # and still strips saber's tooltip, so the code BEFORE the guard is
+    # scanned too. 400 characters reaches past the shipped comment and
+    # the tail of the backend if/else chain above it; the nearest backend
+    # comparison in the shipped file is outside that window.
+    before = html[max(0, guard_start - 400):guard_start]
+    for token in ("backend ===", "backend !==", "backend ==",
+                  "backend !=", "includes(backend)"):
+        assert token not in before, (
+            "W17b: no backend condition may gate the saturation tooltip — "
+            "not in the guard and not in a wrapper around it (a wrapper "
+            f"keeps the inner guard clean); found {token!r} before it")
+    # W17b: nor may a payload key only some backends emit. `free_slots`
+    # ships for llama/strata only, and the very next block gates on
+    # `(backend === 'llama' || backend === 'strata') && m.free_slots !=
+    # null` — copying that into this guard is one edit away and would
+    # silently remove saber's denominator explanation.
+    assert guard.count("!= null") == 2, (
+        "W17b: exactly two null-checks may gate the saturation tooltip "
+        f"(m.total_slots, m.requests_processing); found {guard!r}")
+    keys = set(re.findall(r"\bm\.([A-Za-z_]\w*)", guard))
+    assert keys == {"total_slots", "requests_processing"}, (
+        "W17b: the saturation tooltip guard may read no other payload key "
+        f"— a key some backends omit (e.g. free_slots) gates the tooltip "
+        f"out for the rest; found {sorted(keys)}")
     else_idx = html.index("} else {", assign)
     else_branch = html[else_idx:html.index(";", else_idx)]
     assert "busyEl.removeAttribute('title')" in else_branch, (
