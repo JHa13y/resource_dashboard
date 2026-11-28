@@ -9151,7 +9151,14 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     litellm_label = "ctxLabelEl.textContent = 'Prompt cache % (provider)';"
     end = html.index(litellm_label) + len(litellm_label)
     chain = html[start:end]
-    saber_idx = chain.index("backend === 'saber'")
+    # W18b: the left edge is the BRANCH HEAD, not the bare expression.
+    # `chain.index("backend === 'saber'")` was a substring search that
+    # also matches comment prose: plant a comment upstream of the vLLM
+    # branch containing that text and the slice starts there instead,
+    # swallowing vLLM's byte-identical ctx gauge block — deleting saber's
+    # block entirely then kept the test green. Every real branch head in
+    # this chain is `} else if (`.
+    saber_idx = chain.index("} else if (backend === 'saber'")
     litellm_idx = chain.index("Prompt cache % (provider)")
     assert saber_idx < litellm_idx, (
         "C7: the explicit saber branch must precede the LiteLLM default")
@@ -9166,6 +9173,16 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     # forever. W15a computed this tight slice but used it only for the
     # value assertions.
     saber_only = saber_branch[:saber_branch.index("} else {")]
+    # W18b: a tight slice is only tight if it STARTS at the branch head.
+    # The literal is written out again instead of reusing the search
+    # string, so loosening the anchor back to `backend === 'saber'` (which
+    # lands 10 characters later, mid-head, or earlier on a comment) turns
+    # this red loudly rather than widening the slice in silence.
+    assert saber_only.startswith("} else if (backend === 'saber'"), (
+        "W18b: the tight saber slice must start at its `} else if (` "
+        "branch head — a slice starting inside a comment or mid-expression "
+        "is wider than the saber branch and can be satisfied by another "
+        f"backend's identical ctx gauge code; found {saber_only[:48]!r}")
     # A slice that silently shrinks past one pinned string would quietly
     # drop coverage; a non-empty slice plus the three pinned strings
     # asserted in it (label, kv_bind, kv_use) is what makes it meaningful.
@@ -9214,7 +9231,11 @@ def test_saber_prefill_label_set_in_saber_branch():
                      "'Prompt tokens/s';")
     end = html.index(default_label) + len(default_label)
     chain = html[start:end]
-    saber_idx = chain.index("backend === 'saber'")
+    # W18b: same branch-head anchor as
+    # test_saber_ctx_gauge_branch_precedes_litellm_default — a bare
+    # `backend === 'saber'` search can be satisfied by comment prose and
+    # then silently widens the slice to the neighbouring branches.
+    saber_idx = chain.index("} else if (backend === 'saber'")
     default_idx = chain.index(default_label)
     assert saber_idx < default_idx, (
         "W14/R3: the saber branch must precede the terminal default")
@@ -9267,7 +9288,14 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
 
     So: five keys, the search is restricted to the parenthetical, stops
     are searched from the clause start, and every clause must carry its
-    own `:`-delimited descriptor."""
+    own `:`-delimited descriptor.
+
+    W18b changes two things here. The mapping's closing paren is now
+    MATCHED by depth, so a clause that qualifies itself in parentheses no
+    longer truncates the region and drops the other four backends; and the
+    W16 ban on `cached` in the llama clause is narrowed to permit it
+    inside an explicit fallback qualifier, because the fallback is a real
+    property of the shipped value."""
     html = _read_index_html()
     idx = html.index('id="llm-summary-prompt"')
     start = html.rindex('<div class="gauge"', 0, idx)
@@ -9316,7 +9344,27 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
         "clause slicer binds each definition inside it, so prose outside "
         "cannot be allowed to carry it")
     lparen = text.index("(")
-    region = text[lparen + 1:text.index(")", lparen)]
+    # W18b: the closing paren is MATCHED, not merely the next one. A
+    # clause may qualify itself inside parentheses — `llama: uncached,
+    # last-5-request mean (cached+uncached before the first request)` is
+    # the strictly more accurate text W18b permits — and
+    # `text.index(")", lparen)` ended the region at that nested paren,
+    # dropping the other four backends and failing a tooltip that is more
+    # correct than the shipped one. Depth matching keeps W18a's rule
+    # intact: the mapping still has to live inside the parenthetical, so
+    # lead-in prose outside it still cannot carry a keyword.
+    depth, rparen = 0, None
+    for i in range(lparen, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                rparen = i
+                break
+    assert rparen is not None, (
+        "W18a: the per-backend mapping must sit in a CLOSED parenthetical")
+    region = text[lparen + 1:rparen]
     missing = [name for name in names if name not in region]
     assert not missing, (
         "W17b: the tooltip must name every backend it mixes inside the "
@@ -9359,10 +9407,27 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     # claim (`cached+uncached`, `cached + uncached`, …) still leaves a
     # bare `cached` behind. `cached` also appears legitimately elsewhere
     # in the sentence, so the check runs on the llama descriptor alone.
-    assert "cached" not in found["llama"].replace("uncached", ""), (
-        "W16: the llama clause must not claim cached+uncached — that is "
-        "only the pre-first-request live-rate fallback; found "
-        f"{found['llama']!r}")
+    #
+    # W18b narrows it. The bare ban forbade a TRUE fact: the fallback is
+    # real, and before the first completed request the shipped value IS
+    # the cached+uncached live rate (collectors/llm.py:680 vs :781,
+    # documentation/llm-backends.md:23-24), so the strictly more accurate
+    # tooltip `uncached last-5 mean (cached+uncached before the first
+    # request)` failed it — the assertion could not tell "the definition
+    # is X" from "the fallback is X", and it blocked the same class of
+    # accuracy fix W16 shipped. RULE: the llama clause may mention cached
+    # only inside an explicit fallback qualifier (`before the first …` or
+    # `fallback`); naming cached+uncached as the definition stays banned.
+    llama_clause = found["llama"]
+    if "cached" in llama_clause.replace("uncached", ""):
+        assert ("before the first" in llama_clause
+                or "fallback" in llama_clause), (
+            "W16/W18b: the llama clause may mention cached+uncached only "
+            "inside an explicit fallback qualifier — the words 'before the "
+            "first' or 'fallback' must be present. Unqualified it reads as "
+            "THE definition, and the shipped value is the uncached last-5 "
+            "mean (collectors/llm.py:781-785); found "
+            f"{llama_clause!r}")
 
 
 def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():
@@ -9379,20 +9444,35 @@ def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():
     identical strings (that pattern pinned the W6 llama mislabel). Scoped
     to the FLEET tile deliberately — the per-engine `.llm-prompt-label`
     is backend-dependent and pinned by
-    test_saber_prefill_label_set_in_saber_branch."""
+    test_saber_prefill_label_set_in_saber_branch.
+
+    W18b splits the two failure modes. The old single regex
+    (`<div class="gauge-label">([^<]*)</div>`) missed a second class —
+    `class="gauge-label llm-summary-label"`, a pattern already used at
+    templates/index.html:469 — and missed a nested `<span>`, exactly like
+    the neighbouring Queued/Deferred labels, and in both cases reported
+    "must sit in a .gauge with a .gauge-label div", which is FALSE. A
+    wrong message on a correct failure invites "this test is broken, weaken
+    it". Now: the label ELEMENT is matched by class prefix and reported on
+    its own; the label TEXT is read out of that element (nested markup
+    stripped) and reported separately."""
     html = _read_index_html()
     s_open = html.index('<div class="card" id="llm-summary"')
     s_block = html[s_open:_div_close_after(html, s_open)]
     gauge = _gauge_block_containing(s_block, 'id="llm-summary-prompt"')
-    label = re.search(r'<div class="gauge-label">([^<]*)</div>', gauge)
-    assert label, (
-        "W17b: #llm-summary-prompt must sit in a .gauge with a "
-        ".gauge-label div — the label belongs to that value element")
-    assert label.group(1).strip() == "Prompt tokens/s", (
+    # W18b: class PREFIX, so an added class is still the label element.
+    label_open = re.search(r'<div class="gauge-label\b[^"]*"', gauge)
+    assert label_open, (
+        "W18b: no .gauge-label element in the #llm-summary-prompt gauge — "
+        "the label belongs to that value element")
+    inner_start = gauge.index(">", label_open.start()) + 1
+    label_close = _div_close_after(gauge, label_open.start())
+    label_text = re.sub(
+        r"<[^>]*>", "", gauge[inner_start:label_close]).strip()
+    assert label_text == "Prompt tokens/s", (
         "W17b: the W9 fleet prompt tile reads 'Prompt tokens/s'. The "
         "mixed-definition total is a disclosure, not a fix, so relabelling "
-        "it is an owner decision (DECISIONS.md); found "
-        f"{label.group(1)!r}")
+        f"it is an owner decision (DECISIONS.md); found {label_text!r}")
 
 
 def test_saturation_tooltip_guard_is_backend_agnostic():
@@ -9413,31 +9493,72 @@ def test_saturation_tooltip_guard_is_backend_agnostic():
     != null` gate both keep the innermost guard and the assignment
     byte-identical — so the window before the guard is scanned for backend
     conditions, and the guard's null-checks and payload keys are pinned
-    exactly."""
+    exactly.
+
+    W18b removes that exact-string assertion, for a reason mutation
+    testing cannot show: it SUBSUMED the four assertions above it, so the
+    block read as five guarantees and was one string. It pinned the local
+    variable name `busyEl`, the template-literal spelling and the absence
+    of any other content — appending `(${m.free_slots} free)`, which is
+    strictly more information, broke it. The decay path is someone adding
+    that operand and deleting the equality as the obstructing line, leaving
+    the weak membership set this file's own W17a docstring calls
+    insufficient. So the tooltip is now located through the BUSY GAUGE
+    ELEMENT (the handle bound from `.llm-busy`) rather than through its
+    name, and the surviving pins are the literal's own content: both
+    payload keys, numerator-before-denominator, and the words `slots busy`."""
     html = _read_index_html()
-    assign = html.index("busyEl.title = ")
-    assign_stmt = html[assign:html.index(";", assign)]
-    assert "m.total_slots" in assign_stmt, (
+    # W18b: the element, not the name. Renaming the handle, or extracting
+    # the string into `const tip = …; busyEl.title = tip`, changes nothing
+    # the operator reads; a pin that breaks on those edits gets deleted
+    # rather than fixed, and the guarantee goes with it.
+    busy_decl = re.search(r"const (\w+) = this\.q\('\.llm-busy'\)", html)
+    assert busy_decl, (
+        "W18b: the busy gauge must be bound from the .llm-busy selector — "
+        "the saturation tooltip is pinned to that element, not to a "
+        "variable name")
+    busy_var = busy_decl.group(1)
+    assign_match = re.search(
+        rf"\b{busy_var}\.title\s*=\s*(`[^`]*`|[A-Za-z_$][\w$]*)\s*;", html)
+    assert assign_match, (
+        "W15a: the saturation tooltip must be assigned to "
+        f"{busy_var}.title — the busy gauge's own title attribute")
+    assign = assign_match.start()
+    rhs = assign_match.group(1)
+    if rhs.startswith("`"):
+        literal = rhs
+    else:
+        # The literal moved into a variable one line above the assignment;
+        # resolve it so the content pins below still bind to what ships.
+        decl = re.search(
+            rf"(?:const|let|var)\s+{re.escape(rhs)}\s*=\s*(`[^`]*`)",
+            html[:assign])
+        assert decl, (
+            f"W18b: {busy_var}.title is assigned {rhs!r}, which is not "
+            f"bound to a template literal above it")
+        literal = decl.group(1)
+    assert "m.total_slots" in literal, (
         "W15a: the saturation tooltip must read m.total_slots — it is the "
         "target's only denominator explanation")
-    assert "m.requests_processing" in assign_stmt, (
+    assert "m.requests_processing" in literal, (
         "W15a: the saturation tooltip must read m.requests_processing")
     # W17a: both operands present is not the claim — their ORDER is. The
     # swapped form `${m.total_slots} of ${m.requests_processing} slots
     # busy` renders "8 of 2 slots busy" (inverted, and it reads as a
     # ceiling violation) while satisfying both membership assertions
-    # above. Pin the numerator-before-denominator order and the shipped
-    # literal shape, on the extracted assignment string only.
-    assert (assign_stmt.index("m.requests_processing")
-            < assign_stmt.index("m.total_slots")), (
+    # above. With the whole-string equality gone this pin is load-bearing:
+    # it is the only thing that distinguishes N of M from M of N.
+    assert (literal.index("m.requests_processing")
+            < literal.index("m.total_slots")), (
         "W17a: the saturation tooltip must read `N of M` — "
         "m.requests_processing (busy) before m.total_slots (ceiling); "
         "swapped, it renders '8 of 2 slots busy'")
-    assert assign_stmt == (
-        "busyEl.title = `${m.requests_processing} of ${m.total_slots} "
-        "slots busy`"), (
-        "W17a: the saturation tooltip must keep the shipped literal "
-        "`${m.requests_processing} of ${m.total_slots} slots busy`")
+    # W18b: the words that make the two numbers readable, asserted on the
+    # literal rather than the statement. This is what the equality was
+    # actually for; unlike it, extra content and a renamed handle pass.
+    assert "slots busy" in literal, (
+        "W18b: the tooltip must say what the two numbers are — the shipped "
+        f"wording reads 'N of M slots busy'; found {literal!r}")
     guard_start = html.rindex("if (", 0, assign)
     guard = html[guard_start:html.index(") {", guard_start)]
     assert "m.total_slots != null" in guard, (
@@ -9477,7 +9598,7 @@ def test_saturation_tooltip_guard_is_backend_agnostic():
         f"out for the rest; found {sorted(keys)}")
     else_idx = html.index("} else {", assign)
     else_branch = html[else_idx:html.index(";", else_idx)]
-    assert "busyEl.removeAttribute('title')" in else_branch, (
+    assert f"{busy_var}.removeAttribute('title')" in else_branch, (
         "W15a: a target without a ceiling must keep no stale tooltip")
 
 
