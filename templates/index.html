@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached, last-5-request mean, vLLM: uncached, last-5-request mean, LiteLLM: received input tokens, strata: fresh tokens, saber: computed prefill rows), so this is a disclosure, not one quantity.">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request, vLLM: uncached tokens per scrape window in which requests completed, LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>

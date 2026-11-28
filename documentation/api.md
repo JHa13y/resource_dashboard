@@ -105,9 +105,11 @@ Notes:
   and the null-gap-means-unknown rule, and keeps Queued (`requests_waiting`) and
   Deferred (`requests_deferred`) as two separate tiles (never summed). The
   **Prompt tokens/s** total mixes per-backend definitions (llama counts
-  uncached prompt tokens over the last 5 completed requests, strata counts
-  fresh tokens, vLLM/LiteLLM count received tokens, saber counts computed
-  prompt tokens) — the tile's tooltip says so; it is a disclosure, not a fix.
+  uncached prompt tokens per completed request, vLLM counts uncached prompt
+  tokens per scrape window in which requests completed, LiteLLM counts
+  received input tokens per completed request, strata counts fresh tokens
+  per prefill, saber counts computed prefill rows per second) — the tile's
+  tooltip says so; it is a disclosure, not a fix.
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
   `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —

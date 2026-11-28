@@ -9295,7 +9295,27 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     longer truncates the region and drops the other four backends; and the
     W16 ban on `cached` in the llama clause is narrowed to permit it
     inside an explicit fallback qualifier, because the fallback is a real
-    property of the shipped value."""
+    property of the shipped value.
+
+    W19a changes the SHAPE of the guarantee and corrects what it pins.
+
+    - The vLLM clause was byte-identical to llama's, which asserted a
+      similarity that does not hold. vLLM contributes ONE sample per scrape
+      in which requests completed — Δuncached / ΣTTFT aggregated over every
+      completion in that gap (collectors/llm.py:1164-1191; the comment says
+      "one window sample" verbatim) — while llama samples per completed
+      request. Same numerator family, different SAMPLING UNIT, so every
+      clause now names numerator + unit.
+    - The five clauses were not on one axis: two named a unit, three named
+      the numerator only, which let a reader infer the silent three were not
+      windowed (all three are: LiteLLM uses the last `rate_requests`=5
+      completions, strata `ring[:5]`, saber a 0.5-15 s Δ/Δ).
+    - The per-backend check is no longer `definition in descriptor`. That
+      substring test passed `vLLM: received tokens, not uncached` — the
+      exact claim W18a deleted, with the keyword present in the WRONG
+      polarity. Each descriptor must now OPEN with its numerator word
+      (the predicate) and name its sampling unit.
+    """
     html = _read_index_html()
     idx = html.index('id="llm-summary-prompt"')
     start = html.rindex('<div class="gauge"', 0, idx)
@@ -9326,12 +9346,15 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     # key — vLLM and LiteLLM share a Prometheus-style collector family
     # but not a definition, and the merged key read only the text after
     # the first colon, leaving LiteLLM's descriptor unpinned.
+    # W19a: (numerator word, sampling unit). A clause that names only the
+    # numerator invites the reader to infer there is no window — false for
+    # all five.
     clauses = {
-        "llama": "uncached",
-        "vllm": "uncached",
-        "litellm": "received",
-        "strata": "fresh",
-        "saber": "computed",
+        "llama": ("uncached", "request"),
+        "vllm": ("uncached", "window"),
+        "litellm": ("received", "request"),
+        "strata": ("fresh", "prefill"),
+        "saber": ("computed", "second"),
     }
     names = list(clauses)
     # W18a: the mapping lives in the parenthetical, so that region is
@@ -9395,13 +9418,28 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
         return clause.split(":", 1)[1]
 
     found = {}
-    for backend, definition in clauses.items():
-        found[backend] = _descriptor(backend)
-        assert definition in found[backend], (
-            f"W17b: the {backend} clause must say {definition!r}. Presence "
-            "somewhere in the tooltip is not the guarantee — bound to the "
-            "wrong backend the words misinform the operator; found "
-            f"{found[backend]!r}")
+    for backend, (word, unit) in clauses.items():
+        descriptor = _descriptor(backend)
+        found[backend] = descriptor
+        head = descriptor.lstrip()
+        # W19a: the PREDICATE, not a substring. The descriptor must OPEN
+        # with the numerator word, so a negated or trailing mention —
+        # `received tokens, not uncached` — states the opposite and fails.
+        assert re.match(rf"^{re.escape(word)}\b", head), (
+            f"W19a: the {backend} clause must DEFINE its numerator, which "
+            f"means the descriptor opens with {word!r} right after the "
+            f"colon. Containing the word is not the guarantee: "
+            f"`received tokens, not {word}` carries it in the wrong "
+            f"polarity and passed the substring test W18a shipped; found "
+            f"{descriptor!r}")
+        assert unit in head, (
+            f"W19a: the {backend} clause must name its sampling unit "
+            f"({unit!r}) as well as its numerator. vLLM in particular "
+            "samples per SCRAPE WINDOW in which requests completed, not per "
+            "completed request (collectors/llm.py:1164-1191), so a clause "
+            "copying llama's 'last-5-request mean' misinforms the operator "
+            f"about the one thing the disclosure exists to say; found "
+            f"{descriptor!r}")
     # W16: the cache may be mentioned in the llama clause only as
     # *un*cached — once every `uncached` is removed, a cached-inclusive
     # claim (`cached+uncached`, `cached + uncached`, …) still leaves a
@@ -9428,6 +9466,163 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
             "THE definition, and the shipped value is the uncached last-5 "
             "mean (collectors/llm.py:781-785); found "
             f"{llama_clause!r}")
+
+
+# ---------------------------------------------------------------------------
+# W19a: the tracked docs must keep the per-backend prompt definitions apart.
+# The false vLLM claim survived W18a inside `vLLM/LiteLLM count received
+# tokens` — one phrase covering two backends whose sampling units differ,
+# which is exactly the merge that hid the error (`received` is true of
+# LiteLLM, so the shared word passed a per-backend check while vLLM was
+# mislabelled). These are invariants about a CLASS of sentence, not pins on
+# today's wording: they read the docs clause by clause and reject a merged
+# subject or a misattributed numerator however the surrounding prose reads.
+# ---------------------------------------------------------------------------
+
+_TRACKED_DOCS = ("api.md", "DECISIONS.md", "llm-backends.md")
+
+# A merged subject: the two backends named as one group, either order.
+# `vLLM → LiteLLM` (auto-detect probe order) and `(vLLM, LiteLLM, Strata)`
+# (a list) are NOT matches — neither claims one definition for both.
+_DOC_GROUP_RE = re.compile(
+    r"\bvllm\s*(?:/|&|\+|\band\b|\bplus\b)\s*litellm"
+    r"|\blitellm\s*(?:/|&|\+|\band\b|\bplus\b)\s*vllm", re.I)
+
+# Vocabulary that makes a clause a PROMPT-RATE claim rather than a bare
+# co-mention. "vLLM and LiteLLM differ in sampling unit" stays legal; a
+# clause that states what the pair counts does not.
+_DOC_PROMPT_CLAIM_WORDS = ("prompt token", "prompt rate", "tokens/s",
+                           "tok/s", "received", "uncached", "fresh",
+                           "computed", "prefill")
+
+# Clause boundaries: sentence and clause punctuation, table cells,
+# parentheses, and paragraph breaks (soft wraps are joined first, see
+# _doc_prose). Two absences are load-bearing: `/` is the separator INSIDE
+# the merged subject, so splitting on it dissolves the pattern; and `:`
+# separates a backend name from its definition, so splitting on it would
+# cut `vLLM/LiteLLM: received tokens` (the shipped DECISIONS.md form) down
+# to a bare subject with no predicate to be false about.
+_DOC_CLAUSE_SPLIT_RE = re.compile(r"[.;,!|()]+")
+
+
+def _read_doc(name: str) -> str:
+    from pathlib import Path
+    return (Path(__file__).resolve().parent.parent
+            / "documentation" / name).read_text()
+
+
+def _doc_prose(text: str) -> str:
+    """Length-preserving paragraph join: every line break and its
+    indentation becomes the SAME number of spaces, so a claim soft-wrapped
+    across source lines is still one clause (markdown wraps bullets mid
+    sentence — splitting on `\n` would let `vLLM/LiteLLM\ncount received
+    tokens` hide its predicate in the next clause). Offsets are unchanged,
+    so the caller still reports the original line number."""
+    return re.sub(r"[ \t]*\n[ \t]*",
+                  lambda m: " " * len(m.group(0)), text)
+
+
+def _doc_clause(text: str, start: int, end: int) -> str:
+    """The clause holding [start, end): the run of text between the nearest
+    delimiters on either side. Scoping to the clause is what keeps the rule
+    about one sentence rather than about the file — `(llama: uncached;
+    vLLM: uncached; LiteLLM: received)` is three separate claims and must
+    stay legal, while `vLLM/LiteLLM: received` is one merged claim."""
+    begin = 0
+    for m in _DOC_CLAUSE_SPLIT_RE.finditer(text):
+        if m.start() >= start:
+            break
+        begin = m.end()
+    stop = len(text)
+    nxt = _DOC_CLAUSE_SPLIT_RE.search(text, end)
+    if nxt:
+        stop = nxt.start()
+    return text[begin:stop]
+
+
+def test_tracked_docs_never_group_vllm_and_litellm_for_prompt_semantics():
+    """W19a (docs invariant): no clause of the tracked docs may describe
+    vLLM and LiteLLM as ONE group for prompt-token semantics.
+
+    Why an invariant and not a wording pin: the hiding was structural, not
+    lexical. `vLLM/LiteLLM count received tokens` (api.md) and
+    `vLLM/LiteLLM: received tokens` (DECISIONS.md) shipped the false vLLM
+    claim through W18a because one phrase covered two backends with
+    different sampling units — vLLM samples uncached tokens per scrape
+    window (collectors/llm.py:1164-1190), LiteLLM counts received input
+    tokens over the last `rate_requests`=5 completions
+    (collectors/llm.py:1560-1640). Any test that only checked the shared
+    word per backend passed, because the word was true of one of them.
+
+    So the rule is about the sentence: a merged subject (either order,
+    `/`, `&`, `+`, `and`, `plus`) plus prompt-rate vocabulary in the same
+    clause. Probe order (`vLLM → LiteLLM → …`) and plain lists (`vLLM,
+    LiteLLM, Strata`) are not merged subjects, and a clause that says the
+    two DIFFER stays legal as long as it does not state what the pair
+    counts — the ban must not forbid the accurate sentence."""
+    offenders = []
+    for name in _TRACKED_DOCS:
+        doc = _read_doc(name)
+        assert doc.strip(), (
+            f"W19a: documentation/{name} is empty — every scan below would "
+            "be vacuous")
+        prose = _doc_prose(doc)
+        for match in _DOC_GROUP_RE.finditer(prose):
+            clause = _doc_clause(prose, match.start(), match.end())
+            low = clause.lower()
+            hit = [w for w in _DOC_PROMPT_CLAIM_WORDS if w in low]
+            if hit:
+                line = doc[:match.start()].count("\n") + 1
+                offenders.append(
+                    f"documentation/{name}:{line} {clause.strip()!r} "
+                    f"(prompt-rate words {hit})")
+    assert not offenders, (
+        "W19a: one clause covering vLLM AND LiteLLM for prompt-token "
+        "semantics is banned in the tracked docs. The merged clause is what "
+        "hid the error: `received` is true of LiteLLM, so the shared word "
+        "satisfied a per-backend check while vLLM — uncached tokens per "
+        "scrape window (collectors/llm.py:1164-1190) — was mislabelled. "
+        "Write one clause per backend, as the tooltip does; found "
+        f"{offenders}")
+
+
+def test_tracked_docs_do_not_attribute_received_tokens_to_vllm():
+    """W19a (docs invariant): the claim deleted from the tooltip in W18a
+    must not keep shipping in the docs. `documentation/api.md` and
+    `documentation/DECISIONS.md` both still said vLLM counts RECEIVED
+    tokens at HEAD — and an ungrouped rewrite (`vLLM counts received
+    tokens`) would restore the false claim without tripping the merged-
+    subject ban above, so the numerator is pinned on its own.
+
+    Rule, not string: a clause that names vLLM and calls its prompt tokens
+    received fails. A clause that says vLLM does NOT count received tokens
+    stays legal — the saber key descriptions in both files already write
+    exactly that (`prompt tokens *computed*, not *received*`), and a bare
+    word ban would forbid the true sentence (the W18b lesson: an
+    unqualified rule cannot tell 'the definition is X' from 'the
+    definition is not X')."""
+    offenders = []
+    for name in _TRACKED_DOCS:
+        doc = _read_doc(name)
+        prose = _doc_prose(doc)
+        for m in re.finditer(r"\bvllm\b", prose, re.I):
+            clause = _doc_clause(prose, m.start(), m.end())
+            low = clause.lower()
+            if "received" not in low:
+                continue
+            if not any(w in low for w in ("prompt", "token")):
+                continue
+            if re.search(r"\b(?:not|never|rather than|instead of)\b", low):
+                continue
+            line = doc[:m.start()].count("\n") + 1
+            offenders.append(f"documentation/{name}:{line} "
+                             f"{clause.strip()!r}")
+    assert not offenders, (
+        "W19a: vLLM's prompt rate is uncached tokens per scrape window "
+        "(Δuncached / ΣTTFT, collectors/llm.py:1164-1190), not received "
+        "tokens — that is the claim W18a deleted from the tooltip and W19a "
+        "corrected in these docs. Say what it IS, or negate it explicitly "
+        f"('not received'); found {offenders}")
 
 
 def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():

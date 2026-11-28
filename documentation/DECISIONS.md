@@ -54,14 +54,18 @@ default applied only when the engine reports nothing.
 ## The W9 prompt aggregate is a disclosure, not a fix
 
 The fleet "Prompt tokens/s" total sums per-engine prompt rates whose
-definitions differ per backend (llama: uncached, last-5-request mean;
-strata: fresh tokens; vLLM/LiteLLM: received tokens; saber: computed
-prompt tokens).
+definitions differ per backend (llama: uncached tokens per completed
+request; vLLM: uncached tokens per scrape window in which requests
+completed; LiteLLM: received input tokens per completed request; strata:
+fresh tokens per prefill; saber: computed prefill rows per second).
 The tile's tooltip says so. **Why:** the aggregate has never been one
 quantity, and relabelling or splitting it is a deliberate deferral —
 the owner's call. **It forbids:** presenting or documenting the total as
-a single well-defined quantity, and per-backend prompt tiles or dropping
-the aggregate without an owner decision.
+a single well-defined quantity, per-backend prompt tiles or dropping the
+aggregate without an owner decision, and one mapping clause covering two
+backends whose sampling units differ — the merged clause is what hid the
+vLLM error (vLLM samples per scrape window, the proxy per completed
+request).
 
 ## Agent inference is load on the measured fleet
 

@@ -94,7 +94,13 @@ Docs: [docs.litellm.ai — proxy/prometheus](https://docs.litellm.ai/docs/proxy/
 Detected when `/metrics` responds with the Strata JSON document (`engine` + `live` objects).
 Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
 
-- Gen/prompt tokens/s from `totals.output_tokens` / `totals.prompt_tokens` counter deltas.
+- Gen tokens/s from `totals.output_tokens` counter deltas, preferring the engine's
+  windowed `live.tok_s` while it is generating.
+- Prompt tokens/s is the last-5-completions **prefill aggregate**: Σ fresh tokens
+  (`requests[].prompt_tokens` − `reused`) / Σ `requests[].prompt_ms` over the
+  `requests` ring — **not** a `totals.prompt_tokens` counter delta. The counter delta is
+  only the fallback (empty ring, no live prefill), and `live.prefill_tok_s_mean` covers
+  an in-flight first prefill.
 - Running / queued+waiting batch requests, live tok/s and engine state
   (idle / reading / generating) from `live`.
 - Per-slot context bars from `live.slots` (idle slots show the KV prefix they hold),
