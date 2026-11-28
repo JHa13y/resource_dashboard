@@ -6664,6 +6664,14 @@ def test_multi_llm_state_keyed_per_target(reset_strata_state):
         b3 = collect_strata_metrics("http://h2:8080", state_key="strata-b")
     assert a3["status"] == "stale"
     assert b3["status"] == "up"
+    # W17a: `status` is set by the failure path and says nothing about
+    # WHOSE payload is held. With `_prev` keyed per target but
+    # `_last_good` read/written under a constant key, a3 holds target b's
+    # last good payload (model qwen-b, 200.0 t/s) flagged stale and the
+    # status assertions stay green. The held payload must be a's OWN last
+    # good value.
+    assert a3["model"] == "qwen-test"
+    assert a3["gen_tokens_per_s"] == 100.0
 
 
 def _collector_snapshot(collector):
@@ -8125,16 +8133,24 @@ def test_collect_saber_gen_rate_source_is_committed_not_accepted(
     to engine_accepted_tokens_total failed only as KeyError — metric
     missing — not as a wrong value: the W12 decision made on the
     measured 386/s-vs-285/s argument was untested by value. Here the
-    accepted counter carries a third, different delta (Δ200 vs
+    accepted counter carries a third, different delta (Δ205 vs
     committed Δ400 over 2 s; the completion-accounted gen counter
-    carries a fourth, Δ100), and the emitted rate must equal the
-    committed-derived 200.0 and differ from the accepted-derived
-    100.0."""
+    carries a fourth, Δ110), and the emitted rate must equal the
+    committed-derived 200.0.
+
+    W17a: the three counters are seeded at three DIFFERENT values at
+    scrape A (gen 90, accepted 95, committed 100 — the same gen ≤
+    accepted ≤ committed ordering scrape B carries). Seeding them all at
+    100.0 left the PREVIOUS-side operand indistinguishable: a
+    half-revert to the pre-W12 key, `committed - prev["gen"]`, computed
+    the same 200.0 and this test stayed green. The dead
+    `!= 100.0` line (subsumed by the `== 200.0` above it) is gone."""
     from collectors.llm import collect_saber_metrics
 
     clock = _FakeClock()
-    body_a = _saber_rate_body(100.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
-                             100.0, eacc=100.0)
+    # scrape A: gen 90, accepted 95, committed 100 — three distinct seeds.
+    body_a = _saber_rate_body(90.0, 1000.0, 10.0, 100000.0, 4.0, 400000.0,
+                             100.0, eacc=95.0)
     body_b = _saber_rate_body(200.0, 2000.0, 20.0, 200000.0, 8.0, 800000.0,
                              500.0, eacc=300.0)
 
@@ -8151,10 +8167,12 @@ def test_collect_saber_gen_rate_source_is_committed_not_accepted(
 
     assert result is not None
     # (500 - 100) / 2 s = 200.0 — the committed-derived rate, by value.
+    # The accepted-derived rate would be (300 - 95) / 2 = 102.5 and a
+    # prev-side half-revert (committed - prev["gen"]) would be
+    # (500 - 90) / 2 = 205.0, so this one line discriminates both
+    # operands; the accepted counter and the completion-accounted gen
+    # counter each carry their own distinct seed and delta.
     assert result["gen_tokens_per_s"] == 200.0
-    # The accepted-derived rate would be (300 - 100) / 2 = 100.0 — a
-    # different value, so the source is pinned, not its absence.
-    assert result["gen_tokens_per_s"] != 100.0
 
 
 def test_collect_saber_committed_reset_clamps_rate(reset_saber_state):
@@ -9138,7 +9156,23 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     assert saber_idx < litellm_idx, (
         "C7: the explicit saber branch must precede the LiteLLM default")
     saber_branch = chain[saber_idx:litellm_idx]
-    assert "ctxLabelEl.textContent = 'KV cache %'" in saber_branch, (
+    # W17a: the label belongs to the TIGHT slice, not to saber_branch.
+    # `litellm_idx` is the index of the default branch's own label text,
+    # which sits after `} else {`, so saber_branch is "saber branch + the
+    # head of the terminal default branch". Asserting the label there
+    # stayed green with `ctxLabelEl.textContent = 'KV cache %'` deleted
+    # from the saber branch and re-inserted in the default branch right
+    # before the LiteLLM label — saber would render the wrong ctx label
+    # forever. W15a computed this tight slice but used it only for the
+    # value assertions.
+    saber_only = saber_branch[:saber_branch.index("} else {")]
+    # A slice that silently shrinks past one pinned string would quietly
+    # drop coverage; a non-empty slice plus the three pinned strings
+    # asserted in it (label, kv_bind, kv_use) is what makes it meaningful.
+    assert saber_only.strip(), (
+        "W17a: the tight saber slice is empty — every `in` assertion "
+        "below would be vacuous")
+    assert "ctxLabelEl.textContent = 'KV cache %'" in saber_only, (
         "C7: the saber branch must set the 'KV cache %' label")
     # W15a: the label alone pins nothing. `ctxLabelEl.textContent =
     # 'KV cache %'` appears twice (vLLM and saber) with identical text,
@@ -9146,7 +9180,6 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     # so a string count proves nothing. Pin the VALUE inside the saber
     # branch proper: the const binding must read m.kv_cache_usage_pct and
     # the ctxEl assignment must consume that same binding, in that order.
-    saber_only = saber_branch[:saber_branch.index("} else {")]
     kv_bind = "const kvPct = m.kv_cache_usage_pct;"
     kv_use = "ctxEl.textContent = kvPct != null ? `${kvPct}%` : '–';"
     assert kv_bind in saber_only, (
@@ -9280,6 +9313,22 @@ def test_saturation_tooltip_guard_is_backend_agnostic():
         "target's only denominator explanation")
     assert "m.requests_processing" in assign_stmt, (
         "W15a: the saturation tooltip must read m.requests_processing")
+    # W17a: both operands present is not the claim — their ORDER is. The
+    # swapped form `${m.total_slots} of ${m.requests_processing} slots
+    # busy` renders "8 of 2 slots busy" (inverted, and it reads as a
+    # ceiling violation) while satisfying both membership assertions
+    # above. Pin the numerator-before-denominator order and the shipped
+    # literal shape, on the extracted assignment string only.
+    assert (assign_stmt.index("m.requests_processing")
+            < assign_stmt.index("m.total_slots")), (
+        "W17a: the saturation tooltip must read `N of M` — "
+        "m.requests_processing (busy) before m.total_slots (ceiling); "
+        "swapped, it renders '8 of 2 slots busy'")
+    assert assign_stmt == (
+        "busyEl.title = `${m.requests_processing} of ${m.total_slots} "
+        "slots busy`"), (
+        "W17a: the saturation tooltip must keep the shipped literal "
+        "`${m.requests_processing} of ${m.total_slots} slots busy`")
     guard_start = html.rindex("if (", 0, assign)
     guard = html[guard_start:html.index(") {", guard_start)]
     assert "m.total_slots != null" in guard, (
