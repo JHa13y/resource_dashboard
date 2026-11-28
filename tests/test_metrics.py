@@ -9245,7 +9245,29 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     `strata: computed` with `saber: fresh` misinformed the operator
     about which engine does what and changed nothing the test could see.
     Each clause is now asserted inside the clause it belongs to, and all
-    four clauses are required (the old `>= 3` permitted dropping saber)."""
+    four clauses are required (the old `>= 3` permitted dropping saber).
+
+    W18a closes the two holes W17b left, and corrects the claim it was
+    pinning. vLLM's rate is NOT received tokens: it is the mean over the
+    last 5 completed-request windows of Δuncached / ΣTTFT
+    (collectors/llm.py:1176-1190, documentation/llm-backends.md:35-36),
+    while LiteLLM's is received input tokens with no cached subtraction
+    (collectors/llm.py:1458-1462). Merging them into one clause hid it —
+    `received` is true for LiteLLM, so the shared word passed a
+    per-backend check while vLLM was mislabelled, and W17b pinned the
+    false string. Two evasions made that possible:
+
+    - one assertion key for two backends (`own = ("vllm", "litellm")`),
+      and the clause split took the text after the FIRST colon, so the
+      second backend's definition was never read;
+    - clause stops came from GLOBAL `text.index(name)`, so a name whose
+      first occurrence sat before the clause being sliced was dropped
+      from `stops` and the clause ran past it into prose that could
+      satisfy the keyword.
+
+    So: five keys, the search is restricted to the parenthetical, stops
+    are searched from the clause start, and every clause must carry its
+    own `:`-delimited descriptor."""
     html = _read_index_html()
     idx = html.index('id="llm-summary-prompt"')
     start = html.rindex('<div class="gauge"', 0, idx)
@@ -9262,7 +9284,8 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     # text must say the definitions differ, name everything it mixes,
     # and call itself a disclosure. Punctuation, the em-dash and the
     # parenthetical order are deliberately unpinned — rewording must not
-    # break this, gutting the meaning must.
+    # break this, gutting the meaning must. (W18a does require the
+    # mapping to sit INSIDE a parenthetical; see below.)
     text = match.group(1).lower()
     assert "differ" in text, (
         "W15a: the tooltip must disclose that the per-backend prompt "
@@ -9271,54 +9294,71 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
         "W15a: the tooltip must state that the fleet total is a "
         "disclosure, not one quantity")
     # W17b: the disclosure IS the per-backend mapping, so each definition
-    # is asserted inside its own backend's clause. vLLM and LiteLLM share
-    # one clause ("vLLM/LiteLLM: received"), so they are one key.
+    # is asserted inside its own backend's clause. W18a: one backend per
+    # key — vLLM and LiteLLM share a Prometheus-style collector family
+    # but not a definition, and the merged key read only the text after
+    # the first colon, leaving LiteLLM's descriptor unpinned.
     clauses = {
-        "llama": (("llama",), "uncached"),
-        "strata": (("strata",), "fresh"),
-        "vllm/litellm": (("vllm", "litellm"), "received"),
-        "saber": (("saber",), "computed"),
+        "llama": "uncached",
+        "vllm": "uncached",
+        "litellm": "received",
+        "strata": "fresh",
+        "saber": "computed",
     }
-    names = [name for own, _ in clauses.values() for name in own]
-    missing = [name for name in names if name not in text]
+    names = list(clauses)
+    # W18a: the mapping lives in the parenthetical, so that region is
+    # sliced out FIRST. Asserting over the whole sentence let lead-in
+    # prose carry a keyword: with `vLLM mixes rates that differ (…,
+    # vLLM: computed, …)` the false descriptor passed because the lead-in
+    # named vLLM and the sentence said `received`.
+    assert "(" in text and ")" in text, (
+        "W18a: the per-backend mapping must sit in a parenthetical — the "
+        "clause slicer binds each definition inside it, so prose outside "
+        "cannot be allowed to carry it")
+    lparen = text.index("(")
+    region = text[lparen + 1:text.index(")", lparen)]
+    missing = [name for name in names if name not in region]
     assert not missing, (
-        "W17b: the tooltip must name every backend it mixes — the old "
-        "`>= 3` permitted dropping saber, the backend whose computed "
-        f"definition motivated the disclosure; missing {missing}")
+        "W17b: the tooltip must name every backend it mixes inside the "
+        "parenthetical — the old `>= 3` permitted dropping saber, the "
+        "backend whose computed definition motivated the disclosure; "
+        f"missing {missing}")
 
-    def _clause(own):
-        """One backend's clause: from its name to the NEXT BACKEND NAME.
-        The descriptor itself contains commas, so a comma cannot delimit
-        it — which keeps clause order and punctuation unpinned."""
-        start = min(text.index(name) for name in own)
-        stops = [text.index(name) for name in names
-                 if name not in own and text.index(name) > start]
-        return text[start:min(stops)] if stops else text[start:]
+    def _descriptor(name):
+        """One backend's descriptor: the text after its `:`, up to the
+        NEXT BACKEND NAME. The descriptor itself contains commas, so a
+        comma cannot delimit it — which keeps clause order and
+        punctuation unpinned. Two rules W17b got wrong:
+
+        - stops are searched with `region.index(other, start)`, not
+          globally. A name whose first occurrence fell before this clause
+          was dropped from `stops`, so the clause ran past that backend
+          and read its words instead.
+        - the `:` is REQUIRED. Without it a bare mention of a backend
+          name satisfies any keyword, and the last clause (which runs to
+          the closing paren) reads trailing prose."""
+        start = region.index(name)
+        stops = [region.index(other, start) for other in names
+                 if other != name and other in region[start:]]
+        clause = region[start:min(stops)] if stops else region[start:]
+        assert ":" in clause, (
+            f"W18a: the {name} clause must state its definition after a "
+            f"`:` inside the parenthetical; found {clause!r}")
+        return clause.split(":", 1)[1]
 
     found = {}
-    for backend, (own, definition) in clauses.items():
-        clause = _clause(own)
-        # The definition is what follows the backend's `:` when it uses
-        # one; otherwise the whole clause is the descriptor. Splitting is
-        # what stops the LAST clause (which runs to the end of the
-        # sentence) from being satisfied by a keyword in the trailing
-        # prose.
-        found[backend] = (clause.split(":", 1)[1] if ":" in clause
-                          else clause)
+    for backend, definition in clauses.items():
+        found[backend] = _descriptor(backend)
         assert definition in found[backend], (
             f"W17b: the {backend} clause must say {definition!r}. Presence "
             "somewhere in the tooltip is not the guarantee — bound to the "
             "wrong backend the words misinform the operator; found "
             f"{found[backend]!r}")
-    # W16: the llama clause must state its definition, and the cache may
-    # be mentioned there only as *un*cached — once every `uncached` is
-    # removed, a cached-inclusive claim (`cached+uncached`,
-    # `cached + uncached`, …) still leaves a bare `cached` behind.
-    # `cached` also appears legitimately elsewhere in the sentence, so
-    # both checks run on the llama clause alone.
-    llama = _clause(("llama",))
-    assert ":" in llama, (
-        f"W16: the llama clause must state its definition; found {llama!r}")
+    # W16: the cache may be mentioned in the llama clause only as
+    # *un*cached — once every `uncached` is removed, a cached-inclusive
+    # claim (`cached+uncached`, `cached + uncached`, …) still leaves a
+    # bare `cached` behind. `cached` also appears legitimately elsewhere
+    # in the sentence, so the check runs on the llama descriptor alone.
     assert "cached" not in found["llama"].replace("uncached", ""), (
         "W16: the llama clause must not claim cached+uncached — that is "
         "only the pre-first-request live-rate fallback; found "
