@@ -1209,17 +1209,18 @@ def test_collect_llama_live_rate_from_slots():
         # No previous scrape yet -> counter-delta fallback (0 here)
         assert first["gen_tokens_per_s"] == 0.0
 
-        # 67 tokens decoded + 67 prompt tokens processed over 2 s.
-        # Generation has started (n_decoded > 0): prefill is done, so the
-        # prompt gauge switches to the per-request UNCACHED rate
-        # 67 tok / 2 s (matches llama-server's logged prompt-eval speed).
+        # 67 tokens decoded + 120 prompt tokens processed over 2 s. The two
+        # axes move by DIFFERENT amounts on purpose: with equal deltas the two
+        # numerators are interchangeable and swapping them stays undetected.
+        # No n_prompt_tokens_cache in this fixture, so the cached term of
+        # d_prompt stays 0 and the prompt rate is 120 / 2 = 60.0.
         clock.advance(2.0)
-        state["slots"][0]["n_prompt_tokens_processed"] = 67
+        state["slots"][0]["n_prompt_tokens_processed"] = 120
         state["slots"][0]["next_token"] = [{"n_decoded": 67}]
         second = collect_llama_metrics("http://127.0.0.1:9999")
 
     assert second["gen_tokens_per_s"] == 33.5
-    assert second["prompt_tokens_per_s"] == 33.5
+    assert second["prompt_tokens_per_s"] == 60.0
 
 
 def test_collect_llama_live_rate_task_reset_clamp():
@@ -6641,7 +6642,7 @@ def test_multi_llm_state_keyed_per_target(reset_strata_state):
 
     clock.advance(2.0)
     doc_a["totals"]["output_tokens"] = 700.0   # +200 / 2 s = 100 t/s
-    doc_b["totals"]["output_tokens"] = 1100.0  # +200 / 2 s = 100 t/s
+    doc_b["totals"]["output_tokens"] = 1300.0  # +400 / 2 s = 200 t/s
     doc_b_body = json.dumps(doc_b).encode()
     router2 = _multi_strata_router({"h1": json.dumps(doc_a).encode(),
                                     "h2": doc_b_body})
@@ -6650,7 +6651,7 @@ def test_multi_llm_state_keyed_per_target(reset_strata_state):
         a2 = collect_strata_metrics("http://h1:8080", state_key="strata-a")
         b2 = collect_strata_metrics("http://h2:8080", state_key="strata-b")
     assert a2["gen_tokens_per_s"] == 100.0
-    assert b2["gen_tokens_per_s"] == 100.0
+    assert b2["gen_tokens_per_s"] == 200.0
     assert a2["model"] == "qwen-test"
     assert b2["model"] == "qwen-b"
 
