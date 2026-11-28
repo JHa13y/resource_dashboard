@@ -9135,6 +9135,23 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     saber_branch = chain[saber_idx:litellm_idx]
     assert "ctxLabelEl.textContent = 'KV cache %'" in saber_branch, (
         "C7: the saber branch must set the 'KV cache %' label")
+    # W15a: the label alone pins nothing. `ctxLabelEl.textContent =
+    # 'KV cache %'` appears twice (vLLM and saber) with identical text,
+    # and the vLLM branch uses the same `kvPct != null ? ...` expression,
+    # so a string count proves nothing. Pin the VALUE inside the saber
+    # branch proper: the const binding must read m.kv_cache_usage_pct and
+    # the ctxEl assignment must consume that same binding, in that order.
+    saber_only = saber_branch[:saber_branch.index("} else {")]
+    kv_bind = "const kvPct = m.kv_cache_usage_pct;"
+    kv_use = "ctxEl.textContent = kvPct != null ? `${kvPct}%` : '–';"
+    assert kv_bind in saber_only, (
+        "W15a: the saber ctx gauge must source its value from "
+        "m.kv_cache_usage_pct (the KV arena usage %)")
+    assert kv_use in saber_only, (
+        "W15a: the saber ctx gauge must render the kvPct percentage")
+    assert saber_only.index(kv_bind) < saber_only.index(kv_use), (
+        "W15a: the saber ctx gauge must consume its own kvPct binding — "
+        "the label and the value have to come from the same sub-slice")
 
 
 def test_saber_prefill_label_set_in_saber_branch():
@@ -9178,9 +9195,65 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     start = html.rindex('<div class="gauge"', 0, idx)
     tag_end = html.index('>', start)
     gauge_tag = html[start:tag_end + 1]
-    assert 'title="' in gauge_tag, (
+    match = re.search(r'title="([^"]*)"', gauge_tag)
+    assert match, (
         "W14/R2: the W9 prompt tile must carry a title tooltip "
         "disclosing the mixed per-backend definitions")
+    # W15a: assert the DISCLOSURE, not the attribute. `'title="' in
+    # gauge_tag` was satisfied by any tooltip at all (the neighbouring
+    # Active tile carries one), so it pinned the attribute and proved
+    # nothing about its content. Substance is case-folded keywords: the
+    # text must say the definitions differ, name most of what it mixes,
+    # and call itself a disclosure. Punctuation, the em-dash and the
+    # parenthetical order are deliberately unpinned — rewording must not
+    # break this, gutting the meaning must.
+    text = match.group(1).lower()
+    assert "differ" in text, (
+        "W15a: the tooltip must disclose that the per-backend prompt "
+        "definitions differ")
+    named = [b for b in ("llama", "strata", "vllm", "litellm", "saber")
+             if b in text]
+    assert len(named) >= 3, (
+        "W15a: the tooltip must name at least three of the backends whose "
+        f"definitions it mixes; found {named}")
+    assert "disclosure" in text, (
+        "W15a: the tooltip must state that the fleet total is a "
+        "disclosure, not one quantity")
+
+
+def test_saturation_tooltip_guard_is_backend_agnostic():
+    """W15a (structural): the W11 "N of M slots busy" tooltip is
+    backend-agnostic — it fires for ANY target that carries
+    `total_slots`, which is the only reason saber gets a denominator
+    explanation at all. Pins the shipped block three ways: the
+    assignment reads `m.total_slots`, the enclosing `if` guard mentions
+    no backend (a llama/strata allow-list would silently strip saber's
+    tooltip and every other non-listed target's), and the `else` branch
+    removes the attribute so a target that loses its ceiling keeps no
+    stale tooltip. Slice, not count: the block is located by walking
+    back from the assignment, so relocating it does not evade the test."""
+    html = _read_index_html()
+    assign = html.index("busyEl.title = ")
+    assign_stmt = html[assign:html.index(";", assign)]
+    assert "m.total_slots" in assign_stmt, (
+        "W15a: the saturation tooltip must read m.total_slots — it is the "
+        "target's only denominator explanation")
+    assert "m.requests_processing" in assign_stmt, (
+        "W15a: the saturation tooltip must read m.requests_processing")
+    guard_start = html.rindex("if (", 0, assign)
+    guard = html[guard_start:html.index(") {", guard_start)]
+    assert "m.total_slots != null" in guard, (
+        "W15a: the tooltip must be guarded on the ceiling being present")
+    assert "m.requests_processing != null" in guard, (
+        "W15a: the tooltip must be guarded on the numerator being present")
+    assert "backend" not in guard, (
+        "W15a: the saturation tooltip guard must not be restricted to a "
+        "backend list — saber has no branch here and would lose its only "
+        "denominator explanation")
+    else_idx = html.index("} else {", assign)
+    else_branch = html[else_idx:html.index(";", else_idx)]
+    assert "busyEl.removeAttribute('title')" in else_branch, (
+        "W15a: a target without a ceiling must keep no stale tooltip")
 
 
 def test_saber_badge_unknown_backend_not_llama_cpp():
@@ -10270,7 +10343,6 @@ def test_max_sessions_saber_entry_sets_total_slots():
     assert data["total_slots"] == 8
     # Tooltip data present: both halves of the tooltip are set.
     assert data["requests_processing"] == 3.0
-    assert data["total_slots"] is not None
 
 
 def test_max_sessions_overrides_engine_reported_ceiling():
