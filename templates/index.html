@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: cached+uncached, strata: fresh tokens, vLLM/LiteLLM: received, saber: computed), so this is a disclosure, not one quantity.">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached, last-5-request mean, strata: fresh tokens, vLLM/LiteLLM: received, saber: computed), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>
@@ -1716,8 +1716,11 @@ class LLMCard {
     genEl.textContent = m.gen_tokens_per_s != null ? m.gen_tokens_per_s : '–';
     promptEl.textContent = m.prompt_tokens_per_s != null ? m.prompt_tokens_per_s : '–';
     if (backend === 'llama') {
-      // The prompt rate counts cached + uncached tokens (server/CLI
-      // accounting); the label shows the last prompt's size and cache share.
+      // The gauge is the mean UNCACHED prompt rate over the last 5
+      // completed requests (cache hits do no prefill work); the
+      // cached+uncached per-scrape live rate is only the fallback used
+      // before the first request completes. The label shows the last
+      // prompt's size and cache share.
       this.q('.llm-prompt-label').textContent = m.prompt_last
         ? `Prompt tokens/s (last 5 reqs) · last ${fmtTok(m.prompt_last.total)} tok · ${m.prompt_last.pct_cached}% cached`
         : `Prompt tokens/s (last 5 reqs) · cached ${m.prompt_cached_tokens_per_s != null ? m.prompt_cached_tokens_per_s : '–'}`;

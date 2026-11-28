@@ -54,8 +54,9 @@ default applied only when the engine reports nothing.
 ## The W9 prompt aggregate is a disclosure, not a fix
 
 The fleet "Prompt tokens/s" total sums per-engine prompt rates whose
-definitions differ per backend (llama: cached+uncached; strata: fresh
-tokens; vLLM/LiteLLM: received tokens; saber: computed prompt tokens).
+definitions differ per backend (llama: uncached, last-5-request mean;
+strata: fresh tokens; vLLM/LiteLLM: received tokens; saber: computed
+prompt tokens).
 The tile's tooltip says so. **Why:** the aggregate has never been one
 quantity, and relabelling or splitting it is a deliberate deferral —
 the owner's call. **It forbids:** presenting or documenting the total as

@@ -9124,8 +9124,12 @@ def test_saber_ctx_gauge_branch_precedes_litellm_default():
     reaches the default path and never renders `–` under the
     prompt-cache label. The saber branch sets the `KV cache %` label."""
     html = _read_index_html()
-    start = html.index(
-        "if (backend === 'llama') {\n      // The prompt rate counts cached")
+    # W16: anchor the chain start on CODE, not on the prose comment
+    # inside the llama branch — that comment is documentation and gets
+    # reworded (W16 corrected the prompt-rate description).
+    label_at = html.index(
+        "this.q('.llm-prompt-label').textContent = m.prompt_last")
+    start = html.rindex("if (backend === 'llama') {", 0, label_at)
     litellm_label = "ctxLabelEl.textContent = 'Prompt cache % (provider)';"
     end = html.index(litellm_label) + len(litellm_label)
     chain = html[start:end]
@@ -9167,8 +9171,12 @@ def test_saber_prefill_label_set_in_saber_branch():
     string count: a bare `in html` assertion would pass with the
     label moved to the default and pin nothing."""
     html = _read_index_html()
-    start = html.index(
-        "if (backend === 'llama') {\n      // The prompt rate counts cached")
+    # W16: anchor the chain start on CODE, not on the prose comment
+    # inside the llama branch — that comment is documentation and gets
+    # reworded (W16 corrected the prompt-rate description).
+    label_at = html.index(
+        "this.q('.llm-prompt-label').textContent = m.prompt_last")
+    start = html.rindex("if (backend === 'llama') {", 0, label_at)
     default_label = ("this.q('.llm-prompt-label').textContent = "
                      "'Prompt tokens/s';")
     end = html.index(default_label) + len(default_label)
@@ -9190,7 +9198,13 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     the same remedy the neighbouring tiles use. The label text stays
     'Prompt tokens/s' (relabeling is a deliberate deferral, not a
     fix). Pins the attribute to the prompt tile's own gauge div, so
-    a title added to the wrong tile (or deleted) fails."""
+    a title added to the wrong tile (or deleted) fails.
+
+    W16 adds the llama descriptor: the shipped value is the UNCACHED
+    last-5-request mean (collectors/llm.py:781-785 samples
+    prompt_processed only, and runs after the cached+uncached live rate
+    at :680), so the clause must say `uncached` and must not claim the
+    cached+uncached live rate."""
     html = _read_index_html()
     idx = html.index('id="llm-summary-prompt"')
     start = html.rindex('<div class="gauge"', 0, idx)
@@ -9220,6 +9234,31 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     assert "disclosure" in text, (
         "W15a: the tooltip must state that the fleet total is a "
         "disclosure, not one quantity")
+    # W16: pin the LLAMA clause, not the whole tooltip. `cached` appears
+    # legitimately elsewhere in the sentence, and `cached+uncached` itself
+    # contains the substring `uncached` — so both assertions below run on
+    # the llama descriptor alone.
+    assert "llama" in text, (
+        "W16: the tooltip must disclose llama's prompt-rate definition")
+    tail = text[text.index("llama"):]
+    # The descriptor contains commas, so the NEXT BACKEND NAME delimits
+    # the clause, not a comma.
+    stops = [tail.index(b)
+             for b in ("strata", "vllm", "litellm", "saber") if b in tail]
+    clause = tail[:min(stops)] if stops else tail
+    assert ":" in clause, (
+        f"W16: the llama clause must state its definition; found {clause!r}")
+    descriptor = clause.split(":", 1)[1]
+    assert "uncached" in descriptor, (
+        "W16: llama's contribution is the uncached last-5-request mean "
+        f"(collectors/llm.py:758-761, :781-785); found {descriptor!r}")
+    # The cache may be mentioned only as *un*cached: once every `uncached`
+    # is removed, a cached-inclusive claim (`cached+uncached`,
+    # `cached + uncached`, …) still leaves a bare `cached` behind.
+    assert "cached" not in descriptor.replace("uncached", ""), (
+        "W16: the llama clause must not claim cached+uncached — that is "
+        "only the pre-first-request live-rate fallback; found "
+        f"{descriptor!r}")
 
 
 def test_saturation_tooltip_guard_is_backend_agnostic():
