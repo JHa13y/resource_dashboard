@@ -17,6 +17,44 @@
       --accent: #6366f1;
     }
 
+    /* ---- Tile density (N8) ---- */
+    /* One source of truth: the level class on <body>. A level is a set of
+       numbers and nothing else — no rule below re-declares a floor, none
+       uses !important, and no density rule hides, shows or re-parents an
+       element (see test_n8_no_density_level_hides_a_disclosure_or_a_value).
+       Comfortable IS today's layout: its floors are the literals the grids
+       carried before the control existed, and the per-engine card container
+       stays a block (see #llm-cards-container), so the default is not a
+       reconstruction of today but today.
+       The floors are minmax() floors, not transform: scale(): scaling
+       shrinks glyphs without changing layout boxes, so it cannot reduce
+       scrolling. min(100%, …) keeps a floor from ever exceeding the
+       container, which is what makes "never scrolls horizontally" true at
+       every level rather than only at the widths that happen to fit. */
+    body, body.tile-comfortable {
+      --tile-min: 360px;
+      --tile-min-gpu: 340px;
+      --tile-min-slots: 220px;
+      --tile-min-engine: 100%;
+      --tile-gauge: 2.4rem;
+    }
+
+    body.tile-compact {
+      --tile-min: 300px;
+      --tile-min-gpu: 280px;
+      --tile-min-slots: 190px;
+      --tile-min-engine: 320px;
+      --tile-gauge: 1.9rem;
+    }
+
+    body.tile-dense {
+      --tile-min: 240px;
+      --tile-min-gpu: 220px;
+      --tile-min-slots: 160px;
+      --tile-min-engine: 250px;
+      --tile-gauge: 1.5rem;
+    }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
@@ -44,7 +82,7 @@
     /* ---- Grid layout ---- */
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-min)), 1fr));
       gap: 16px;
       max-width: 1400px;
       margin: 0 auto;
@@ -80,7 +118,7 @@
     }
 
     .gauge-value {
-      font-size: 2.4rem;
+      font-size: var(--tile-gauge);
       font-weight: 700;
       line-height: 1;
     }
@@ -109,7 +147,22 @@
 
     .gpu-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-min-gpu)), 1fr));
+      gap: 16px;
+    }
+
+    /* Per-engine cards (N8). Today, and at Comfortable, this is a block
+       stack: full-width children, flush, no row gap. Compact/Dense are the
+       only levels that make it a grid — a 100% floor would already give one
+       column, but `display: block` is what keeps Comfortable's geometry
+       (row gap, margin collapsing) identical rather than merely similar.
+       The W9 engine-total tile stays a SIBLING of this container, never a
+       grid item, so it can never be squeezed into a column beside an engine
+       card; its own density comes from the gauge type scale. */
+    body.tile-compact #llm-cards-container,
+    body.tile-dense #llm-cards-container {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-min-engine)), 1fr));
       gap: 16px;
     }
 
@@ -184,6 +237,12 @@
     /* ---- LLM card ---- */
     .llama-header {
       display: flex;
+      /* N8: this row carries the engine name, the backend, the model and the
+         status badges in one non-wrapping flex line, so the first thing a
+         narrower card does is ellipsize the model name — a value. Wrapping
+         costs a line of height at Compact/Dense and nothing at Comfortable,
+         where the row already fits on one line. */
+      flex-wrap: wrap;
       align-items: center;
       gap: 12px;
       margin-bottom: 12px;
@@ -209,7 +268,7 @@
 
     .llama-slots {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-min-slots)), 1fr));
       gap: 10px 16px;
       margin-top: 14px;
     }
@@ -260,12 +319,23 @@
         font-size: 1.3rem;
       }
 
-      .grid {
-        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      /* Narrow screens re-VALUE the same two floors instead of restating
+         the grid rules: one spelling per grid, and the density control
+         keeps working on a phone. Comfortable's values are the literals
+         this media query carried before. */
+      body, body.tile-comfortable {
+        --tile-min: 280px;
+        --tile-min-gpu: 260px;
       }
 
-      .gpu-grid {
-        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      body.tile-compact {
+        --tile-min: 240px;
+        --tile-min-gpu: 220px;
+      }
+
+      body.tile-dense {
+        --tile-min: 200px;
+        --tile-min-gpu: 180px;
       }
 
       /* W6b: the 6-track strip is tight on narrow screens — keep the
@@ -284,7 +354,7 @@
       }
 
       .gauge-value {
-        font-size: 1.8rem;
+        font-size: min(var(--tile-gauge), 1.8rem);
       }
 
       .gpu-card {
@@ -344,6 +414,42 @@
     .dot.stale { background: var(--yellow); }
     .dot.down { background: var(--red); }
 
+    /* ---- Tile density control (N8) ---- */
+    /* The active level is carried by aria-pressed alone — the button's own
+       state is the single source of truth, so the control cannot disagree
+       with the class on <body>. */
+    .density {
+      display: flex;
+      gap: 6px;
+      justify-content: center;
+      margin-bottom: 12px;
+    }
+
+    .density-label {
+      align-self: center;
+      color: var(--muted);
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .density-btn {
+      background: var(--card-bg);
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .density-btn[aria-pressed="true"] {
+      color: var(--text);
+      border-color: var(--accent);
+      background: rgba(99,102,241,.15);
+    }
+
     /* ---- Fleet summary strip ---- */
     .fleet-row {
       display: grid;
@@ -387,6 +493,17 @@
   <!-- System tabs (multi-system consolidation; the default tab is
        configurable: default_view: local | fleet, default local) -->
   <div class="sys-tabs" id="sys-tabs"></div>
+
+  <!-- Tile density (N8): one control, three levels, applied to the CURRENT
+       view and remembered per view. Comfortable is the layout this page had
+       before the control existed. It changes grid floors and gauge type —
+       never what is rendered: every disclosure and every value stays. -->
+  <div class="density" id="tile-density" role="group" aria-label="Tile density">
+    <span class="density-label">Density</span>
+    <button type="button" class="density-btn" data-level="comfortable">Comfortable</button>
+    <button type="button" class="density-btn" data-level="compact">Compact</button>
+    <button type="button" class="density-btn" data-level="dense">Dense</button>
+  </div>
 
   <!-- Fleet (summary) view: shown while the Fleet tab is selected -->
   <div class="gpu-section" id="fleet-section" style="margin-top:16px;">
@@ -567,6 +684,67 @@
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 const MAX_POINTS = 60;
+
+/* ------------------------------------------------------------------ */
+/* Tile density (N8)                                                   */
+/* ------------------------------------------------------------------ */
+/* Three levels, applied to the CURRENT view and remembered per view.
+   The class on <body> is the only thing a level is: every grid floor and
+   the gauge type scale are read from it (see the `--tile-*` block in the
+   stylesheet). Nothing here hides anything — a level changes geometry, and
+   the W9 excludes badge, the W10 reporting suffix, the W11 saturation
+   tooltip and the W26 composed titles are rendered by the same code path at
+   every level. */
+const DENSITY_LEVELS = ['comfortable', 'compact', 'dense'];
+const DENSITY_STORE_PREFIX = 'tile-density:';
+
+/* The level remembered for a view, defaulting to today's layout. An
+   unrecognised stored value falls back rather than leaving the body with no
+   level class at all (which would strand the grids on the un-overridden
+   values). */
+function tileDensityFor(view) {
+  const stored = localStorage.getItem(DENSITY_STORE_PREFIX + view);
+  return DENSITY_LEVELS.includes(stored) ? stored : 'comfortable';
+}
+
+/* Geometry only: set the level class and reflect it in the control. No
+   chart work here — this runs during the initial script pass, before the
+   Chart instances below exist. */
+function applyTileDensity(level) {
+  for (const candidate of DENSITY_LEVELS) {
+    document.body.classList.toggle(`tile-${candidate}`, candidate === level);
+  }
+  for (const btn of document.querySelectorAll('#tile-density .density-btn')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.level === level));
+  }
+}
+
+/* Chart.js measures its canvas when the instance is built and re-measures
+   on a WINDOW resize. A density change moves the container without moving
+   the window, so every live instance has to be asked or it keeps drawing at
+   the old pixel width. Enumerated from the module state that owns them — a
+   holder left out here is a canvas left stretched or blank. */
+function resizeAllCharts() {
+  const charts = [fleetChart, memChart, cpuChart];
+  for (const key of Object.keys(gpuCharts)) charts.push(gpuCharts[key]);
+  for (const card of llmCards.values()) charts.push(card.chart);
+  for (const chart of charts) {
+    if (chart) chart.resize();
+  }
+}
+
+/* A click on the control: remember the level for the view now selected,
+   apply it, and re-measure the canvases the new floors just resized. */
+function setTileDensity(level) {
+  if (!DENSITY_LEVELS.includes(level)) return;
+  localStorage.setItem(DENSITY_STORE_PREFIX + sysState.selected, level);
+  applyTileDensity(level);
+  resizeAllCharts();
+}
+
+for (const btn of document.querySelectorAll('#tile-density .density-btn')) {
+  btn.addEventListener('click', () => setTileDensity(btn.dataset.level));
+}
 
 /* ------------------------------------------------------------------ */
 /* Multi-system consolidation (Fleet + per-system tabs)                */
@@ -1064,6 +1242,7 @@ function applySelectedView() {
   const container = document.getElementById('llm-cards-container');
   if (container) container.style.display =
     s && s.metrics && s.metrics.llm_enabled === false ? 'none' : '';
+  applyTileDensity(tileDensityFor(sysState.selected));
 }
 applySelectedView();
 
@@ -1079,6 +1258,10 @@ function selectSystem(name) {
   }
   sysState.selected = name;
   applySelectedView();
+  /* Density is per view, so a tab switch can move the grid floors as well
+     as which section is visible; the canvases need re-measuring for the
+     widths they end up at. */
+  resizeAllCharts();
   const isFleet = name === 'fleet';
   if (isFleet) {
     const systems = [...sysState.systems.keys()].map(k => ({

@@ -123,6 +123,32 @@ To keep the payload small, `systems[].metrics` is a **slim projection** — just
 strip needs — and the local entry's data is not re-embedded (the local detail tab reads the
 top-level keys).
 
+## Tile density
+
+Both views share one **tile density** control — **Comfortable · Compact · Dense** — in the
+header above the tab row. It sets the `minmax()` floor of every card grid (system tiles,
+GPU tiles, per-engine cards, and the slot grid inside each engine card) plus the gauge
+type scale, through custom properties carried by a single level class on `<body>`.
+
+It is deliberately *not* `transform: scale()`: scaling shrinks glyphs without changing
+layout boxes, so it yields a page that looks denser and still scrolls. Comfortable *is*
+the layout the page had before the control existed — its floors are the literals the grids
+carried then, and the per-engine card container stays a block stack instead of becoming a
+grid — so nothing changes for anyone who never touches it.
+
+The level is remembered **per view** in `localStorage`, because a fleet view across N
+boxes and a single-system detail view do not want the same density. Chart.js canvases are
+re-measured on every level change (and on a tab switch, which changes the level as well as
+the visible section): a density change moves a container without moving the window, and
+Chart.js only re-measures on a window resize.
+
+A level changes geometry and hides nothing. The engine-total tile's exclusion badge, its
+`N of M reporting` suffix, the per-engine saturation tooltip and the composed per-key tile
+tooltips render identically at every level; no density rule selects a disclosure, a value
+or a label. The engine-total tile stays a sibling of the engine-card grid rather than an
+item in it, so it spans at every level and is never squeezed into a column beside an
+engine card.
+
 ## Startup and serving
 
 `app.py` is an app factory with a **lazy WSGI bootstrap**: importing `app` does not start

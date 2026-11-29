@@ -11941,8 +11941,8 @@ def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():
 
     W18b splits the two failure modes. The old single regex
     (`<div class="gauge-label">([^<]*)</div>`) missed a second class —
-    `class="gauge-label llm-summary-label"`, a pattern already used at
-    templates/index.html:469 — and missed a nested `<span>`, exactly like
+    `class="gauge-label llm-summary-label"`, a pattern already used by the
+    per-engine `llm-prompt-label` — and missed a nested `<span>`, exactly like
     the neighbouring Queued/Deferred labels, and in both cases reported
     "must sit in a .gauge with a .gauge-label div", which is FALSE. A
     wrong message on a correct failure invites "this test is broken, weaken
@@ -15103,3 +15103,360 @@ def test_w23_t5b_the_batch_error_clears_with_the_tier_disabled(monkeypatch):
         f"error: {errors}")
     assert collector.health()["status"] == "ok"
     assert collector._llm_latest is None
+
+
+# ---------------------------------------------------------------------------
+# N8 — tile density control (templates/index.html)
+# ---------------------------------------------------------------------------
+# One control, three levels (Comfortable · Compact · Dense), applied to the
+# current view and remembered per view. It is CSS plus a class toggle, and
+# `templates/index.html` is never executed by CI, so a grep proving a string
+# exists proves only that. Two executed checks carry the rest: a DOM stub
+# that runs the control's own functions (class toggle, per-view persistence,
+# the resize fan-out, and every disclosure element's text and display after
+# a level change), and a headless-Chrome render of the real route that
+# compares bounding boxes against the pre-control baseline and reads the
+# grid tracks the browser actually resolved.
+#
+# What is pinned here is the half an executed check cannot pin cheaply: that
+# a grid floor is a VARIABLE a level can move, rather than a number someone
+# re-hardcodes the next time the layout is tidied.
+
+def _index_css() -> str:
+    """The stylesheet with comments stripped — a comment is not a
+    declaration, and the block that states this file's density constraints
+    is a comment."""
+    from pathlib import Path
+    html = (Path(__file__).resolve().parent.parent
+            / "templates" / "index.html").read_text()
+    style = re.search(r"<style>(.*?)</style>", html, re.S)
+    assert style, "templates/index.html carries no <style> block"
+    return re.sub(r"/\*.*?\*/", "", style.group(1), flags=re.S)
+
+
+def _css_rules(css: str, selector_pattern: str) -> list[tuple[str, str]]:
+    """``(selector, body)`` for every rule whose selector matches.
+
+    The naive ``([^{}]+)\\{([^{}]*)\\}`` pair is deliberate: an ``@media``
+    block cannot be matched by it (its body contains ``{``), so the scan
+    lands on the rules INSIDE the media query — which is where the narrow
+    screens re-value the same floors."""
+    out = []
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
+        selector = " ".join(match.group(1).split())
+        if re.search(selector_pattern, selector):
+            out.append((selector, match.group(2)))
+    return out
+
+
+def _declared(rule_body: str, prop: str) -> str | None:
+    match = re.search(r"--" + re.escape(prop) + r"\s*:\s*([^;]+);", rule_body)
+    return match.group(1).strip() if match else None
+
+
+def _minmax_floors(css: str) -> list[str]:
+    """The first argument of every ``repeat(auto-fit, minmax(…))``.
+
+    The floor is itself a ``min()`` call (``min(100%, var(--tile-min))``, so
+    a container narrower than the floor cannot overflow it), which is why the
+    capture anchors on ``, 1fr)`` and not on the first comma."""
+    return [m.group(1).strip()
+            for m in re.finditer(r"minmax\((.+?), 1fr\)", css)]
+
+
+_DENSITY_LEVELS = ("comfortable", "compact", "dense")
+_DENSITY_PROPS = ("tile-min", "tile-min-gpu", "tile-min-slots",
+                  "tile-min-engine", "tile-gauge")
+
+
+def test_n8_every_grid_floor_reads_the_density_property():
+    """N8 (STRUCTURAL): every auto-fit grid takes its floor from a density
+    custom property; none carries a literal length.
+
+    The control exists to reduce scrolling, and only a smaller minmax floor
+    does that. ``transform: scale()`` shrinks glyphs without changing layout
+    boxes, so it produces a page that looks denser and still scrolls — the
+    failure mode this feature was specified against. A literal floor is the
+    same defect wearing a different face: the level class changes a variable
+    nothing reads.
+
+    **M1:** change one rule back to ``minmax(360px, 1fr)`` → FAIL."""
+    css = _index_css()
+    floors = _minmax_floors(css)
+    # Anti-vacuity: the four grids the control exists to move. A scan that
+    # found no grid would pass every assertion below.
+    assert len(floors) >= 4, (
+        f"N8: only {len(floors)} auto-fit floor(s) found; the grids are "
+        "the subject of this pin, so an empty scan is not a pass")
+    literals = [f for f in floors if "var(--tile-min" not in f]
+    assert not literals, (
+        f"N8: these grid floors are literals, so no density level can move "
+        f"them: {literals}. Read the floor from the level class "
+        "(`min(100%, var(--tile-min…))`) instead of hardcoding it")
+    for prop in ("tile-min", "tile-min-gpu", "tile-min-slots",
+                 "tile-min-engine"):
+        assert any(f"--{prop})" in f for f in floors), (
+            f"N8: no grid reads --{prop}; the property is declared but "
+            f"consumed by nothing. Floors found: {floors}")
+
+
+def test_n8_a_level_is_one_body_class_that_remembers_its_view():
+    """N8 (STRUCTURAL): a level is a set of numbers on one body class, and
+    the remembered level is per view with today's layout as the default.
+
+    Three things are pinned, because each is a way the control could be
+    quietly wrong:
+      * every level declares every density property, so a level cannot
+        inherit one floor from the level before it (a cascade that depends
+        on which class was applied last is the ``!important`` fight in a
+        different costume — and ``!important`` appears nowhere in the
+        stylesheet, which is asserted here rather than assumed);
+      * Comfortable's values are the literals the grids carried before the
+        control existed. That is what "nothing changes for anyone who never
+        touches it" means in a file CI never executes. The rendered half of
+        the claim — widths, heights and inter-card offsets identical to the
+        pre-control baseline — is measured in headless Chrome, not here;
+      * the store is keyed by view name and an unusable stored value falls
+        back to Comfortable rather than leaving the body with no level class
+        at all.
+
+    **M1 (variant):** change ``body.tile-comfortable``'s ``--tile-min`` to
+    anything but 360px → FAIL."""
+    css = _index_css()
+    assert "!important" not in css, (
+        "N8: a density level must not win a cascade fight; one body class "
+        "is the single source of truth")
+
+    declared = {}
+    for level in _DENSITY_LEVELS:
+        rules = _css_rules(css, rf"body\.tile-{level}\b")
+        assert rules, f"N8: no CSS rule for the level class tile-{level}"
+        values = {}
+        for prop in _DENSITY_PROPS:
+            found = [_declared(body, prop) for _, body in rules]
+            value = next((v for v in found if v), None)
+            assert value, (f"N8: tile-{level} never declares --{prop}; a "
+                           "level that inherits a floor from another "
+                           "level is a cascade, not a setting")
+            values[prop] = value
+        declared[level] = values
+
+    for prop in _DENSITY_PROPS:
+        per_level = [declared[level][prop] for level in _DENSITY_LEVELS]
+        assert len(set(per_level)) == 3, (
+            f"N8: --{prop} is {per_level}; the three levels must be "
+            "distinguishable by the properties the grids read")
+
+    # Comfortable == the layout before the control (the literals this file
+    # carried at HEAD: .grid 360px, .gpu-grid 340px, .llama-slots 220px,
+    # .gauge-value 2.4rem, and no engine-card grid at all — 100% is one
+    # column, which is what the block stack already gives).
+    comfortable = declared["comfortable"]
+    for prop, before in (("tile-min", "360px"), ("tile-min-gpu", "340px"),
+                         ("tile-min-slots", "220px"),
+                         ("tile-min-engine", "100%"),
+                         ("tile-gauge", "2.4rem")):
+        assert comfortable[prop] == before, (
+            f"N8: Comfortable's --{prop} is {comfortable[prop]!r}, not the "
+            f"{before!r} the layout had before the control existed. "
+            "Default means nothing changed.")
+
+    html = _read_index_html()
+    code = _js_code(html)
+    assert "DENSITY_STORE_PREFIX" in code and "localStorage" in code, (
+        "N8: the level must survive reload")
+    assert re.search(r"DENSITY_STORE_PREFIX\s*=\s*'tile-density:'", code), (
+        "N8: the store key must be one named prefix, not a literal "
+        "concatenated at each call site")
+    assert "DENSITY_STORE_PREFIX + view" in code, (
+        "N8: the key is per VIEW — a single unqualified key makes the "
+        "fleet view and every system tab share one setting")
+    fallback = _js_block(code, "function tileDensityFor(")
+    assert "'comfortable'" in fallback, (
+        "N8: an absent or unrecognised stored value must fall back to "
+        "today's layout")
+
+
+def test_n8_a_density_change_resizes_every_chart_holder():
+    """N8 (STRUCTURAL): changing level calls ``Chart.resize()`` on every
+    holder, and the enumeration is the module state that owns them.
+
+    Chart.js measures its canvas when the instance is built and re-measures
+    on a WINDOW resize. A density change moves the container without moving
+    the window, so an instance left out of the enumeration keeps drawing at
+    the old pixel width — stretched, or blank. The holders are
+    ``fleetChart``, ``cpuChart`` and ``memChart`` (assigned with
+    ``new Chart(`` / returned by ``makeLineChart``), the ``gpuCharts`` map,
+    and one per ``LLMCard`` reached through ``llmCards`` as ``this.chart``.
+
+    A tab switch is included: the level is per view, so switching tabs can
+    move the grid floors as well as which section is visible.
+
+    **M2:** delete the ``chart.resize()`` call → FAIL."""
+    html = _read_index_html()
+    code = _js_code(html)
+
+    # Anti-vacuity: the holders this file actually constructs.
+    assigned = set(re.findall(r"(\w+)\s*=\s*new Chart\(", html))
+    assert {"fleetChart", "cpuChart"} <= assigned, (
+        f"N8: expected the chart holders to be enumerable from "
+        f"`X = new Chart(`; found {sorted(assigned)}")
+
+    resize = _js_block(code, "function resizeAllCharts()")
+    for holder in ("fleetChart", "memChart", "cpuChart", "gpuCharts",
+                   "llmCards"):
+        assert holder in resize, (
+            f"N8: resizeAllCharts does not enumerate {holder}; a holder "
+            "left out keeps the pixel width it measured at construction")
+    assert re.search(r"\.resize\(\)", resize), (
+        "N8: resizeAllCharts enumerates the holders but never calls "
+        "resize() on them")
+
+    setter = _js_block(code, "function setTileDensity(")
+    assert "resizeAllCharts()" in setter, (
+        "N8: the control must re-measure the canvases its new floors just "
+        "resized")
+    switch = _js_block(code, "function selectSystem(")
+    assert "resizeAllCharts()" in switch, (
+        "N8: density is per view, so a tab switch is also a density change")
+
+    # The initial pass must NOT resize: it runs before the instances below
+    # it are constructed, and a Chart.js canvas measures itself correctly on
+    # first layout.
+    apply_body = _js_block(code, "function applyTileDensity(")
+    assert "resizeAllCharts" not in apply_body, (
+        "N8: applyTileDensity runs during the initial script pass, before "
+        "the chart instances exist")
+
+
+# A level rule may re-value a custom property or change grid geometry, and
+# nothing else. `display` is allowed only as `grid` — the value that creates
+# columns, never the one that removes an element.
+_DENSITY_ALLOWED_PROPS = {"display", "grid-template-columns", "gap"}
+
+
+def _density_declaration_offenders(css: str) -> list[str]:
+    offenders = []
+    for selector, body in _css_rules(css, r"\.tile-(comfortable|compact|dense)\b"):
+        for declaration in body.split(";"):
+            if not declaration.strip():
+                continue
+            prop, _, value = declaration.partition(":")
+            prop, value = prop.strip().lower(), value.strip()
+            if prop.startswith("--"):
+                continue
+            if prop not in _DENSITY_ALLOWED_PROPS:
+                offenders.append(f"{selector}: {prop}: {value}")
+            elif prop == "display" and value != "grid":
+                offenders.append(f"{selector}: display: {value}")
+    return offenders
+
+
+def test_n8_no_density_level_hides_a_disclosure_or_a_value():
+    """N8 (STRUCTURAL): a level rule changes geometry and hides nothing.
+
+    The spec's rule is "hide chrome, never a disclosure". This markup has no
+    element that is neither a value, a label, nor a disclosure — the W10
+    reporting suffix, the W9 excludes badge, the W11 saturation tooltip and
+    the W26 composed title are spans inside the same headers as the text
+    beside them. So the enforceable form of that rule is the stricter one: a
+    level may only re-value a custom property or change grid geometry. Any
+    hiding at all has to update this pin and name what it is hiding, which is
+    the conversation the spec asks for rather than a diff nobody notices.
+
+    The disclosure elements are named here as well, so a rule written against
+    a selector the scan above does not reach still has to answer for the
+    element it touches.
+
+    **M3:** add ``body.tile-compact #llm-summary-reporting { display: none }``
+    → FAIL. **M3 (JS variant):** make ``applyTileDensity`` set that element's
+    ``style.display`` → FAIL in the executed DOM check."""
+    css = _index_css()
+    offenders = _density_declaration_offenders(css)
+    assert not offenders, (
+        f"N8: a density level may only re-value a custom property or change "
+        f"grid geometry; it may not hide or restyle: {offenders}. Compact "
+        "must hide chrome, never a disclosure or a value.")
+
+    for element in ("llm-summary-reporting", "llm-summary-excluded",
+                    "llm-fleet-excluded", "gauge-value"):
+        assert not _css_rules(
+            css, rf"\.tile-(comfortable|compact|dense)\b[^{{}}]*{element}"), (
+            f"N8: a density rule selects {element} at all; every disclosure "
+            "and every value renders the same at every level")
+
+    # The density code path must not touch the disclosure elements either:
+    # the same defect through JS is the same defect.
+    code = _js_code(_read_index_html())
+    for name in ("applyTileDensity", "setTileDensity", "tileDensityFor",
+                 "resizeAllCharts"):
+        body = _js_block(code, f"function {name}(")
+        for element in ("llm-summary", "llm-fleet-excluded", "gauge"):
+            assert element not in body, (
+                f"N8: {name} reaches for {element!r}; a level change is a "
+                "geometry change and must not edit what is rendered")
+        assert "removeAttribute" not in body and "textContent" not in body, (
+            f"N8: {name} edits rendered content; a level change is a "
+            "geometry change")
+
+    # The W9 engine-total tile stays a SIBLING of the engine-card grid (W9
+    # pins the nesting), so it can never be squeezed into a column beside an
+    # engine card at Dense. Its own density comes from the gauge scale.
+    assert not _css_rules(css, r"#llm-summary\b[^{}]*\{[^{}]*grid-column"), (
+        "N8: the engine-total tile must span, never compete — it is not a "
+        "grid item and must not be made one")
+    gauge = _css_rules(css, r"^\.gauge-value$")
+    assert any("font-size: var(--tile-gauge)" in " ".join(body.split())
+               for _, body in gauge), (
+        "N8: the gauge type scale must read --tile-gauge, so the "
+        "full-width tiles get denser too")
+
+
+def test_n8_the_engine_cards_reflow_from_the_engine_floor():
+    """N8 (STRUCTURAL): the per-engine card container becomes a grid at
+    Compact/Dense and stays today's block stack at Comfortable.
+
+    This is the tile the feature exists for: full-size engine cards across N
+    boxes are what makes a fleet view unusable before it starts. It is also
+    the constraint most likely to be quietly false, because turning block
+    children into grid items changes margin collapsing and introduces a row
+    gap — so the container is left as a block at Comfortable rather than
+    reconstructed with a 100% floor, and the claim is then MEASURED (card
+    bounding boxes against the pre-control baseline), not asserted here.
+
+    **M1 (variant):** give the bare ``#llm-cards-container`` rule
+    ``display: grid`` → FAIL (Comfortable would stop being today's layout).
+    """
+    css = _index_css()
+    grid_rules = [sel for sel, body in _css_rules(css, r"#llm-cards-container")
+                  if re.search(r"display\s*:\s*grid", body)]
+    assert grid_rules, (
+        "N8: nothing ever makes the engine-card container a grid, so the "
+        "control cannot reflow the one tile it was built for")
+    for selector in grid_rules:
+        assert "tile-comfortable" not in selector, (
+            f"N8: {selector} puts the engine cards in a grid at "
+            "Comfortable, which is not today's layout")
+        assert "tile-compact" in selector and "tile-dense" in selector, (
+            f"N8: {selector} must cover both Compact and Dense")
+    floors = [floor for _, body in _css_rules(css, r"#llm-cards-container")
+              for floor in _minmax_floors(body)]
+    assert floors and all("--tile-min-engine" in f for f in floors), (
+        f"N8: the engine-card grid must take its floor from "
+        f"--tile-min-engine; found {floors}")
+    # Compact/Dense floors must be real px floors (a column count above one),
+    # while Comfortable's is 100% (one column, which the block stack already
+    # gives).
+    engine = {}
+    for level in _DENSITY_LEVELS:
+        for _, body in _css_rules(css, rf"body\.tile-{level}\b"):
+            value = _declared(body, "tile-min-engine")
+            if value:
+                engine[level] = value
+    assert engine["comfortable"] == "100%", (
+        f"N8: Comfortable's engine-card floor is {engine['comfortable']!r}; "
+        "100% is one column, which is what the block stack already is")
+    for level in ("compact", "dense"):
+        assert engine[level].endswith("px"), (
+            f"N8: {level}'s engine-card floor must be a px floor for the "
+            f"grid to create more than one column; got {engine[level]!r}")
