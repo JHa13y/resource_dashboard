@@ -2101,24 +2101,19 @@ def collect_strata_metrics(
                 # STORED (new_prev["reused"] below), not just subtracted -
                 # without the stored previous value this branch never fires.
                 #
-                # ASYMMETRY, deliberate: the ring aggregate below
-                # (`fresh = pt - (reused or 0.0)`, :2179) treats a MISSING
-                # per-entry `reused` as zero and so overstates fresh tokens,
-                # while this fallback omits. Do not unify them - inside one
-                # ring entry `prompt_tokens` is present and authoritative,
-                # so an absent `reused` reads as "this request reused
-                # nothing", while an absent `totals.reused` means the build
-                # exports no such counter and the delta is unknown (`–`).
-                # The tracked scrape
-                # documentation/evidence/strata_totals_20261129.json
-                # (2026-11-29) shows every `$.requests[].` entry carrying
-                # `reused` - 12 of 12, smallest 67,025, none of them zero -
-                # so the zero branch has never fired there. That is how
-                # OFTEN it runs, not whether it is right; the argument is
-                # the entry shape above, and the artifact cannot test it.
-                # An earlier revision of this comment cited the scrape as
-                # verification of the policy and added a zero entry the
-                # artifact does not contain (W27).
+                # SYMMETRIC since W29: the ring aggregate below omits too -
+                # an entry with no `reused` appends no sample - so both
+                # strata prompt-rate paths now follow the rule W24 set for
+                # vLLM's ring. The criterion behind the omission: `totals`
+                # is a CAPABILITY surface, where a missing counter means
+                # the build does not export it, while a ring entry is a
+                # DATUM surface, where a missing field could mean "this
+                # request reused nothing". No scrape of this build can tell
+                # the two readings apart - no entry in
+                # documentation/evidence/strata_totals_20261129.json lacks
+                # `reused` - so neither path guesses, and `–` means unknown.
+                # A `0` here would flatter the rate by the cache share the
+                # same scrape reports as 91.3% reuse.
                 prompt_rate = round(
                     max(0.0, (prompt_total - prev["prompt"])
                         - max(0.0, reused_total - prev["reused"])) / elapsed, 1)
@@ -2157,7 +2152,8 @@ def collect_strata_metrics(
     # over the ring buffer (the server returns it newest-first, so the
     # first 5 entries are the most recent completions), which does not
     # spike at completion and freeze during the decode. Each request
-    # contributes its FRESH (uncached) tokens over the read time - the
+    # contributes its FRESH (uncached) tokens over the read time, and an
+    # entry that reports no `reused` contributes nothing at all (W29) - the
     # engine's own definition (prompt_per_second = (prompt_tokens -
     # reused) / prompt_ms — the field is `reused`, verified against the
     # tracked scrape documentation/evidence/strata_totals_20261129.json
@@ -2176,7 +2172,15 @@ def collect_strata_metrics(
             continue
         pt = _strata_num(r.get("prompt_tokens"))
         pms = _strata_num(r.get("prompt_ms"))
-        fresh = None if pt is None else pt - (_strata_num(r.get("reused")) or 0.0)
+        # W29: no per-entry `reused` => NO SAMPLE, the rule W24 applied to
+        # vLLM's ring. `pt - (reused or 0.0)` made the numerator
+        # cached-inclusive precisely when the cached operand was unknown,
+        # and this ring IS the primary prompt rate - nothing downstream
+        # overwrites it, so the flattering value ships. `reused: 0` is a
+        # measurement (the request reused nothing) and still samples; only
+        # an absent or non-numeric operand counts as unknown.
+        reused = _strata_num(r.get("reused"))
+        fresh = None if pt is None or reused is None else pt - reused
         if (fresh is not None and pms is not None
                 and fresh > 0 and pms > 0):
             pf_fresh += fresh

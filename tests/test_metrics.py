@@ -6686,11 +6686,14 @@ def test_collect_strata_rates_and_request_windows(reset_strata_state):
     doc2 = _strata_doc()
     doc2["totals"]["output_tokens"] = 700.0   # +200 / 2 s -> Δ would say 100
     doc2["totals"]["prompt_tokens"] = 12000.0  # +2000 / 2 s -> Δ would say 1000
+    # `reused` is present on both entries (W29): an entry that omits it
+    # appends no sample at all, so leaving it out here would test the
+    # missing-operand rule instead of the windowed means.
     doc2["requests"] = [
         {"time": 2600.0, "duration_s": 20.0, "prompt_ms": 4000.0,
-         "prompt_tokens": 2000.0, "decode_tok_s": 50.0},
+         "prompt_tokens": 2000.0, "reused": 0.0, "decode_tok_s": 50.0},
         {"time": 2500.0, "duration_s": 10.0, "prompt_ms": 2000.0,
-         "prompt_tokens": 1000.0, "decode_tok_s": 50.0},
+         "prompt_tokens": 1000.0, "reused": 0.0, "decode_tok_s": 50.0},
     ]
     second = json.dumps(doc2).encode()
 
@@ -6778,14 +6781,12 @@ def test_collect_strata_prompt_rate_fallback_omitted_without_reused(
     is unknown, not zero. The gen rate from the same scrape is still
     reported, so a blanket "no rates when reused is absent" cannot pass.
 
-    Deliberately asymmetric with the PRIMARY path, which does
-    `_strata_num(r.get("reused")) or 0.0` and so treats a missing per-entry
-    `reused` as zero: inside one ring entry `prompt_tokens` is present and
-    authoritative, so an absent `reused` reads as "no reuse for this
-    request", while an absent `totals.reused` means the build exports no
-    such counter at all. The asymmetry is recorded in
-    `documentation/DECISIONS.md` ("One cached operand, four missing-value
-    policies") so nobody unifies one side into the other."""
+    Symmetric with the PRIMARY path since W29: the ring appends no sample
+    for an entry with no `reused` either, so both strata prompt-rate paths
+    omit rather than one omitting and one flattening the unknown to zero.
+    The criterion that decides it, and the two recorded exceptions, live in
+    `documentation/DECISIONS.md` ("One cached operand, three missing-value
+    policies")."""
     from collectors.llm import collect_strata_metrics
 
     clock = _FakeClock()
@@ -6892,8 +6893,12 @@ def test_collect_strata_prompt_prefill_last5(reset_strata_state):
     completion and freezing."""
     from collectors.llm import collect_strata_metrics
 
-    def req(t, tok, ms):
-        return {"time": t, "prompt_tokens": tok, "prompt_ms": ms}
+    # `reused` defaults to 0.0 (a measured zero): since W29 an entry that
+    # omits the operand appends no sample, so a fixture built without it
+    # would exercise the missing-operand rule, not the aggregate.
+    def req(t, tok, ms, reused=0.0):
+        return {"time": t, "prompt_tokens": tok, "prompt_ms": ms,
+                "reused": reused}
 
     def scrape(doc):
         with patch("collectors.llm.urllib.request.urlopen",
@@ -6929,7 +6934,8 @@ def test_collect_strata_prompt_prefill_last5(reset_strata_state):
     doc3 = _strata_doc()
     doc3["requests"] = [
         req(3000.0, 100.0, 100.0),    # 1000 tok/s
-        {"time": 2900.0, "prompt_tokens": 100.0, "prompt_ms": None},
+        {"time": 2900.0, "prompt_tokens": 100.0, "reused": 0.0,
+         "prompt_ms": None},
     ]
     r = scrape(doc3)
     assert r["prompt_tokens_per_s"] == 1000.0
@@ -6974,6 +6980,78 @@ def test_collect_strata_prompt_prefill_last5(reset_strata_state):
     doc5["requests"] = [req(3000.0, 100.0, 100.0)]  # 1000 tok/s
     r = scrape(doc5)
     assert r["prompt_tokens_per_s"] == 1000.0
+
+
+def test_collect_strata_prompt_prefill_needs_the_reused_operand(
+        reset_strata_state):
+    """W29 item 1: a ring entry with NO per-entry `reused` appends no sample.
+
+    The shipped line read
+    `fresh = None if pt is None else pt - (_strata_num(r.get("reused")) or 0.0)`.
+    With the operand absent, `or 0.0` made `fresh == prompt_tokens`: a
+    CACHED-INCLUSIVE numerator emitted because the cached operand was
+    unknown, on a ring that samples anyway — the exact shape
+    `documentation/DECISIONS.md` prohibits, whose standing exception is
+    recorded for llama's `/metrics` delta and for nothing here. Strata's
+    was the worse instance of the shape: llama's survives only because a
+    later uncached path usually overwrites it, while this ring IS the
+    primary prompt rate, so nothing overwrites it. Same rule W24 applied to
+    vLLM's ring: no operand, no sample.
+
+    Latent for the tracked fleet, not a wrong live number: the tracked
+    scrape shows every ring entry carrying `reused`.
+
+    Three directions, because the fix has two wrong sides:
+      * **M1:** restore `or 0.0` → the operand-less entry samples its whole
+        cached-inclusive prompt, the aggregate reads 750.0 where only the
+        measured entry should count, and the all-unknown scrape publishes a
+        number instead of `–` → FAIL.
+      * **M2:** make `reused: 0` skip too (e.g. `if reused:`) → a real
+        reading becomes an unknown, the opposite defect: DECISIONS.md's own
+        rule is that `0` is a measurement → FAIL.
+      * A `null` operand is the same unknown as an absent one → no sample.
+    """
+    from collectors.llm import collect_strata_metrics
+
+    def scrape(doc):
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_strata_server(
+                       json.dumps(doc).encode())):
+            return collect_strata_metrics("http://127.0.0.1:9998")
+
+    # An entry that reports no `reused` leaves the window entirely; the
+    # entry that DOES report it still contributes its 50 fresh / 100 ms.
+    # With `or 0.0` restored the first entry adds 100 cached-inclusive
+    # tokens over 100 ms and the aggregate becomes 150 / 0.2 s = 750.0.
+    doc = _strata_doc()
+    doc["requests"] = [
+        {"time": 3000.0, "prompt_tokens": 100.0, "prompt_ms": 100.0},
+        {"time": 2900.0, "prompt_tokens": 50.0, "reused": 0.0,
+         "prompt_ms": 100.0},
+    ]
+    r = scrape(doc)
+    assert r["prompt_tokens_per_s"] == 500.0  # not 750.0 (M1)
+
+    # `reused: 0` is a measurement, not an unknown: a zero-reuse request
+    # samples on its own. M2 (skip zeros) leaves the key absent here.
+    doc2 = _strata_doc()
+    doc2["requests"] = [{"time": 3000.0, "prompt_tokens": 100.0,
+                         "reused": 0.0, "prompt_ms": 100.0}]
+    r = scrape(doc2)
+    assert r["prompt_tokens_per_s"] == 1000.0
+
+    # A build that exports no per-entry `reused` reads `–`: every entry is
+    # unknown, so the ring contributes nothing, and on a first scrape (no
+    # previous counters) the counter-delta fallback cannot fill the gap
+    # either. M1 emits 1000.0 for this document.
+    doc3 = _strata_doc()
+    doc3["requests"] = [
+        {"time": 3000.0, "prompt_tokens": 100.0, "prompt_ms": 100.0},
+        {"time": 2900.0, "prompt_tokens": 200.0, "reused": None,
+         "prompt_ms": 200.0},
+    ]
+    r = scrape(doc3)
+    assert "prompt_tokens_per_s" not in r
 
 
 def test_collect_strata_rejects_non_strata_payloads(reset_strata_state):
@@ -11261,8 +11339,8 @@ def test_strata_collector_claims_cite_their_own_object_numbers():
     `nested`/`subset`. Pointed at a 2.9k-line collector they indict prose
     that has nothing to do with strata's nesting — the LiteLLM note at
     `collectors/llm.py:1464` legitimately reads `unlike vLLM's nested
-    cached ⊂ prompt accounting`, and the rate-window comment at :2092
-    mentions `reused` without being a nesting claim. Rewriting that is a
+    cached ⊂ prompt accounting`, and the rate-window comment at
+    :2096-2116 mentions `reused` without being a nesting claim. Rewriting that is a
     different week's change, so only the object rule transfers here, and it
     is applied to `reused` symbol claims (strata's operand) only.
 
@@ -11527,6 +11605,17 @@ def test_tracked_files_never_cite_a_gitignored_path():
     is about the repository: a new tracked file citing the scratch directory
     is the same defect, wherever it lands.
 
+    W29 adds the two halves this rule was missing:
+      * **item 3, the inverse** — the path the suite DOES cite as provenance,
+        `_EVIDENCE_RELPATH`, was only checked by `_read_evidence`'s
+        `path.is_file()`, which is a WORKTREE check. `git rm --cached`
+        that artifact, leave it on disk, and `git ls-files` stops listing
+        it while both tests stay green and "provenance must be in the
+        repository" is void at a full pass. **M3:** do that → FAIL.
+      * **item 4, anti-vacuity** — `assert files` is satisfied by ONE
+        element, so a wrong repo root passed. The three files named below
+        are what the scan exists to police.
+
     **W28 M1:** restore that pointer to the collector comment → FAIL.
     """
     import subprocess
@@ -11548,7 +11637,24 @@ def test_tracked_files_never_cite_a_gitignored_path():
             "cannot be checked without git") from exc
     assert code == 0, f"W28: git ls-files failed: {err}"
     files = [name for name in out.split("\0") if name]
-    assert files, "W28: git ls-files listed nothing; the scan would be vacuous"
+    # W29 item 4: one element satisfies `assert files`, and a wrong repo
+    # root would supply plenty. Name the files the scan exists to police.
+    assert {"collectors/llm.py", "app.py",
+            "tests/test_metrics.py"} <= set(files), (
+        f"W29: git ls-files listed {len(files)} entries and not the files "
+        "this scan exists to check; the gitignored-citation rule is "
+        "vacuous here")
+    # W29 item 3: the inverse of the rule, and the half that voids W27.
+    # This suite cites `_EVIDENCE_RELPATH` as the strata provenance, and
+    # until now the only check on it was `_read_evidence`'s `is_file()` —
+    # true in a worktree, false in a fresh clone. The listing is already in
+    # hand, so check the claim that is actually being made.
+    assert _EVIDENCE_RELPATH in files, (
+        f"W29: {_EVIDENCE_RELPATH} is cited as provenance but is not "
+        "tracked. `git rm --cached` leaves it on disk, keeps "
+        "`_read_evidence`'s is_file() check green, and hands a fresh clone "
+        "nothing — provenance that is not in the repository is not "
+        "provenance")
     offenders = []
     for rel in files:
         path = root / rel
@@ -13797,8 +13903,8 @@ def test_w25_per_key_disclosure_covers_every_summed_key():
     The W24 docstring's case "(f)" claimed a PEER system "always" looked
     zero-contributor because "the fleet projection carries no prompt rate".
     FALSE, and retired with the rest of the merged-suffix shape:
-    `_PEER_PROJECTION_KEYS` includes `llms` (collectors/llm.py:2765) and
-    forwards it whole (`:2807`), so a peer's entries DO carry
+    `_PEER_PROJECTION_KEYS` includes `llms` (collectors/llm.py:2848) and
+    forwards it whole (`:2890`), so a peer's entries DO carry
     `prompt_tokens_per_s`. The projection that lacks it is the LOCAL
     system's `systems[].metrics.llms[]` (app.py:852-857), which
     renderLlmSummary never sees — it reads the top-level payload through
