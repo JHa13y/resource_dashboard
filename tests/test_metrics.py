@@ -11938,3 +11938,183 @@ def test_w10_strip_cells_partial_tooltip():
         "vs-unknown distinction")
     assert 'title="${genTitle}"' in body, (
         "W10: the Gen tok/s cell must carry the title attribute")
+
+
+# ---------------------------------------------------------------------------
+# W21 — /health containment: one bad engine must not blank the tier or
+# latch the health endpoint.
+# ---------------------------------------------------------------------------
+# Driven at the _llm_loop level (the loop is where the containment lives),
+# with the scrape stubbed — either _collect_one itself, or the
+# collectors.llm boundary so the real _collect_one runs when the test is
+# about the per-target error naming/recovery it owns. No live host traffic:
+# the root trigger (a ValueError from _parse_prometheus_labeled on a
+# malformed response) is raised by the stub, never fetched.
+
+def _drive_llm_loop(collector, cycles: int, monkeypatch) -> None:
+    """Run ``_llm_loop`` synchronously for exactly ``cycles`` ticks.
+
+    ``_llm_stop.wait`` is the loop's only blocking call, so replacing it
+    with a tick counter ends the loop on the test thread: no background
+    thread, no real sleeps, no live host.
+    """
+    left = cycles
+
+    def fake_wait(_timeout):
+        nonlocal left
+        left -= 1
+        if left <= 0:
+            collector.running = False
+
+    monkeypatch.setattr(collector._llm_stop, "wait", fake_wait)
+    collector.running = True
+    collector._llm_loop()
+
+
+def _up_entry(target):
+    """A minimal healthy scrape entry for ``target`` (the real
+    _collect_one adds name/backend; a stub returns this directly)."""
+    return {"name": target.name, "backend": target.backend, "status": "up",
+            "gen_tokens_per_s": 42.0}
+
+
+def test_w21_t1_health_latch_clears_after_successful_cycles(monkeypatch):
+    """T1: a batch-level LLM failure must not latch /health at
+    ``degraded`` forever. Nothing else ever clears the ``"llm"`` key —
+    _clear_error is only called with target/upstream/``"main"`` names —
+    so the loop itself has to, and a cycle that completed without raising
+    does."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("a", "vllm", "http://a:8000")])
+    real_snapshot = collector._targets_snapshot
+    failed = []
+
+    def snapshot():
+        # A batch-level failure (outside _collect_one): the only path that
+        # still records under the batch key "llm".
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("batch boom")
+        return real_snapshot()
+
+    monkeypatch.setattr(collector, "_targets_snapshot", snapshot)
+    monkeypatch.setattr(collector, "_collect_one", _up_entry)
+    # 1 failing cycle, then 3 fully successful ones.
+    _drive_llm_loop(collector, 4, monkeypatch)
+    errors = collector.health()["last_errors"]
+    assert "llm" not in errors, f"the batch error latched: {errors}"
+    assert collector.health()["status"] == "ok"
+
+
+def test_w21_t2_one_raising_target_does_not_blank_the_tier(monkeypatch):
+    """T2: two targets, one raising — BOTH must appear in the published
+    tier, the healthy one carrying its real values. ``ex.map`` re-raises
+    on consumption, so an unguarded scrape skips the whole batch
+    assignment and the healthy engine disappears with the sick one."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("bad", "vllm", "http://b:8000"),
+        LLMTarget("good", "strata", "http://g:8080")])
+
+    def collect_one(target):
+        if target.name == "bad":
+            raise ValueError("unclosed brace")
+        return _up_entry(target)
+
+    monkeypatch.setattr(collector, "_collect_one", collect_one)
+    _drive_llm_loop(collector, 1, monkeypatch)
+    tier = collector._llm_latest
+    assert tier is not None, "the whole batch assignment was skipped"
+    assert [e["name"] for e in tier] == ["bad", "good"]
+    assert tier[0]["status"] == "down"
+    assert tier[1]["status"] == "up"
+    assert tier[1]["gen_tokens_per_s"] == 42.0
+
+
+def test_w21_t2_single_raising_target_publishes_down_not_stale(monkeypatch):
+    """T2 (single-target path): the same containment applies to the
+    ``len(targets) <= 1`` branch — and it must REPLACE the published
+    sample. ``_llm_latest`` is assigned inside the try, so an escaping
+    exception leaves the last good sample published: a dead endpoint kept
+    reporting ``('v', 'up', 42.0)``."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("a", "vllm", "http://a:8000")])
+    # The last good sample, which a dead endpoint must not keep publishing.
+    collector._llm_latest = [_up_entry(collector.llm_targets[0])]
+
+    def collect_one(target):
+        raise ValueError("unclosed brace")
+
+    monkeypatch.setattr(collector, "_collect_one", collect_one)
+    _drive_llm_loop(collector, 1, monkeypatch)
+    tier = collector._llm_latest
+    assert tier == [{"name": "a", "backend": "vllm", "status": "down"}], (
+        "the stale sample survived the failure (or the target vanished)")
+
+
+def test_w21_t3_raising_target_keeps_its_name_and_backend(monkeypatch):
+    """T3: the contained failure publishes the SAME placeholder shape
+    _collect_one returns for a failed scrape — {name, backend, status:
+    "down"}, plus the W2 exclusion flag when the target is not counted —
+    so names stay stable in the UI and history gap-ticks instead of the
+    target vanishing."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("loud", "vllm", "http://l:8000"),
+        LLMTarget("quiet", "saber", "http://q:8080",
+                  count_in_fleet_total=False)])
+
+    def collect_one(target):
+        raise ValueError("unclosed brace")
+
+    monkeypatch.setattr(collector, "_collect_one", collect_one)
+    _drive_llm_loop(collector, 1, monkeypatch)
+    assert collector._llm_latest == [
+        {"name": "loud", "backend": "vllm", "status": "down"},
+        {"name": "quiet", "backend": "saber", "status": "down",
+         "count_in_fleet_total": False},
+    ]
+
+
+def test_w21_t4_per_target_error_is_named_and_clears(monkeypatch):
+    """T4: the failure is recorded under the TARGET's own name, not the
+    batch key "llm" — that is what lets /health name the offending engine
+    and lets the existing _clear_error(target.name) recover it. Runs the
+    real _collect_one (only the collectors.llm scrape is stubbed) because
+    the naming and the recovery both live there."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("bad", "vllm", "http://b:8000"),
+        LLMTarget("good", "strata", "http://g:8080")])
+    healthy = {"bad": False}
+
+    def vllm_scrape(url, state_key=None):
+        if not healthy["bad"]:
+            raise ValueError("unclosed brace")
+        return {"status": "up", "gen_tokens_per_s": 7.0}
+
+    monkeypatch.setattr(llm, "collect_vllm_metrics", vllm_scrape)
+    monkeypatch.setattr(llm, "collect_strata_metrics",
+                        lambda url, token, state_key=None:
+                        {"status": "up", "gen_tokens_per_s": 5.0})
+    _drive_llm_loop(collector, 1, monkeypatch)
+    errors = collector.health()["last_errors"]
+    assert "bad" in errors, f"the failure is not named by its target: {errors}"
+    assert "llm" not in errors, (
+        'a per-target failure must not record under the batch key "llm"')
+    assert collector.health()["status"] == "degraded"
+    assert collector._llm_latest[0] == {"name": "bad", "backend": "vllm",
+                                        "status": "down"}
+    # The engine recovers: back to up, and its own error is gone.
+    healthy["bad"] = True
+    _drive_llm_loop(collector, 1, monkeypatch)
+    assert [e["status"] for e in collector._llm_latest] == ["up", "up"]
+    assert "bad" not in collector.health()["last_errors"]
+    assert collector.health()["status"] == "ok"

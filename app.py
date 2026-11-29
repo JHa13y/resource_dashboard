@@ -596,6 +596,24 @@ def _llm_entries_busy(entries: list[dict[str, Any]] | None) -> bool:
     return False
 
 
+def _down_entry(target: LLMTarget) -> dict[str, Any]:
+    """The placeholder entry for a target that failed this cycle.
+
+    One shape for every per-target failure path — a scrape returning
+    ``None`` past the stale-hold, and a scrape that raises (W21) — so
+    names stay stable in the UI instead of vanishing and history can
+    gap-tick.
+
+    W2: the exclusion flag rides the placeholder too. No metric keys: a
+    down placeholder never carries a measurement (absent == unknown).
+    """
+    entry = {"name": target.name, "backend": target.backend,
+             "status": "down"}
+    if not target.count_in_fleet_total:
+        entry["count_in_fleet_total"] = False
+    return entry
+
+
 def _fleet_llm_entry(e: dict[str, Any]) -> dict[str, Any]:
     """Slim per-llm fleet projection (the fleet strip + chart only).
 
@@ -862,7 +880,7 @@ class MetricsCollector(threading.Thread):
                     targets = self._targets_snapshot()
                     if len(targets) <= 1:
                         self._llm_latest = (
-                            [self._collect_one(targets[0])]
+                            [self._collect_guarded(targets[0])]
                             if targets else [])
                     else:
                         with ThreadPoolExecutor(
@@ -870,12 +888,25 @@ class MetricsCollector(threading.Thread):
                                 thread_name_prefix=self._llm_thread_prefix,
                         ) as ex:
                             self._llm_latest = list(
-                                ex.map(self._collect_one, targets))
+                                ex.map(self._collect_guarded, targets))
+                    # W21: a cycle that completed without raising clears
+                    # the batch-level error. Nothing else ever clears that
+                    # key (_clear_error is only called with target,
+                    # upstream or "main" names), so without this a single
+                    # batch failure latches /health at "degraded" for the
+                    # life of the process. Cleared only when no target
+                    # individually failed: an engine that is down is a
+                    # real failure and still reports itself by name.
+                    if not any(t.name in self._last_errors for t in targets):
+                        self._clear_error("llm", log_msg="LLM collection")
                 else:
                     self._llm_latest = None
             except Exception as e:  # noqa: BLE001
-                # Batch-level (not per-target) failure: rate-limit the log
-                # so a persistently failing LLM loop does not flood the log
+                # Batch-level (not per-target) failure — something outside
+                # _collect_one (the target snapshot, the executor). Kept as
+                # the last resort so an unexpected failure is still caught
+                # and cannot kill the loop; rate-limit the log so a
+                # persistently failing LLM loop does not flood the log
                 # every cycle (T7).
                 self._record_error("llm", repr(e), exc=e,
                                   log_msg="Error collecting LLM metrics")
@@ -887,6 +918,32 @@ class MetricsCollector(threading.Thread):
                 self._llm_busy_latch_id += 1
             self._llm_ready.set()
             self._llm_stop.wait(self.poll_interval)
+
+    def _collect_guarded(self, target: LLMTarget) -> dict[str, Any]:
+        """Per-target containment (W21): a scrape that raises yields a down
+        entry for THIS target only.
+
+        Without it one sick engine takes the whole tier with it: ``ex.map``
+        re-raises on consumption, so the batch assignment is skipped and
+        every target keeps the previous sample (or, on the first cycle,
+        has none) — and because the ``_llm_latest`` assignment lives inside
+        the ``try``, a permanently dead endpoint keeps publishing its last
+        good values. The root trigger is ``_parse_prometheus_labeled``
+        raising on a malformed response, which the collectors call outside
+        their fetch ``try``; parsing stays unwrapped by owner decision, so
+        this is where the failure gets contained.
+
+        Recorded under the target's own name (not the batch key ``"llm"``)
+        so /health names the offending engine and the existing
+        ``_clear_error(target.name)`` in ``_collect_one`` recovers it on the
+        next good scrape. Logged rate-limited, like the batch handler.
+        """
+        try:
+            return self._collect_one(target)
+        except Exception as e:  # noqa: BLE001
+            self._record_error(target.name, f"down (raised {e!r})", exc=e,
+                               log_msg=f"LLM target {target.name} raised")
+            return _down_entry(target)
 
     def _targets_snapshot(self) -> list[LLMTarget]:
         """Current target list (rebuilt per tick so a mid-run rebind of
@@ -950,13 +1007,7 @@ class MetricsCollector(threading.Thread):
             # the log every cycle (T7).
             self._record_error(target.name, "down (scrape returned None)",
                               log_msg=f"LLM target {target.name} down")
-            down = {"name": target.name, "backend": target.backend,
-                    "status": "down"}
-            # W2: the flag rides the placeholder too, so names/flags stay
-            # stable in the UI while a target is down.
-            if not target.count_in_fleet_total:
-                down["count_in_fleet_total"] = False
-            return down
+            return _down_entry(target)
         # Success: clear any prior last error for this target (recovery is
         # logged once by _clear_error) (T7).
         self._clear_error(target.name,
