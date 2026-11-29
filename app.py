@@ -168,6 +168,31 @@ class LLMTarget(NamedTuple):
     # constructions (legacy implicit target, _targets_snapshot, test
     # helpers) keep working.
     max_sessions: int | None = None
+
+    def __repr__(self) -> str:
+        """W26: the default NamedTuple repr prints ``token`` verbatim, and
+        W25 made that field populated for backends whose collectors ignore
+        it — so the accidental ``repr(target)`` in a debug or error line
+        now ships a credential where the same line used to print ``None``
+        for a vllm target. Mask it: the field stays visible (its presence
+        and shape are diagnostic), the value does not.
+
+        The mask is defence in depth, not the guarantee. ``json.dumps``
+        still serializes a NamedTuple as a plain list — no ``TypeError``,
+        no signal — so the invariant lives in ``tests/test_metrics.py``:
+        a sentinel token on every backend must not appear in the payload,
+        in ``/health``, or in the captured log.
+        """
+        parts = []
+        for key, value in self._asdict().items():
+            if key == "token":
+                parts.append("token=<set>" if value is not None
+                             else "token=None")
+            else:
+                parts.append(f"{key}={value!r}")
+        return f"{type(self).__name__}({', '.join(parts)})"
+
+
 _CONFIG_KNOWN_KEYS = frozenset(set(_CONFIG_DEFAULTS) | {"upstreams"})
 
 
@@ -324,6 +349,16 @@ def _token_backends() -> frozenset[str]:
     return frozenset(found)
 
 
+# W26: the sanity floor the derived set must reach before the `token
+# ignored` warning may be trusted. NOT a restatement of the dispatch — the
+# drift guard pins the derived set itself, and a backend that gains a token
+# joins it without touching this floor. It is the minimum a trustworthy
+# derivation must contain, so a deliberate change to WHO takes a token
+# updates this floor together with the drift pin: that coupling is the
+# point, it must not happen quietly. See `_validate_llms`.
+_TOKEN_BACKEND_FLOOR = frozenset({"litellm", "strata"})
+
+
 def _validate_llms(entries: Any, fail,
                    upstream_names: set[str] = frozenset()) -> list[dict[str, Any]]:
     """Validate + sanitize an ``llms:`` config block (multi-LLM targets).
@@ -355,17 +390,26 @@ def _validate_llms(entries: Any, fail,
     primaries = 0
     clean: list[dict[str, Any]] = []
     # W25 (F7): the derived set, read once per validation pass, and a
-    # sanity gate on it. An empty set — or one without `litellm`, the
-    # backend that has taken a token since W1 — is the signal that the
-    # derivation itself broke (source-less deployment, or a dispatch
-    # refactor plus a pinned-empty-set edit to the drift test). Trusting it
-    # would render `… takes no Bearer token (only ), so this target is
-    # scraped without credentials` about the two backends that DO send it.
-    # Suppress the warning when the derivation is not trustworthy: the
-    # token is retained regardless, so a suppressed warning costs one lost
-    # hint while a wrong one costs an operator deleting a working credential.
+    # sanity gate on it. An empty set is the signal that the derivation
+    # itself broke (source-less deployment, or a dispatch refactor plus a
+    # pinned-empty-set edit to the drift test). Trusting it would render
+    # `… takes no Bearer token (only ), so this target is scraped without
+    # credentials` about the two backends that DO send it.
+    #
+    # W26: the gate is a SUPERSET test, not a membership test. `"litellm"
+    # in token_backends` only caught a set that had lost litellm; a set of
+    # `{"litellm"}` — strata's branch losing its `target.token` mention in
+    # a refactor — passed it, and the warning then told the operator, at
+    # error level and in `/health`'s `config_warnings`, to `remove the key`
+    # from a WORKING strata entry sitting beside a card reading `up`. A
+    # wrong warning of that shape does no damage in the code (the token is
+    # retained); the damage happens when a human obeys it, which is the F7
+    # failure mode re-entering through the operator instead of the code.
+    # So anything below the floor means the derivation broke: say nothing.
+    # The cost is asymmetric — a suppressed warning loses one hint, a wrong
+    # one loses a working credential.
     token_backends = _token_backends()
-    derivation_ok = "litellm" in token_backends
+    derivation_ok = _TOKEN_BACKEND_FLOOR <= token_backends
     for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
             fail(f"llms[{i}] must be a mapping")

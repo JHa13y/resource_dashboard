@@ -1931,15 +1931,24 @@ def collect_strata_metrics(
     or non-JSON) keeps the <=15 s stale hold, mirroring the
     vLLM/LiteLLM collectors. Never raises.
 
-    Counter semantics: ``totals.reused`` ⊆ ``totals.prompt_tokens`` —
-    OBSERVED, not assumed: a live scrape showed the subset holding in
-    12/12 ring entries (``reused`` present 14 times, ``cache_n`` absent
-    entirely). That is evidence from one build on one date, not an
-    invariant. It is NOT borrowed from vLLM — whose cached nesting is an
-    unverified premise (see ``collect_vllm_metrics``) — so citing vLLM
-    here would dress a measurement in someone else's uncertainty. The
-    usage total is therefore ``prompt_total + gen_total`` (NOT + reused).
-    Restart resets the counters -> one 0.0 rate tick.
+    Counter semantics: TWO nesting claims, on two objects, each cited with
+    its own object's evidence. ``totals.reused`` ⊆ ``totals.prompt_tokens``
+    — OBSERVED on the ``totals`` object: a read-only scrape of
+    ``http://192.168.5.220:8081/metrics`` on 2026-11-29 reports
+    ``totals.prompt_tokens`` 53,794,067 against ``totals.reused``
+    49,101,324 (91.3% reuse). ``requests[].reused`` ⊆
+    ``requests[].prompt_tokens`` is a different object, OBSERVED separately
+    in 12/12 ring entries of that scrape (``reused`` present 14 times,
+    ``cache_n`` absent entirely). The objects are not interchangeable — the
+    ``totals`` pair drives ``prefix_cache_hit_pct``,
+    ``usage.prompt_cached_pct`` and the counter-delta fallback, the ring
+    pair is the primary prompt rate — so citing one for the other is a
+    citation for something else. Each is evidence from one build on one
+    date, not an invariant. Neither is borrowed from vLLM — whose cached
+    nesting is an unverified premise (see ``collect_vllm_metrics``) — so
+    citing vLLM here would dress a measurement in someone else's
+    uncertainty. The usage total is therefore ``prompt_total + gen_total``
+    (NOT + reused). Restart resets the counters -> one 0.0 rate tick.
 
     Latency lines come from the request ring buffer: requests whose
     ``time`` (epoch s) exceeds the previous scrape's watermark contribute
@@ -2219,8 +2228,11 @@ def collect_strata_metrics(
                 out["gen_tokens_per_s"] = decode
     req_watermark = max(seen_times) if seen_times else watermark
 
-    # --- Usage (derived; strata reused ⊆ prompt: OBSERVED in a live
-    #     scrape, 12/12 ring entries — one build, one date, not an
+    # --- Usage (derived; the `totals` nesting — totals.reused ⊆
+    #     totals.prompt_tokens — OBSERVED on that object: a 2026-11-29
+    #     scrape reports 49,101,324 reused of 53,794,067 prompt tokens.
+    #     The ring-level nesting is a separate observation on a different
+    #     object (12/12 entries). One build, one date; neither is an
     #     invariant) ---
     if gen_total is not None or prompt_total is not None:
         usage: dict[str, Any] = {}

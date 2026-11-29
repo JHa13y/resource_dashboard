@@ -7479,6 +7479,84 @@ def test_validate_llms_token_warning_suppressed_when_derivation_broke(
     assert [e["token"] for e in clean] == ["sk-1", "sk-2", "sk-3"]
 
 
+@pytest.mark.parametrize("derived", [frozenset({"litellm"}),
+                                     frozenset({"strata"})])
+def test_validate_llms_token_warning_suppressed_when_derivation_lost_one(
+        monkeypatch, caplog, derived):
+    """W26: the sanity gate is a SUPERSET test, so losing EITHER backend
+    means the derivation broke.
+
+    `derivation_ok = "litellm" in token_backends` only noticed a set that
+    had lost litellm. A derived set of `{"litellm"}` — strata's
+    `_collect_one` branch losing its `target.token` mention in a refactor —
+    passed it, and the operator then read, at `error` level and in
+    `/health`'s `config_warnings`:
+
+        llms[0].token ignored: backend 'strata' takes no Bearer token (only
+        litellm), so this target is scraped without credentials — remove the
+        key, or expect a 401 from an engine that requires one
+
+    …beside a strata card reading `up`. Nothing breaks in the code (the
+    token is retained); the harm arrives when a human obeys it and deletes a
+    working credential — F7 re-entering through the operator instead of the
+    code. **M2:** derive `{"litellm"}` → no warning may be emitted."""
+    import app as app_mod
+    from app import _validate_llms
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    monkeypatch.setattr(app_mod, "_token_backends", lambda: derived)
+
+    def fail(msg):
+        raise AssertionError(f"a warning must not be fatal: {msg}")
+
+    with caplog.at_level(logging.WARNING, logger="app"):
+        clean = _validate_llms(
+            [{"name": "s", "backend": "strata",
+              "url": "http://192.0.2.1:8080", "token": "sk-3"},
+             {"name": "v", "backend": "vllm",
+              "url": "http://192.0.2.1:8000", "token": "sk-1"}],
+            fail)
+
+    assert app_mod._LLM_CONFIG_WARNINGS == [], (
+        f"W26 (M2): a derived set of {sorted(derived)} must not warn about "
+        "an entry whose token works — the message tells the operator to "
+        "remove it")
+    assert not any("token ignored" in m for m in caplog.messages)
+    assert [e["token"] for e in clean] == ["sk-3", "sk-1"]
+
+
+def test_validate_llms_token_warning_fires_for_a_set_above_the_floor(
+        monkeypatch):
+    """W26: the gate is `floor ⊆ derived`, not equality. A backend that
+    gains a token must not silence the warning for the backends that still
+    ignore the key — otherwise the superset test would trade one blind spot
+    for another."""
+    import app as app_mod
+    from app import _validate_llms
+
+    monkeypatch.setattr(
+        app_mod, "_token_backends",
+        lambda: frozenset({"litellm", "strata", "vllm"}))
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+
+    def fail(msg):
+        raise AssertionError(msg)
+
+    _validate_llms(
+        [{"name": "v", "backend": "vllm",
+          "url": "http://192.0.2.1:8000", "token": "sk-1"},
+         {"name": "l", "backend": "llama",
+          "url": "http://192.0.2.1:8081", "token": "sk-2"}], fail)
+
+    warns = [w for w in app_mod._LLM_CONFIG_WARNINGS if "token ignored" in w]
+    assert len(warns) == 1, (
+        f"W26: only the backend outside the derived set warns; {warns}")
+    assert warns[0].startswith("llms[1].token ignored: backend 'llama'"), (
+        "W26: the warning is about the entry whose backend is outside the "
+        "derived set (the parenthesised list IS that set, so vllm belongs "
+        f"there); {warns[0]!r}")
+
+
 def test_token_backends_sourceless_deployment_degrades_to_no_warning(
         monkeypatch):
     """W25 (F7): a source-less deployment must not refuse to boot over a
@@ -7563,6 +7641,69 @@ def test_retained_token_on_an_ignoring_backend_never_reaches_the_wire(
             assert key.lower() != "authorization", (
                 f"W25 (F7): {url} sent an Authorization header")
             assert "sk-" not in str(value)
+
+
+def test_configured_token_never_reaches_payload_health_or_log(tmp_path,
+                                                              caplog):
+    """W26 (invariant): a sentinel token on EVERY backend must appear in
+    neither the served payload, nor `/health`, nor the log.
+
+    W25 stopped erasing `token`, so the field is now populated even for the
+    backends whose collectors ignore it, and the blast radius of an
+    accidental leak changed category: the same stray debug line that used to
+    print `None` for a vllm target now prints a credential. `LLMTarget` is a
+    `NamedTuple`, so `repr()` prints every field and `json.dumps()` of one is
+    a plain list — no `TypeError`, no signal. No route from config to an HTTP
+    response or a log line exists today (traced clean); this is the guard
+    that keeps it that way, and until now the only end-to-end check was on
+    outgoing `Authorization` headers.
+
+    **M3:** remove the `LLMTarget.__repr__` mask → FAIL (the repr
+    assertions). **M4:** put the token in the snapshot → FAIL (the payload
+    assertion)."""
+    import app as app_mod
+    from app import MetricsCollector, load_config, resolve_settings
+
+    sentinel = "sk-SENTINEL-4f9c1a7e"
+    lines = ["llms:"]
+    for i, backend in enumerate(app_mod._CONFIG_TARGET_BACKENDS):
+        lines += [f"  - name: {backend}",
+                  f"    backend: {backend}",
+                  f"    url: http://{backend}:8080",
+                  f"    token: {sentinel}"]
+        if i == 0:
+            lines.append("    primary: true")
+    p = tmp_path / "config.yaml"
+    p.write_text("\n".join(lines) + "\n")
+
+    with caplog.at_level(logging.DEBUG):
+        settings = resolve_settings(_ns(), load_config(str(p)))
+        collector = MetricsCollector(poll_interval=0.1,
+                                    llm_targets=settings["llm_targets"])
+        assert {t.token for t in collector.llm_targets} == {sentinel}, (
+            "W26: vacuous fixture — every backend must carry the sentinel")
+        # The mask is what makes an accidental `log.debug("%r", target)`
+        # inert; the field stays visible, the value does not.
+        for target in collector.llm_targets:
+            assert sentinel not in repr(target), (
+                f"W26 (M3): repr() of the {target.name} target prints the "
+                "token")
+            assert "token=" in repr(target), (
+                "W26: mask the value, not the field — the shape is "
+                "diagnostic")
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=lambda url, timeout=None: _http_response(b"{}")):
+            collector._llm_latest = [
+                collector._collect_one(t)
+                for t in collector._targets_snapshot()]
+        served = json.dumps(_collector_snapshot(collector))
+        health = json.dumps(collector.health())
+        logged = "\n".join(caplog.messages)
+
+    for where, blob in (("payload", served), ("/health", health),
+                        ("log", logged)):
+        assert sentinel not in blob, (
+            f"W26 (M4): the configured token reached the {where}")
 
 
 def test_llms_block_per_entry_token_reaches_wire_end_to_end(tmp_path):
@@ -10502,13 +10643,20 @@ def _doc_section(doc: str, heading: str) -> str:
 # that make one are NOT in the same evidentiary state. vLLM's
 # `cached ⊂ prompt_tokens_total` is a PREMISE — its `/metrics` answers
 # 401 here, so nothing in this repo has ever read one — while strata's
-# `reused ⊆ prompt_tokens` is OBSERVED (a live scrape, the subset holding
-# in 12 of 12 ring entries). Borrowing vLLM's phrasing for strata imported
+# nesting is OBSERVED. Borrowing vLLM's phrasing for strata imported
 # vLLM's uncertainty into the better-evidenced claim, and a doc reader
 # cannot tell the two apart without a marker. Two markers, because they
 # mean two different things: a rule we rely on unobserved, vs a
 # measurement one build made on one date.
-_DOC_NESTING_SYMBOL_RE = re.compile(r"([A-Za-z0-9_.`]+)\s*[\u2282\u2286]")
+#
+# W26: the operand class also takes `[]`, because strata's claim exists on
+# TWO objects — `totals.reused` ⊆ `totals.prompt_tokens` (the counters
+# behind `prefix_cache_hit_pct`, `usage.prompt_cached_pct` and the
+# counter-delta fallback) and `requests[].reused` ⊆
+# `requests[].prompt_tokens` (the ring behind the primary prompt rate) —
+# and the object is the whole point of the citation.
+_DOC_NESTING_SYMBOL_RE = re.compile(
+    r"([A-Za-z0-9_.\[\]`]+)\s*[\u2282\u2286]")
 # The same claim in prose, for a doc that drops the symbol. Only read in a
 # paragraph that also names one of the two operands, so `an upstream's own
 # systems array is never nested` (api.md) stays out of scope.
@@ -10519,6 +10667,17 @@ _DOC_EVIDENCE_MARKER = "observed"
 _DOC_VLLM_ANALOGY_RE = re.compile(
     r"(?:like|as in|same as|mirrors|inherited from)\s+`?vllm|vllm[- ]style",
     re.I)
+# W26: the object a symbol claim nests ON — the qualifier left of the
+# operand (`totals.reused`, `requests[].reused`). An evidence marker is
+# only evidence for the object the scrape read, so a qualified strata claim
+# must carry its marker in a sentence naming that object: the word
+# `observed` somewhere in the bullet proves nothing about WHICH pair was
+# observed, and the 12/12 ring count never read the `totals` pair.
+_DOC_NESTING_OBJECT_RE = re.compile(r"^([a-z][a-z0-9_]*)(?:\[\])?\.")
+# A sentence ends at a period followed by whitespace, so the dots INSIDE
+# `totals.prompt_tokens`, inside an engine URL and inside `91.3%` do not
+# cut an identifier in half.
+_DOC_SENTENCE_SPLIT_RE = re.compile(r"(?<=\.)\s+")
 
 
 # Where a claim's own statement ends: a blank line, or the next
@@ -10528,6 +10687,76 @@ _DOC_VLLM_ANALOGY_RE = re.compile(
 # markers (and its operands, which is how `systems array is never nested`
 # in api.md got classified as a strata claim).
 _DOC_BLOCK_BREAK_RE = re.compile(r"\n[ \t]*\n|(?<=\n)- ")
+
+# The whole nested pair (both operands and the symbol). Used to read an
+# evidence sentence WITHOUT the claim in it: both operands name the object,
+# so a claim that cites itself would always pass an object check.
+_DOC_NESTED_PAIR_RE = re.compile(
+    r"[A-Za-z0-9_.\[\]`]*\s*[\u2282\u2286]\s*[A-Za-z0-9_.\[\]`]+")
+
+
+def _doc_paragraph_span(doc: str, start: int, end: int) -> tuple[int, int]:
+    """(begin, stop) of the paragraph holding [start, end) — the span
+    `_doc_paragraph` returns, for callers that need to locate the claim
+    INSIDE that paragraph."""
+    begin = 0
+    for m in _DOC_BLOCK_BREAK_RE.finditer(doc):
+        if m.start() >= start:
+            break
+        begin = m.end()
+    stop = len(doc)
+    nxt = _DOC_BLOCK_BREAK_RE.search(doc, end)
+    if nxt:
+        stop = nxt.start()
+    return begin, stop
+
+
+def _doc_sentence_spans(text: str) -> list[tuple[int, int]]:
+    """(begin, end) of each sentence of *text* (see
+    `_DOC_SENTENCE_SPLIT_RE`)."""
+    spans: list[tuple[int, int]] = []
+    prev = 0
+    for m in _DOC_SENTENCE_SPLIT_RE.finditer(text):
+        spans.append((prev, m.start()))
+        prev = m.end()
+    spans.append((prev, len(text)))
+    return spans
+
+
+def _strata_evidence_offender(doc: str, operand: str,
+                              start: int, end: int) -> str | None:
+    """W26: why a strata symbol claim's evidence is not evidence for IT, or
+    None when it is.
+
+    The evidence is the first sentence at or after the claim that carries
+    the marker; the claim's own object (the qualifier left of the operand)
+    must be named in it, with the nested pair itself excluded. That is what
+    makes `totals.reused ⊆ totals.prompt_tokens … observed in 12 of 12 ring
+    entries` an offender: the sentence names `ring`, and the scrape that
+    counted ring entries never read the `totals` pair.
+    """
+    match = _DOC_NESTING_OBJECT_RE.match(operand)
+    if match is None:
+        return (f"{operand!r} names no object — the strata nesting exists on "
+                "`totals.*` AND on `requests[]`, different paths read them, "
+                "so a claim must say which pair it is about")
+    obj = match.group(1)
+    begin, stop = _doc_paragraph_span(doc, start, end)
+    para = doc[begin:stop].lower()
+    claim_start = start - begin
+    pair = _DOC_NESTED_PAIR_RE.search(doc, start, stop)
+    claim_stop = (pair.end() if pair else end) - begin
+    for s_begin, s_end in _doc_sentence_spans(para):
+        if s_end <= claim_start:
+            continue
+        sentence = para[s_begin:claim_start] + para[claim_stop:s_end]
+        if _DOC_EVIDENCE_MARKER in sentence:
+            return None if obj in sentence else (
+                f"the {operand!r} claim's evidence "
+                f"({sentence.strip()!r}) never names {obj!r} — it is "
+                "evidence for a different object")
+    return (f"no sentence at or after the {operand!r} claim carries the "
+            f"{_DOC_EVIDENCE_MARKER!r} marker")
 
 
 def _doc_paragraph(doc: str, start: int, end: int) -> str:
@@ -10539,15 +10768,7 @@ def _doc_paragraph(doc: str, start: int, end: int) -> str:
     neighbouring sentence (`on the premise that cached ⊂ …`, then
     `**That premise is unverified**`), so a clause scope would demand a
     marker per sentence instead of one per claim."""
-    begin = 0
-    for m in _DOC_BLOCK_BREAK_RE.finditer(doc):
-        if m.start() >= start:
-            break
-        begin = m.end()
-    stop = len(doc)
-    nxt = _DOC_BLOCK_BREAK_RE.search(doc, end)
-    if nxt:
-        stop = nxt.start()
+    begin, stop = _doc_paragraph_span(doc, start, end)
     return doc[begin:stop]
 
 
@@ -10570,26 +10791,40 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
     So: classify each claim by the operand on the left of the subset
     symbol (`reused` → strata, `cached` → vLLM), then require the strata
     claim to carry the evidence marker and the vLLM claim to carry the
-    premise marker, in the same paragraph. Deleting either marker fails
-    (M1). A strata claim may not substitute the analogy for the
-    observation."""
+    premise marker, in the same paragraph. Deleting either marker fails.
+
+    W26 adds the OBJECT. Strata's nesting was stated as one claim about
+    `totals.*` and cited to "12 of 12 ring entries" — but ring entries are
+    `requests[].reused ⊆ requests[].prompt_tokens`, a different pair, read
+    by a different path (the ring is the primary prompt rate; `totals.*`
+    drives `prefix_cache_hit_pct`, `usage.prompt_cached_pct` and the
+    counter-delta fallback) and, at the time, never read at all. The
+    `totals` pair has been scraped since (2026-11-29:
+    `totals.prompt_tokens` 53,794,067 against `totals.reused` 49,101,324),
+    so each claim now cites its own object's numbers. A symbol claim whose
+    operand names an object must therefore carry its marker in a sentence
+    that names that object, with the nested pair itself excluded — the word
+    `observed` alone is not evidence. **M1:** cite the ring evidence for the
+    `totals` claim → FAIL. A strata claim may not substitute the analogy for
+    the observation."""
     offenders = []
     seen = []
     for name in _TRACKED_DOCS:
         doc = _read_doc(name)
         assert doc.strip(), f"W25b: documentation/{name} is empty"
         prose = _doc_prose(doc)
-        claims = [(m.group(1).strip("`").lower(), m.start(), m.end())
+        claims = [(m.group(1).strip("`").lower(), m.start(), m.end(), True)
                   for m in _DOC_NESTING_SYMBOL_RE.finditer(prose)]
         # Prose-form claims, classified by whichever operand the paragraph
-        # names (no symbol to read the left operand off).
+        # names (no symbol to read the left operand off — so no object
+        # either, which is why the W26 object rule below is symbol-only).
         for m in _DOC_NESTING_WORDING_RE.finditer(prose):
             para = _doc_paragraph(doc, m.start(), m.end()).lower()
             operand = ("reused" if "reused" in para
                        else "cached" if "cached" in para else "")
             if operand:
-                claims.append((operand, m.start(), m.end()))
-        for operand, start, end in claims:
+                claims.append((operand, m.start(), m.end(), False))
+        for operand, start, end, is_symbol in claims:
             if "reused" in operand:
                 backend, marker = "strata", _DOC_EVIDENCE_MARKER
             elif "cached" in operand:
@@ -10611,15 +10846,23 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
                         f"{where} justifies the strata nesting by analogy "
                         f"to vLLM ({analogy.group(0)!r}) instead of by the "
                         "scrape that observed it")
+                if is_symbol:
+                    bad = _strata_evidence_offender(doc, operand, start, end)
+                    if bad:
+                        offenders.append(f"{where} {bad}")
     assert len({s.split()[-1] for s in seen}) == 2, (
         "W25b: this scan is vacuous unless the tracked docs carry BOTH a "
         f"vLLM and a strata nesting claim; found {seen}")
     assert not offenders, (
-        "W25b: a nesting claim must say what its evidence is. vLLM's "
+        "W25b/W26: a nesting claim must say what its evidence is, and the "
+        "evidence must belong to the object it is cited for. vLLM's "
         "cached ⊂ prompt_tokens_total is an unverified PREMISE (never "
-        "scraped; 401) and strata's reused ⊆ prompt_tokens is OBSERVED "
-        "(live scrape, 12/12 ring entries) — mark each claim with the "
-        f"matching word, and do not justify strata by vLLM; found "
+        "scraped; 401). Strata's nesting is OBSERVED, on two objects with "
+        "two separate scrapes: `totals.reused ⊆ totals.prompt_tokens "
+        "`(2026-11-29: 49,101,324 of 53,794,067) and `requests[].reused ⊆ "
+        "requests[].prompt_tokens` (12/12 ring entries) — mark each claim "
+        "with the matching word, name its object next to that evidence, and "
+        f"do not justify strata by vLLM; found "
         f"{list(dict.fromkeys(offenders))}")
 
 
@@ -12925,6 +13168,93 @@ def test_w25_per_key_disclosure_covers_every_summed_key():
         "W25 (F3): the key-missing wording must not reuse the status "
         "wording — the engine IS reporting")
 
+
+def test_w26_value_title_composes_the_mandated_disclosure():
+    """W26 (STRUCTURAL): the per-key note must be APPENDED to the
+    DECISIONS-mandated container disclosure, as ONE title on the value
+    element — not set beside it.
+
+    Native `title` resolution shows the INNERMOST titled ancestor and never
+    merges. So from W25 until here, once `contributors.prompt > 0 &&
+    silent.prompt.length > 0`, hovering the **number** — the element an
+    operator actually looks at — showed only `partial Prompt tokens/s
+    total — …`, and the mandated mixed-definition sentence (and Active's
+    "a point-in-time count, not a rate", which fires permanently on any
+    litellm fleet) was reachable only by aiming at the label text or the
+    padding.
+
+    `templates/index.html` is never executed by CI, so a grep proving *a*
+    title is set proves nothing. The pins are: ONE assignment to the value
+    element's title, and it composes both halves; the disclosure half is
+    READ off the `.gauge` container rather than restated (a second copy is a
+    second source of truth, and the one in the JS would be the one that
+    drifts); the disclosure leads. **M5:** set the value title independently
+    of the container string → FAIL."""
+    html = _read_index_html()
+    m = re.search(r"function renderLlmSummary\(sys, entries\) \{(.*?)\n\}",
+                  html, re.S)
+    assert m, "renderLlmSummary not found"
+    body = _js_code(m.group(1))
+    loop = _js_block(body, "for (const [key, label] of summaryTiles)")
+
+    # (a) exactly one assignment to the value element's title.
+    assigns = re.findall(r"tile\.title\s*=\s*([^;]+);", loop)
+    assert len(assigns) == 1, (
+        f"W26: the two disclosures must be ONE composed title, found "
+        f"{len(assigns)} assignment(s) to the value element's title")
+    rhs = assigns[0]
+    assert "tile.removeAttribute('title')" in loop, (
+        "W26: a tile with no per-key gap must keep no stale title")
+
+    # (b) data flow, not spelling: where each half of the composed title
+    #     comes from.
+    consts = dict(re.findall(r"const (\w+) = ([^;]*);", loop, re.S))
+
+    def _reads_gauge_title(value: str) -> bool:
+        """A const value that reads the title attribute off the `.gauge`,
+        directly or through one intermediate const."""
+        if "getAttribute('title')" not in value:
+            return False
+        return ("closest('.gauge')" in value
+                or any("closest('.gauge')" in consts.get(ref, "")
+                       for ref in re.findall(r"\b\w+\b", value)))
+
+    disclosure = [n for n, v in consts.items() if _reads_gauge_title(v)]
+    assert disclosure, (
+        "W26 (M5): the value title must be built from the string the "
+        "container already carries — read it off the .gauge element instead "
+        "of restating the mandated disclosure here")
+    assert disclosure[0] in rhs, (
+        f"W26 (M5): the title assignment {rhs.strip()!r} drops the container "
+        f"disclosure ({disclosure[0]}) — the note must be APPENDED to it, "
+        "not replace it")
+    # The per-key note, as a named const or inlined into the assignment.
+    named = [n for n, v in consts.items()
+             if "partialKeyTitle(" in v and n in rhs]
+    note_ref = named[0] if named else "partialKeyTitle("
+    assert note_ref in rhs, (
+        "W26: the per-key note must still be part of the value title")
+    # Mandated disclosure FIRST, note appended: the disclosure is the half
+    # DECISIONS requires, and a truncated tooltip must lose the note.
+    assert rhs.index(disclosure[0]) < rhs.index(note_ref), (
+        "W26: the mandated disclosure must lead the composed title")
+
+    # (c) the JS does not carry its own copy of the disclosure.
+    s_open = html.index('<div class="card" id="llm-summary"')
+    s_block = html[s_open:_div_close_after(html, s_open)]
+    for value_id, phrase in (("llm-summary-prompt", "differ"),
+                             ("llm-summary-active", "not a rate")):
+        gauge = _gauge_block_containing(s_block, f'id="{value_id}"')
+        title = re.search(r'title="([^"]*)"', gauge[:gauge.index(">") + 1])
+        assert title and phrase in title.group(1).lower(), (
+            f"W26: the {value_id} container must still carry the mandated "
+            f"disclosure ({phrase!r}) that the value title composes")
+        head = " ".join(title.group(1).split()[:6])
+        assert head not in body, (
+            f"W26: {value_id}'s disclosure is restated in "
+            "renderLlmSummary — two copies of a mandated sentence drift; "
+            "read the container's")
+
 def test_w10_strip_cells_partial_tooltip():
     """W10 (STRUCTURAL): both the Active and the Gen tok/s strip
     cells must have a code path that sets the partial-total
@@ -13480,6 +13810,21 @@ def _js_code(text: str) -> str:
     """
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     return re.sub(r"(?m)//.*$", "", text)
+
+
+def _js_block(text: str, opener: str) -> str:
+    """The ``{…}`` body that follows *opener*, brace-matched.
+
+    Slice, not count: relocating a statement inside the block, or adding a
+    nested block, must not move the pin onto different code. Template
+    literals are balanced (``${…}``), so they need no special case."""
+    start = text.index("{", text.index(opener))
+    depth = 0
+    for m in re.finditer(r"[{}]", text[start:]):
+        depth += 1 if m.group(0) == "{" else -1
+        if depth == 0:
+            return text[start + 1:start + m.start()]
+    raise AssertionError(f"unbalanced braces after {opener!r}")
 
 
 def _update_system_entry_body() -> str:

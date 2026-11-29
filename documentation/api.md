@@ -127,7 +127,11 @@ Notes:
   contribute; M do not: <names>` tooltip (W25 item 4 — W24 had folded both
   reasons into the one header suffix, which made a prompt-specific count
   read as a claim about all five totals and called an `up` engine "not
-  reporting").
+  reporting"). Since W26 that value tooltip is the container's mandated
+  disclosure **with** this note appended, in one string: native `title`
+  resolution shows the innermost titled ancestor and does not merge, so a
+  second tooltip on the value element used to hide the disclosure it is
+  required to keep.
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
   `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —

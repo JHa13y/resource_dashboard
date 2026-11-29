@@ -2189,17 +2189,16 @@ function renderLlmSummary(sys, entries) {
   /* Per-key disclosure (W25 F3): the identical false-total hazard that
      W24 closed for Prompt was still live for the other four summed keys —
      a key some live engine never reports is a partial sum with no badge
-     and no suffix. Every summed tile gets its own, scoped to that tile;
-     the tooltip sits on the VALUE element so the Prompt gauge's
-     mixed-definition tooltip on the container survives. A key nobody
-     contributes already reads `–` (honest unknown), so it gets no tooltip —
-     which is also how a system whose engines report nothing for that key
-     looks. (The claim this week retires: a PEER system "always" looked
-     zero-contributor because "the fleet projection carries no prompt
-     rate". False — `_PEER_PROJECTION_KEYS` includes `llms` and forwards it
-     whole, so a peer's entries do carry it. The projection that lacks the
-     prompt rate is the LOCAL system's `systems[].metrics.llms[]`, which
-     this function never sees: it reads the top-level payload.) */
+     and no suffix. Every summed tile gets its own, scoped to that tile.
+     A key nobody contributes already reads `–` (honest unknown), so it
+     gets no tooltip — which is also how a system whose engines report
+     nothing for that key looks. (The claim this week retires: a PEER
+     system "always" looked zero-contributor because "the fleet
+     projection carries no prompt rate". False — `_PEER_PROJECTION_KEYS`
+     includes `llms` and forwards it whole, so a peer's entries do carry
+     it. The projection that lacks the prompt rate is the LOCAL system's
+     `systems[].metrics.llms[]`, which this function never sees: it reads
+     the top-level payload.) */
   const summaryTiles = [
     ['gen', 'Gen tokens/s'],
     ['prompt', 'Prompt tokens/s'],
@@ -2210,9 +2209,21 @@ function renderLlmSummary(sys, entries) {
   for (const [key, label] of summaryTiles) {
     const tile = document.getElementById('llm-summary-' + key);
     if (!tile) continue;
+    /* W26: native `title` resolution shows the INNERMOST titled ancestor
+       and never merges, so the W25 note set on this value element SHADOWED
+       the DECISIONS-mandated disclosure carried by the .gauge container —
+       the mixed-definition sentence for Prompt, the "point-in-time count,
+       not a rate" sentence for Active — reachable only by aiming at the
+       label text or the padding. Compose ONE title here, on the element
+       under the cursor: mandated disclosure first, per-key note appended.
+       The disclosure is READ off the container, never restated, so the
+       markup stays its only source of truth. */
+    const gauge = tile.closest('.gauge');
+    const disclosure = gauge ? (gauge.getAttribute('title') || '') : '';
     if (totals.contributors[key] > 0 && totals.silent[key].length > 0) {
-      tile.title = partialKeyTitle(label, totals.contributors[key],
+      const note = partialKeyTitle(label, totals.contributors[key],
                                    totals.contributing, totals.silent[key]);
+      tile.title = disclosure ? `${disclosure} ${note}` : note;
     } else {
       tile.removeAttribute('title');
     }
