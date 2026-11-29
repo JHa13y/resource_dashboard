@@ -53,7 +53,7 @@ A counter decrease (engine restart) means "this window restarted", and
 fabricated `0` is worse than `–` because the UI counts any non-null value
 as a *contributor* to a fleet total — so the reset tick suppressed the
 partial-total disclosure on the one tick the sum is genuinely partial.
-**The remaining exception is strata** (`collectors/llm.py:2071`), which
+**The remaining exception is strata** (`collectors/llm.py:2093-2094`), which
 still sets `0.0` on a decrease without consulting `reused`. **Why:** this
 qualifies the rule above from the client's point of view, and it was
 recorded only in a working note `.gitignore` excludes; anything that
@@ -104,16 +104,30 @@ correct.
   llama's *live* slot rate honest: `n_prompt_tokens_processed` is already
   the uncached counter (`:679-691`), so that path needs no operand at all.
 - **strata's request ring counts a missing per-entry `reused` as
-  ZERO**, which overstates fresh tokens. Verified against the tracked
-  scrape (`documentation/evidence/strata_totals_20261129.json`,
-  2026-11-29): every `$.requests[].` entry carries `reused` — 12 of 12,
-  smallest 67,025, none of them zero. Absence inside a ring entry is a
-  different situation from absence across a cross-scrape delta. That
-  makes strata the odd one out — vLLM's fallback and ring now agree.
-  The policy is about `reused` being ABSENT, so it never depended on a
-  zero entry existing; an earlier revision of this bullet asserted that the
-  scrape showed one, and the tracked artifact has none. W27 removed that
-  assertion.
+  ZERO**, which overstates fresh tokens. That makes strata the odd one
+  out — vLLM's fallback and ring now agree. **The argument for it:**
+  inside one ring entry `prompt_tokens` is present and authoritative —
+  the entry IS one completed request — so an entry with no `reused`
+  reads as "this request reused nothing", and zero is the value that
+  sentence means. Dropping such a sample instead would silently shrink
+  the Σ fresh / Σ `prompt_ms` window: the tile would still read "(last 5
+  reqs)" while averaging four, and nothing on screen separates "no reuse
+  reported" from "fewer completions". The same choice across a
+  cross-scrape delta would be a different claim — there an absent
+  `totals.reused` means the build exports no such counter, so the
+  uncached delta is unknown and the fallback emits `–`. **What the
+  artifact supports:** the tracked scrape
+  (`documentation/evidence/strata_totals_20261129.json`, 2026-11-29)
+  shows every `$.requests[].` entry carrying `reused` — 12 of 12,
+  smallest 67,025, none of them zero — so the zero-on-absent branch has
+  never fired on the only scrape this repository holds. That counts how
+  OFTEN the branch runs; it says nothing about whether the policy is
+  right, and it is not verification of it. The entry-shape reading above
+  is the support, and no scrape of this build can test it, because no
+  entry here lacks `reused`. An earlier revision of this bullet offered
+  the frequency count as verification of the policy and cited a zero
+  entry the artifact does not contain; W27 removed the citation, W28
+  separates the two claims.
 - **llama's per-request ring SKIPS THE SAMPLE** when
   `n_prompt_tokens_processed` is 0: a fully-cached request did no
   prefill work, so there is no rate to record. That gate is on the

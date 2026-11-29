@@ -178,7 +178,7 @@ class LLMTarget(NamedTuple):
         and shape are diagnostic), the value does not.
 
         W27: the mask tests TRUTHINESS, the way every collector tests it
-        (``collectors/llm.py:1972``: ``{Authorization: …} if token else
+        (``collectors/llm.py:1976``: ``{Authorization: …} if token else
         {}``), because ``_validate_llms`` accepts ``token: ""``. The old
         ``value is not None`` rendered an empty credential as ``<set>``, so
         an operator debugging a 401 read a configured credential in the

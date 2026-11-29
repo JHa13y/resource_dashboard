@@ -156,12 +156,13 @@ Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
 - Per-slot context bars from `live.slots` (idle slots show the KV prefix they hold),
   free/total batch slots, spec-decode (MTP) accept rate from `totals.drafts_*`.
 - KV prefix reuse %. Two nesting claims, on two objects, each cited with **its own** object's
-  evidence: `$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** on the `totals` object,
-  unlike the ring pair — the tracked read-only scrape of `http://192.168.5.220:8081/metrics`,
+  evidence: `$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** on the `totals` object —
+  a different object, read by a different path, from the ring pair below — and the tracked
+  read-only scrape of `http://192.168.5.220:8081/metrics`,
   `documentation/evidence/strata_totals_20261129.json` (2026-11-29), reports
   `$.totals.prompt_tokens` 53,794,067 against `$.totals.reused` 49,101,324, i.e. 91.3% reuse, so
   the subset holds there. The ring-level nesting `$.requests[].reused` ⊆
-  `$.requests[].prompt_tokens` is a different object and was **observed** separately in the
+  `$.requests[].prompt_tokens` is the ring object, and it was **observed** separately in the
   `requests` ring of the 2026-11-29 scrape: every `$.requests[].reused` (**12 of 12** entries,
   smallest 67,025, none of them zero) sits under its `prompt_tokens`, and `cache_n` is absent
   entirely. The objects are not interchangeable because the paths are not: the `totals` pair

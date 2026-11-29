@@ -3055,8 +3055,10 @@ def test_collect_vllm_counter_reset_rebaselines():
 
 
 def test_collect_vllm_ring_drained_by_a_stale_gap_on_a_no_cached_build():
-    """W25 (F1) — the reproduction shipped as a real test (was
-    ``docs/evidence/f1_ring_ghost_repro.py``, which fails on W24).
+    """W25 (F1) — the reproduction shipped as a real test. (It grew out of
+    a throwaway script that lived in the gitignored scratch directory and
+    fails on W24; that script is not in the repository, so the case lives
+    here and nowhere else.)
 
     W24's chain was "no cached operand ⇒ no sample ⇒ ring empties ⇒ rate
     omitted", and the middle step is false: the ring's only drain sat behind
@@ -6778,9 +6780,12 @@ def test_collect_strata_prompt_rate_fallback_omitted_without_reused(
 
     Deliberately asymmetric with the PRIMARY path, which does
     `_strata_num(r.get("reused")) or 0.0` and so treats a missing per-entry
-    `reused` as zero: that path is verified against the live .220 scrape where
-    every ring entry carries `reused`. The asymmetry is recorded in
-    docs/BACKLOG.md so nobody unifies one side into the other."""
+    `reused` as zero: inside one ring entry `prompt_tokens` is present and
+    authoritative, so an absent `reused` reads as "no reuse for this
+    request", while an absent `totals.reused` means the build exports no
+    such counter at all. The asymmetry is recorded in
+    `documentation/DECISIONS.md` ("One cached operand, four missing-value
+    policies") so nobody unifies one side into the other."""
     from collectors.llm import collect_strata_metrics
 
     clock = _FakeClock()
@@ -7714,7 +7719,7 @@ def test_repr_distinguishes_an_empty_token_from_a_set_one(reset_strata_state):
     """W27 item 4 (M5): ``token: ""`` must not render as ``<set>``.
 
     ``__repr__`` masked on ``value is not None``, but every collector gates
-    on TRUTHINESS (``collectors/llm.py:1972``:
+    on TRUTHINESS (``collectors/llm.py:1976``:
     ``{"Authorization": …} if token else {}``) and ``_validate_llms``
     accepts an empty string (it only rejects a non-string). So an operator
     debugging a 401 read ``token=<set>`` in a debug line, concluded the
@@ -8329,11 +8334,13 @@ def test_strata_empty_slot_list_not_silently_dropped(reset_strata_state):
 # Saber — inference-engine Prometheus collector (S1)
 # ---------------------------------------------------------------------------
 
-# A verbatim-value slice of docs/probe_saber_metrics.txt: every family
+# A verbatim-value slice of a live saber `/metrics` probe: every family
 # the collector reads, plus the # TYPE-less sched_prefill_alone_us_total
 # pair (probe lines 457-458) and the underscore-named
 # saber_fn126_downscaled_total (probe line 64). Values are copied from
-# the probe, not recomputed.
+# the probe, not recomputed. The probe file itself sits in the gitignored
+# scratch directory and is NOT in the repository — these line numbers are
+# the reader's only handle on it.
 SABER_METRICS_SAMPLE = (
     '# HELP saber:num_requests_running Number of requests in model execution batches.\n'
     '# TYPE saber:num_requests_running gauge\n'
@@ -10027,9 +10034,10 @@ def test_config_llm_backend_saber_accepted_and_invalid_lists_saber(
 # templates/index.html, slice out the relevant regions, and assert the
 # required shapes. These are STRUCTURAL, not behavioral — they check
 # that the code is shaped so the bug cannot occur, not that it runs
-# correctly in a browser. (A throwaway local node check in
-# docs/evidence/ additionally evaluates the badge fallback and gauge
-# branch selection behaviorally; it is not part of CI.)
+# correctly in a browser. (A throwaway local node check — kept in the
+# gitignored scratch directory, not in the repository — additionally
+# evaluates the badge fallback and gauge branch selection behaviorally; it
+# is not part of CI.)
 # ---------------------------------------------------------------------------
 
 def _read_index_html() -> str:
@@ -10751,10 +10759,13 @@ _DOC_NESTING_OBJECT_RE = re.compile(r"^\$?\.?([a-z][a-z0-9_]*)(?:\[\])?\.")
 #
 # W27 also drops the vocabulary ban (the other object's WORDS). It reddened
 # the comparative sentence the rule most needs — "observed on the `totals`
-# object, unlike the ring pair" — and `ring` is a bare substring, so
-# `during`, `preferring`, `clustering` and `buffering` tripped it as well.
-# The other object's PATH TOKEN carries the same discriminating power with
-# no prose collateral.
+# object, a different object from the ring pair" — and `ring` is a bare
+# substring, so `during`, `preferring`, `clustering` and `buffering` tripped
+# it as well. The other object's PATH TOKEN carries the same discriminating
+# power with no prose collateral. W28 corrects the example: W27 shipped it
+# as "unlike the ring pair", which is false — the ring pair was observed too
+# — and a rule whose protected sentence misdescribes the evidence protects
+# the wrong thing.
 _EVIDENCE_RELPATH = "documentation/evidence/strata_totals_20261129.json"
 # Provenance, not measurement: the artifact's filename, the scrape date and
 # the scraped host. Excluded from the numeric check because they say WHERE
@@ -10770,7 +10781,7 @@ _EVIDENCE_CITE_RE = re.compile(
 # A sentence that claims a `reused` measurement was verified/observed
 # without naming its scrape is an unverifiable citation.
 _DOC_VERIFICATION_WORD_RE = re.compile(r"verified|observed", re.I)
-# A number written in prose. The lookbehind keeps `W20b`, `:2108` and the
+# A number written in prose. The lookbehind keeps `W20b`, `:2179` and the
 # digits inside identifiers out of the check — those are references, not
 # measurements.
 _EVIDENCE_NUMBER_RE = re.compile(r"(?<![\w.:])\d[\d,]*(?:\.\d+)?")
@@ -10986,8 +10997,10 @@ def _strata_evidence_offender(doc: str, operand: str, start: int, end: int,
     None when it is.
 
     The evidence is the first sentence at or after the claim that carries
-    the marker, with the nested pair itself excluded — both operands name
-    the object, so a claim that cites itself would always pass.
+    the marker. W28: that sentence alone is the unit under test. When the
+    claim sits inside it, the nested pair itself is excluded — both
+    operands name the object, so a claim that cites itself would always
+    pass; when the marker sentence is a LATER one, it is checked whole.
 
     W26b pinned the object's measured values. W27 keys the whole check on
     JSON PATHS read from the tracked artifact, for two reasons:
@@ -11002,7 +11015,7 @@ def _strata_evidence_offender(doc: str, operand: str, start: int, end: int,
         forbids nothing else:
 
             `$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** on
-            the `totals` object, unlike the ring pair — …
+            the `totals` object, a different object from the ring pair — …
 
     So the sentence must carry this object's path token and its measured
     values, must not carry the other object's path token, and may state no
@@ -11019,7 +11032,10 @@ def _strata_evidence_offender(doc: str, operand: str, start: int, end: int,
     One constraint to keep in mind when writing prose: the evidence is the
     FIRST marker-bearing sentence at or after the claim, so an earlier
     sentence in the same bullet that happens to use the word `observed` is
-    the sentence that gets checked.
+    the sentence that gets checked — and, since W28, ONLY that sentence, so
+    what an earlier sentence in the bullet cites neither rescues it nor
+    condemns it (see
+    test_doc_object_rule_checks_the_marker_sentence_not_the_span).
     """
     match = _DOC_NESTING_OBJECT_RE.match(operand)
     if match is None:
@@ -11040,7 +11056,17 @@ def _strata_evidence_offender(doc: str, operand: str, start: int, end: int,
     for s_begin, s_end in _doc_sentence_spans(para):
         if s_end <= claim_start:
             continue
-        sentence = para[s_begin:claim_start] + para[claim_stop:s_end]
+        # W28: check the marker SENTENCE. The old expression spliced
+        # `claim_stop:s_end` for later sentences as well, which made the
+        # checked unit "claim → first marker-bearing sentence". A `totals`
+        # claim then passed on `$.totals.` and the totals values supplied by
+        # an EARLIER sentence while the marker sentence cited the ring (the
+        # under-blocking half), and a correct comparative sentence reddened
+        # on the other object's path token wherever it fell between claim
+        # and marker (the over-blocking half). Both operands live inside the
+        # pair, so excision is only needed when the claim is IN the sentence.
+        sentence = (para[s_begin:claim_start] + para[claim_stop:s_end]
+                    if s_begin < claim_stop else para[s_begin:s_end])
         if _DOC_EVIDENCE_MARKER not in sentence:
             continue
         if pin["path"] not in sentence:
@@ -11134,9 +11160,11 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
     measurement" could not tell the `totals` pair from the
     `conversation_cache` pair. And the vocabulary ban is GONE — it reddened
     the comparative sentence the rule most needs ("observed on the `totals`
-    object, unlike the ring pair") and, being a bare substring, `during`,
-    `preferring`, `clustering` and `buffering` with it. The other object's
-    PATH TOKEN replaces it.
+    object, a different object from the ring pair") and, being a bare
+    substring, `during`, `preferring`, `clustering` and `buffering` with it.
+    The other object's PATH TOKEN replaces it. W28 fixed the wording of that
+    sentence: "unlike the ring pair" denied an observation the very next
+    sentence reports, and both objects are observed.
 
     **M1:** restore the `(one of them reused: 0)` parenthetical → FAIL
     (test_strata_scrape_claims_name_their_scrape_and_state_supported_numbers).
@@ -11144,7 +11172,8 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
     cite the ring measurement for the `totals` claim → FAIL (no
     `$.totals.` path token, no `$.totals.` values, and the ring's path token
     is present). **M4:** write the comparative sentence — "… on the
-    `totals` object, unlike the ring pair …" → PASS, in the docs and in
+    `totals` object, a different object from the ring pair …" → PASS, in the
+    docs and in
     test_doc_object_rule_allows_the_comparative_sentence.
 
     The limit that no amount of regex fixes: polarity. "is **observed** not
@@ -11301,7 +11330,7 @@ def test_strata_scrape_claims_name_their_scrape_and_state_supported_numbers():
 
     Provenance (the artifact's filename, the date, the host:port) is
     stripped before the number scan: those say where the figures came from,
-    not what the counters said. `W20b` and `:2108` are excluded by the
+    not what the counters said. `W20b` and `:2179` are excluded by the
     number pattern — references, not measurements.
 
     What it cannot do: it cannot tell a supported number from a supported
@@ -11327,18 +11356,25 @@ def test_strata_scrape_claims_name_their_scrape_and_state_supported_numbers():
 
 
 def test_doc_object_rule_allows_the_comparative_sentence():
-    """W27 (rule self-check): the object rule must accept the comparative
-    sentence W26b's vocabulary ban reddened, and still reject the citation
-    for the wrong object.
+    """W27 (rule self-check), reworded by W28: the object rule must accept
+    the comparative sentence W26b's vocabulary ban reddened, and still
+    reject the citation for the wrong object.
 
     The docs scan proves the shipped prose passes; it cannot prove the RULE
     is capable of allowing a comparative sentence, which is what M4 is
     about. So the rule is exercised directly here on sentences built from
     the artifact's own values:
 
-      * **M4 (PASS):** "… is **observed** on the `totals` object, unlike the
-        ring pair …" — the word `ring` is not evidence of anything, and a
-        rule that reddens it reddens `during`, `preferring`, `clustering`.
+      * **M4 (PASS):** every phrasing below. The word `ring` is not evidence
+        of anything, and a rule that reddens it reddens `during` and
+        `buffering` with it. Several phrasings — including one with no
+        comparative clause at all — because a fixture that passes on exactly
+        one sentence is a wording pin (W20a), and the single sentence this
+        test used to pin was FALSE: "unlike the ring pair" denied an
+        observation the very next sentence makes. What the rule permits is a
+        CLASS — a claim naming its object, citing that object's path token
+        and values, keeping the other object's path token out — not a
+        sentence.
       * **M3 (FAIL):** the same claim citing the ring measurement —
         `$.requests[].` path token present, `$.totals.` values missing.
       * **M1 (FAIL):** the same claim carrying `(one of them reused: 0)`.
@@ -11346,32 +11382,192 @@ def test_doc_object_rule_allows_the_comparative_sentence():
     measurements = _strata_measurements()
     pin = measurements["totals"]
     prompt, reused = pin["values"]
-    claim = ("`$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** "
-             "on the `totals` object, unlike the ring pair — the tracked "
-             f"scrape {_EVIDENCE_RELPATH} (2026-11-29) reports "
-             f"`$.totals.prompt_tokens` {prompt} against "
-             f"`$.totals.reused` {reused}.")
+    citation = (f"the tracked scrape {_EVIDENCE_RELPATH} (2026-11-29) "
+                f"reports `$.totals.prompt_tokens` {prompt} against "
+                f"`$.totals.reused` {reused}")
+    head = "`$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** "
+    # Each of these is TRUE, and that is the point W28 missed the first
+    # time: BOTH objects were observed in the same scrape. The distinction
+    # a comparative sentence may draw is which object and which path reads
+    # it, never which was observed.
+    phrasings = [
+        head + f"on the `totals` object — {citation}.",
+        head + "on the `totals` object, a different object read by a "
+               f"different path from the ring pair below — and {citation}.",
+        head + "on the `totals` object, which the counter-delta and "
+               "percentage paths read; the ring pair is the same shape on "
+               f"the other object, and {citation}.",
+        head + "on the `totals` object — the pair the percentage tiles are "
+               "computed from during any scrape, not the per-request ring "
+               f"buffer — and {citation}.",
+    ]
 
-    def offender(sentence: str) -> str | None:
-        m = _DOC_NESTING_SYMBOL_RE.search(sentence)
+    def offender(text: str) -> str | None:
+        m = _DOC_NESTING_SYMBOL_RE.search(text)
         assert m, "the fixture lost its subset symbol"
-        return _strata_evidence_offender(sentence,
+        return _strata_evidence_offender(text,
                                         m.group(1).strip("`").lower(),
                                         m.start(), m.end(), measurements)
 
-    assert offender(claim) is None, (
-        f"W27 (M4): the rule reddens the comparative sentence — {offender(claim)}")
-    ring_cited = claim.replace(
+    for text in phrasings:
+        assert offender(text) is None, (
+            f"W27/W28 (M4): the rule reddens a sentence that names its "
+            f"object and cites that object's own values — {offender(text)}")
+    plain = phrasings[0]
+    ring_cited = plain.replace(
         f"`$.totals.prompt_tokens` {prompt} against "
         f"`$.totals.reused` {reused}",
         "12 of 12 `$.requests[].` entries")
     assert offender(ring_cited), (
         "W27 (M3): citing the ring measurement for the `totals` claim "
         "passes — the rule cannot tell the objects apart")
-    zero = claim[:-1] + " (one of them reused: 0)."
+    zero = plain[:-1] + " (one of them reused: 0)."
     assert _scrape_claim_offenders(zero, "fixture", pin["numbers"]), (
         "W27 (M1): a `reused: 0` claim the artifact does not support passes "
         "a sentence that cites the scrape")
+
+
+def test_doc_object_rule_checks_the_marker_sentence_not_the_span():
+    """W28 item 3 (rule self-check): the unit the object rule checks is the
+    marker SENTENCE, not the run of text from the claim to that sentence.
+
+    W26/W27 built the checked string as
+    `para[s_begin:claim_start] + para[claim_stop:s_end]`. For the claim's
+    own sentence that excises the nested pair, which is right — both operands
+    name the object. For a LATER sentence `s_begin > claim_stop`, so the
+    first slice is empty and the second runs from just after the pair IN THE
+    CLAIM'S OWN SENTENCE to the end of sentence k: the checked unit was
+    "claim → first marker-bearing sentence". Two consequences, and a
+    single-sentence fixture cannot see either one:
+
+      * under-blocking — a `totals` claim passed when an earlier sentence in
+        the bullet supplied `$.totals.` and the totals values while the
+        marker sentence cited the ring. That is the W26b defect
+        (a citation whose shape is right and whose content belongs to the
+        other object) re-expressed at sentence scope;
+      * over-blocking — the other-object ban fired across that whole span,
+        so a correct comparative sentence reddened wherever the other
+        object's path token fell between claim and marker: the prose
+        collateral W27 removed the vocabulary ban to escape, relocated.
+
+    **W28 M4 (must FAIL):** the bullet whose marker sentence cites the ring
+    while `$.totals.` and both totals values sit in an earlier sentence.
+    The mirror case (must PASS): a claim that names `$.requests[].` in a
+    comparative clause and whose marker sentence is correct for `totals`.
+    Both are red on the span version and green on the sentence version, so
+    the pair pins the behaviour instead of assuming it.
+    """
+    measurements = _strata_measurements()
+    prompt, reused = measurements["totals"]["values"]
+
+    def offender(bullet: str) -> str | None:
+        m = _DOC_NESTING_SYMBOL_RE.search(bullet)
+        assert m, "the fixture lost its subset symbol"
+        return _strata_evidence_offender(bullet,
+                                        m.group(1).strip("`").lower(),
+                                        m.start(), m.end(), measurements)
+
+    # Sentence 1 states the claim and carries no marker, sentence 2 is
+    # padding that happens to hold the `totals` path and values, sentence 3
+    # is the marker sentence — and it cites the RING, by its values.
+    ring_in_the_marker_sentence = (
+        "`$.totals.reused` ⊆ `$.totals.prompt_tokens` drives the hit-rate "
+        "tile. "
+        "The `totals` object is the one the scrape reads: "
+        f"`$.totals.prompt_tokens` {prompt} against "
+        f"`$.totals.reused` {reused}. "
+        "It was **observed** there, in the 12 of 12 ring entries whose "
+        "smallest is 67,025.")
+    assert offender(ring_in_the_marker_sentence), (
+        "W28 (M4): a `totals` claim passed on `$.totals.` and the totals "
+        "values supplied by an EARLIER sentence while its marker sentence "
+        "cited the ring — the rule is still checking the span from claim to "
+        "marker, not the marker sentence")
+
+    # The mirror: the other object's path token between the claim and the
+    # marker must not condemn a marker sentence that is correct on its own.
+    other_path_between_claim_and_marker = (
+        "`$.totals.reused` ⊆ `$.totals.prompt_tokens` is the pair the "
+        "counter paths read, not the `$.requests[].` ring. "
+        "It is **observed** on the `totals` object: the tracked scrape "
+        f"reports `$.totals.prompt_tokens` {prompt} against "
+        f"`$.totals.reused` {reused}.")
+    assert offender(other_path_between_claim_and_marker) is None, (
+        "W28: a correct `totals` marker sentence reddened on the other "
+        f"object's path token in an earlier sentence — "
+        f"{offender(other_path_between_claim_and_marker)}")
+
+
+# A citation to a path INSIDE a gitignored directory. `docs/` is agent/dev
+# scratch (see .gitignore); `documentation/` is the tracked home. A tracked
+# file that points into the scratch directory hands the reader a trail that
+# ends somewhere a fresh clone does not have — and W27 shipped exactly that:
+# it deleted a false claim from the tracked copy, then added a comment
+# sending the reader to the surviving one, which made the deletion cosmetic.
+# Two shapes are NOT citations and must stay legal:
+#   * a bare `docs/` naming the directory in order to say it is ignored
+#     (.gitignore itself, the README's ignored-paths list, the W27 note in
+#     this file);
+#   * a URL path segment (`docs.litellm.ai/docs/proxy/prometheus`).
+_GITIGNORED_CITE_RE = re.compile(r"(?<![\w./-])docs/[A-Za-z0-9_.-]")
+
+
+def test_tracked_files_never_cite_a_gitignored_path():
+    """W28 item 1 (repository invariant): no tracked file may cite a path
+    under a gitignored directory.
+
+    Provenance that lives outside the repository is not provenance. The
+    pointer W27 added — "Logged in " + a working-notes path, in the strata
+    rate comment — named the file that still carried the claim the same
+    commit deleted elsewhere, so anyone following the trail landed on the
+    lie the suite reddens. The pointer is gone; the scratch file's own copy
+    of the claim was corrected too, so it cannot be re-imported.
+
+    The scan is over `git ls-files`, not a hand-kept list, because the rule
+    is about the repository: a new tracked file citing the scratch directory
+    is the same defect, wherever it lands.
+
+    **W28 M1:** restore that pointer to the collector comment → FAIL.
+    """
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    try:
+        # `Popen`, not `subprocess.run`: the autouse `no_real_nvidia` fixture
+        # replaces `run` with a mock for every test in this file, and that
+        # patch is about GPU CLIs, not about git.
+        with subprocess.Popen(["git", "-C", str(root), "ls-files", "-z"],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            out, err = proc.communicate()
+            code = proc.returncode
+    except OSError as exc:  # no git binary on PATH
+        raise AssertionError(
+            f"W28: cannot enumerate the tracked files ({exc}); the "
+            "gitignored-citation rule is a repository invariant, so it "
+            "cannot be checked without git") from exc
+    assert code == 0, f"W28: git ls-files failed: {err}"
+    files = [name for name in out.split("\0") if name]
+    assert files, "W28: git ls-files listed nothing; the scan would be vacuous"
+    offenders = []
+    for rel in files:
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text()
+        except UnicodeDecodeError:
+            continue  # a binary asset cannot carry a prose citation
+        for number, line in enumerate(text.splitlines(), 1):
+            hit = _GITIGNORED_CITE_RE.search(line)
+            if hit:
+                offenders.append(f"{rel}:{number} {hit.group(0)!r}")
+    assert not offenders, (
+        "W28: a tracked file cites a path under `docs/`, which .gitignore "
+        "excludes. A reader on a fresh clone cannot open it, so the "
+        "provenance is not in the repository — move what matters into "
+        f"`documentation/`, or say the source is untracked without naming "
+        f"a path; found {offenders}")
 
 
 def test_llm_backends_doc_makes_no_universal_rate_basis_claim():

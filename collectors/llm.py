@@ -1933,7 +1933,8 @@ def collect_strata_metrics(
 
     Counter semantics: TWO nesting claims, on two objects, each cited with
     its own object's evidence. ``$.totals.reused`` ⊆ ``$.totals.prompt_tokens``
-    — OBSERVED on the ``totals`` object, unlike the ring pair: the tracked
+    — OBSERVED on the ``totals`` object, a different object read by a
+    different path from the ring pair: the tracked
     read-only scrape ``documentation/evidence/strata_totals_20261129.json``
     (2026-11-29) of ``http://192.168.5.220:8081/metrics`` reports
     ``$.totals.prompt_tokens`` 53,794,067 against ``$.totals.reused``
@@ -2101,18 +2102,23 @@ def collect_strata_metrics(
                 # without the stored previous value this branch never fires.
                 #
                 # ASYMMETRY, deliberate: the ring aggregate below
-                # (`fresh = pt - (reused or 0.0)`, :2108) treats a MISSING
+                # (`fresh = pt - (reused or 0.0)`, :2179) treats a MISSING
                 # per-entry `reused` as zero and so overstates fresh tokens,
-                # while this fallback omits. Do not unify them - the primary
-                # path is verified against the tracked scrape
+                # while this fallback omits. Do not unify them - inside one
+                # ring entry `prompt_tokens` is present and authoritative,
+                # so an absent `reused` reads as "this request reused
+                # nothing", while an absent `totals.reused` means the build
+                # exports no such counter and the delta is unknown (`–`).
+                # The tracked scrape
                 # documentation/evidence/strata_totals_20261129.json
-                # (2026-11-29), where every `$.requests[].` entry carries
+                # (2026-11-29) shows every `$.requests[].` entry carrying
                 # `reused` - 12 of 12, smallest 67,025, none of them zero -
-                # so absence there is a different situation from absence
-                # across a cross-scrape delta. The policy below is about the
-                # operand being ABSENT, never about a zero entry existing;
-                # an earlier revision of this comment asserted one and the
-                # artifact has none (W27). Logged in docs/BACKLOG.md.
+                # so the zero branch has never fired there. That is how
+                # OFTEN it runs, not whether it is right; the argument is
+                # the entry shape above, and the artifact cannot test it.
+                # An earlier revision of this comment cited the scrape as
+                # verification of the policy and added a zero entry the
+                # artifact does not contain (W27).
                 prompt_rate = round(
                     max(0.0, (prompt_total - prev["prompt"])
                         - max(0.0, reused_total - prev["reused"])) / elapsed, 1)
@@ -2238,7 +2244,8 @@ def collect_strata_metrics(
     req_watermark = max(seen_times) if seen_times else watermark
 
     # --- Usage (derived; the nesting `$.totals.reused` ⊆ `$.totals.prompt_tokens` is
-    #     OBSERVED on that object, unlike the ring pair: the tracked scrape
+    #     OBSERVED on that object, a different object read by a different
+    #     path from the ring pair: the tracked scrape
     #     documentation/evidence/strata_totals_20261129.json (2026-11-29) reports
     #     `$.totals.prompt_tokens` 53,794,067 against `$.totals.reused`
     #     49,101,324. The ring-level nesting is a separate observation on the
