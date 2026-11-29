@@ -1258,9 +1258,25 @@ def test_collect_llama_live_rate_task_reset_clamp():
     assert second["prompt_tokens_per_s"] == 0.0
 
 
-def test_collect_llama_live_prompt_rate_includes_cached():
-    """The live prompt rate counts cached + uncached prompt tokens, matching
-    the server's own prompt t/s (a chat workload is mostly KV-cache hits)."""
+def test_collect_llama_live_prompt_rate_excludes_cached():
+    """W20b INVERTS what this test proves (owner-authorized behaviour change,
+    not a routed-around failure).
+
+    Before W20b this was `..._includes_cached` and asserted 400.0 from the
+    same fixture: 10 uncached + 790 cached prompt tokens over 2 s, because
+    the live numerator added Δcached to Δprocessed. The premise was that the
+    rate should match llama-server's own prompt t/s. W20b rejects it —
+    `n_prompt_tokens_processed` is already the uncached counter, so adding
+    Δcached counted KV-cache reads as prefill work and inflated the fallback
+    80x on this fixture.
+
+    The fixture is unchanged and is exactly the discriminating one A1 needs:
+    `is_processing: True` with `n_decoded: 0` keeps the prefill in flight
+    (collectors/llm.py:754-755), so no per-request sample is recorded, the
+    `if rates:` override at :792 never fires, and the value under test IS
+    the live rate. Same fixture, same assertion shape, opposite number:
+    10 uncached tokens / 2 s = 5.0, and the 790 cache hits contribute 0.
+    A build that re-adds the Δcached term reads 400.0 and fails (M1)."""
     from collectors.llm import collect_llama_metrics
 
     state = {
@@ -1284,13 +1300,14 @@ def test_collect_llama_live_prompt_rate_includes_cached():
          patch("collectors.llm.time.monotonic", clock):
         collect_llama_metrics("http://127.0.0.1:9999")
 
-        # 10 uncached + 790 cached prompt tokens over 2 s
+        # 10 uncached + 790 cached prompt tokens over 2 s. The cached half
+        # must NOT reach the numerator: 10 / 2 = 5.0, not (10+790) / 2.
         clock.advance(2.0)
         state["slots"][0]["n_prompt_tokens_processed"] = 10
         state["slots"][0]["n_prompt_tokens_cache"] = 790
         second = collect_llama_metrics("http://127.0.0.1:9999")
 
-    assert second["prompt_tokens_per_s"] == 400.0
+    assert second["prompt_tokens_per_s"] == 5.0
     assert second["gen_tokens_per_s"] == 0.0
 
 
@@ -1427,7 +1444,16 @@ def test_collect_llama_prompt_rate_averages_completed_requests():
 def test_collect_llama_prompt_rate_skips_unmeasurable_prefills():
     """Prefills that finish between scrapes (fast or fully cached) cannot
     be timed: no sample is recorded and the gauge falls back to the
-    per-scrape live rate."""
+    per-scrape live rate.
+
+    W20b re-values the second assertion (owner-authorized behaviour change,
+    same class as the inverted `..._excludes_cached` above): this fixture is
+    a FULLY-CACHED request — 800 prompt tokens, 0 processed, 800 cached — so
+    its uncached prefill work in the window is zero and the fallback now
+    reads 0.0, not 800.0. `0.0` here is a measurement, not an unknown: there
+    was no uncached prefill to time. The consequence stated plainly — a
+    mostly-cached engine shows a near-zero prompt tok/s, which will look like
+    a regression to anyone who doesn't know the gauge excludes cache."""
     from collectors.llm import collect_llama_metrics
 
     state = {
@@ -1448,14 +1474,14 @@ def test_collect_llama_prompt_rate_skips_unmeasurable_prefills():
     with patch("collectors.llm.urllib.request.urlopen", side_effect=fake_urlopen), \
          patch("collectors.llm.time.monotonic", clock):
         first = collect_llama_metrics("http://127.0.0.1:9999")
-        # Fully cached request: complete at first sight, no sample; gauge
-        # shows the raw live rate (800 cached tokens / 1 s), not a mean.
+        # Fully cached request: complete at first sight, no sample, and the
+        # live-rate fallback counts only UNCACHED tokens — 0 for this one.
         clock.advance(1.0)
         state["slots"] = [_llama_slot_fixture(2, 800, 0, 800)]
         second = collect_llama_metrics("http://127.0.0.1:9999")
 
     assert first["prompt_tokens_per_s"] == 0.0
-    assert second["prompt_tokens_per_s"] == 800.0
+    assert second["prompt_tokens_per_s"] == 0.0
 
 
 def test_collect_llama_prompt_rate_lmstudio_idle_counters():
@@ -2736,17 +2762,26 @@ def test_collect_vllm_stale_expiry():
 
 
 def test_collect_vllm_rates_across_two_scrapes():
-    """gen/prompt tokens/s from counter deltas over a 1 s gap."""
+    """gen/prompt tokens/s from counter deltas over a 1 s gap.
+
+    W20b re-values the prompt assertion (owner-authorized behaviour change):
+    the raw fallback is now UNCACHED, so the fixture carries
+    `vllm:prompt_tokens_cached_total` and the two counters move by DIFFERENT
+    amounts — Δprompt 80 with Δcached 40 over 1 s gives 40.0, not 80.0. Equal
+    deltas would make the two numerators interchangeable and leave the
+    subtraction untested; a build that drops it reads 80.0 and fails."""
     from collectors.llm import collect_vllm_metrics
 
     body1 = (
         'vllm:generation_tokens_total{engine="0",model_name="M"} 100.0\n'
         'vllm:prompt_tokens_total{engine="0",model_name="M"} 500.0\n'
+        'vllm:prompt_tokens_cached_total{engine="0",model_name="M"} 200.0\n'
         'vllm:num_requests_running{engine="0",model_name="M"} 1.0\n'
     )
     body2 = (
         'vllm:generation_tokens_total{engine="0",model_name="M"} 160.0\n'
         'vllm:prompt_tokens_total{engine="0",model_name="M"} 580.0\n'
+        'vllm:prompt_tokens_cached_total{engine="0",model_name="M"} 240.0\n'
         'vllm:num_requests_running{engine="0",model_name="M"} 1.0\n'
     )
 
@@ -2765,7 +2800,85 @@ def test_collect_vllm_rates_across_two_scrapes():
         second = collect_vllm_metrics("http://127.0.0.1:9999")
 
     assert second["gen_tokens_per_s"] == 60.0  # 60 tokens / 1 s
-    assert second["prompt_tokens_per_s"] == 80.0  # 80 tokens / 1 s
+    # (Δprompt 80 - Δcached 40) / 1 s: the cached half did no prefill work.
+    assert second["prompt_tokens_per_s"] == 40.0
+
+
+def test_collect_vllm_raw_prompt_rate_excludes_cached():
+    """W20b: the raw Δprompt fallback is UNCACHED — Δ`prompt_tokens_total`
+    minus Δ`prompt_tokens_cached_total`, mirroring the subset rule of the
+    per-request sample (cached ⊂ prompt_tokens_total).
+
+    `rates` must stay empty or the windowed mean overwrites the value under
+    test (`if rates:` at collectors/llm.py:1209), and a fixture that lets a
+    completion sample fire passes on unmutated HEAD. So
+    `request_success_total` is held flat at 5 → Δreq == 0 → no sample, and
+    the emitted gauge IS the raw fallback: (400 − 390) / 2 s = 5.0. Drop the
+    cached subtraction and it reads 200.0 (M2)."""
+    from collectors.llm import collect_vllm_metrics
+
+    def body(prompt, cached):
+        lines = [
+            'vllm:generation_tokens_total{engine="0",model_name="M"} 100.0\n',
+            f'vllm:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n',
+            'vllm:request_success_total{engine="0",model_name="M"} 5.0\n',
+            'vllm:time_to_first_token_seconds_sum{engine="0",model_name="M"} 9.0\n',
+            'vllm:time_to_first_token_seconds_count{engine="0",model_name="M"} 5.0\n',
+        ]
+        if cached is not None:
+            lines.append(
+                'vllm:prompt_tokens_cached_total'
+                '{engine="0",model_name="M"} ' + str(cached) + '\n')
+        return "".join(lines)
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body(500, 0).encode())), \
+         patch("app.time.monotonic", clock):
+        collect_vllm_metrics("http://127.0.0.1:9999")
+
+    clock.advance(2.0)
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body(900, 390).encode())), \
+         patch("app.time.monotonic", clock):
+        second = collect_vllm_metrics("http://127.0.0.1:9999")
+
+    assert second["prompt_tokens_per_s"] == 5.0
+
+
+def test_collect_vllm_raw_prompt_rate_omitted_without_cached_counter():
+    """W20b (owner decision, option B): on a vLLM build that exposes no
+    `vllm:prompt_tokens_cached_total`, the raw prompt rate is OMITTED rather
+    than emitted cached-inclusive.
+
+    `–` means unknown everywhere else in this dashboard; the alternative is
+    a number that overstates prefill throughput in the flattering direction
+    — here 200.0 tok/s for work that was 390/400 KV-cache reads. The pin is
+    the prompt key alone: the gen rate from the same scrape must still be
+    reported, so a blanket "no rates at all" cannot satisfy this."""
+    from collectors.llm import collect_vllm_metrics
+
+    def body(prompt, gen):
+        return (
+            f'vllm:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
+            f'vllm:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+        )
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body(500, 100).encode())), \
+         patch("app.time.monotonic", clock):
+        first = collect_vllm_metrics("http://127.0.0.1:9999")
+    assert "prompt_tokens_per_s" not in first  # no prev at all
+
+    clock.advance(2.0)
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body(900, 140).encode())), \
+         patch("app.time.monotonic", clock):
+        second = collect_vllm_metrics("http://127.0.0.1:9999")
+
+    assert "prompt_tokens_per_s" not in second
+    assert second["gen_tokens_per_s"] == 20.0
 
 
 def test_collect_vllm_prompt_rate_averages_completed_requests():
@@ -6310,6 +6423,88 @@ def test_collect_strata_rates_and_request_windows(reset_strata_state):
     assert "itl_ms" not in r3
 
 
+def test_collect_strata_prompt_rate_fallback_excludes_reused(reset_strata_state):
+    """W20b: the strata counter-delta FALLBACK is Δ(prompt_tokens − reused),
+    not a raw Δprompt_tokens — `reused` is a SUBSET of prompt_tokens, the
+    same nesting the ring aggregate already uses.
+
+    Both branches that could mask the fallback are switched off: the
+    `requests` ring is empty (Σ fresh / Σ prompt_ms has nothing to divide)
+    and `live.state` stays `idle`, not `reading`, so the live-prefill branch
+    cannot fire. What is emitted is the fallback: (2000 − 1990) / 2 s = 5.0.
+
+    Two mutations must fail here, which is why BOTH operands move:
+    a raw Δ gives 1000.0 (M3), and subtracting `reused` without storing
+    `new_prev["reused"]` leaves `prev.get("reused")` None, so the uncached
+    branch never runs and the key comes out absent instead of 5.0 (M4 — the
+    stored operand is load-bearing, not decorative)."""
+    from collectors.llm import collect_strata_metrics
+
+    clock = _FakeClock()
+    first = json.dumps(_strata_doc()).encode()
+    doc2 = _strata_doc()
+    doc2["totals"]["prompt_tokens"] = 12000.0  # +2000 / 2 s
+    doc2["totals"]["reused"] = 6990.0          # +1990 / 2 s
+    second = json.dumps(doc2).encode()
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(first)):
+        r1 = collect_strata_metrics("http://127.0.0.1:9998")
+    assert "prompt_tokens_per_s" not in r1  # first scrape: no Δ-window
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(second)):
+        r2 = collect_strata_metrics("http://127.0.0.1:9998")
+
+    assert r2["prompt_tokens_per_s"] == 5.0
+
+
+def test_collect_strata_prompt_rate_fallback_omitted_without_reused(
+        reset_strata_state):
+    """W20b: with no `reused` operand the counter-delta fallback is OMITTED,
+    not emitted as a raw Δprompt_tokens.
+
+    Same branch switch-off as the test above (empty `requests` ring, state
+    `idle` not `reading`), plus `totals.reused` removed from both scrapes.
+    Δprompt_tokens is 2000 over 2 s, so the cached-inclusive number would be
+    1000.0; the gauge says nothing instead — `–` means unknown everywhere
+    else in this dashboard, and a missing operand across a cross-scrape delta
+    is unknown, not zero. The gen rate from the same scrape is still
+    reported, so a blanket "no rates when reused is absent" cannot pass.
+
+    Deliberately asymmetric with the PRIMARY path, which does
+    `_strata_num(r.get("reused")) or 0.0` and so treats a missing per-entry
+    `reused` as zero: that path is verified against the live .220 scrape where
+    every ring entry carries `reused`. The asymmetry is recorded in
+    docs/BACKLOG.md so nobody unifies one side into the other."""
+    from collectors.llm import collect_strata_metrics
+
+    clock = _FakeClock()
+    doc1 = _strata_doc()
+    del doc1["totals"]["reused"]
+    doc2 = _strata_doc()
+    del doc2["totals"]["reused"]
+    doc2["totals"]["prompt_tokens"] = 12000.0  # +2000 / 2 s
+    doc2["totals"]["output_tokens"] = 700.0    # +200 / 2 s -> gen 100.0
+
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(json.dumps(doc1).encode())):
+        collect_strata_metrics("http://127.0.0.1:9998")
+
+    clock.advance(2.0)
+    with patch("app.time.monotonic", clock), \
+         patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(json.dumps(doc2).encode())):
+        r2 = collect_strata_metrics("http://127.0.0.1:9998")
+
+    assert "prompt_tokens_per_s" not in r2
+    assert r2["gen_tokens_per_s"] == 100.0
+
+
 def test_collect_strata_live_rates_preferred_while_busy(reset_strata_state):
     """Strata totals.* only advance at request completion; while the
     engine is busy the live fields must drive the gauges instead."""
@@ -9540,37 +9735,50 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     # accuracy fix W16 shipped. RULE: the llama clause may mention cached
     # only inside an explicit fallback qualifier (`before the first …` or
     # `fallback`); naming cached+uncached as the definition stays banned.
-    # W20a: the rule moves from PERMITTED to REQUIRED, and from one
-    # backend to two. W16/W18b allowed `cached` in the llama clause only
-    # inside an explicit fallback qualifier; W20a adds the disclosure as
-    # an obligation, because the fallback is not a startup curiosity —
-    # llama's per-slot Δprocessed + Δcached (collectors/llm.py:674-678)
-    # and vLLM's raw Δprompt_total/Δelapsed (:1113-1116, overridden only
-    # `if rates:` at :1188-1191) are both cached-INCLUSIVE, and both are
-    # what the operator reads after every dashboard start and after every
-    # counter reset. A tooltip naming only the uncached definition is a
-    # claim that is true after the first completion and false before it.
+    # W20b re-values this pair, and says so plainly: W20a required each
+    # clause to disclose a cached-INCLUSIVE fallback, and the owner decision
+    # behind W20b removed the cached term from both of them — llama's per-slot
+    # live numerator drops Δcached (collectors/llm.py:679-688) and vLLM's raw
+    # delta subtracts Δcached (:1120-1136), OMITTING the rate on a build with
+    # no `prompt_tokens_cached_total` because `–` means unknown here and the
+    # cached-inclusive alternative overstates prefill throughput in the
+    # flattering direction. The assertion is therefore inverted, not weakened:
+    # the same two clauses must now disclose a fallback that is UNCACHED.
     #
-    # Two assertions per clause so the two ways of losing the fact fail
-    # apart: delete the disclosure, or keep the word `cached` and drop
-    # its qualifier (the W18b rule, which must still bite — unqualified,
-    # `cached` reads as THE definition).
+    # Pinned by value, not by the absence of a word:
+    # 1. the clause still carries a fallback qualifier (the W18b rule — an
+    #    unqualified mention reads as THE definition, and the primary value is
+    #    the windowed mean, not the fallback);
+    # 2. the clause names `uncached`, so the fallback's numerator is stated
+    #    rather than implied;
+    # 3. no cached-INCLUSIVE claim survives. Stripping `uncached` and the one
+    #    remaining legitimate bare mention — the metric name
+    #    `prompt_tokens_cached_total`, which W20b makes the omission trigger —
+    #    must leave nothing, so `cached+uncached` or `cached-inclusive` fails.
     for backend in ("llama", "vllm"):
         clause = found[backend]
-        assert "cached" in clause.replace("uncached", ""), (
-            f"W20a: the {backend} clause must disclose that the value "
-            "shown before the first completion is cached-INCLUSIVE — "
-            "llama's per-slot Δprocessed+Δcached (collectors/llm.py:674-"
-            "678) and vLLM's raw Δprompt_total/Δelapsed (:1113-1116, with "
-            "the window mean overriding it only `if rates:` at :1188-1191) "
-            "are what the gauge holds after every dashboard start and "
-            f"every counter reset; found {clause!r}")
         assert ("before the first" in clause or "fallback" in clause), (
-            f"W16/W18b/W20a: the {backend} clause may mention cached only "
-            "inside an explicit fallback qualifier — the words 'before the "
-            "first' or 'fallback' must be present. Unqualified it reads as "
-            "THE definition, and the shipped steady-state value is uncached "
-            f"(llama :781-785, vLLM :1171-1191); found {clause!r}")
+            f"W16/W18b/W20b: the {backend} clause must mark its fallback as "
+            "a fallback — the words 'before the first' or 'fallback' must be "
+            "present. Unqualified it reads as THE definition, and the shipped "
+            f"steady-state value is the windowed mean; found {clause!r}")
+        assert "uncached" in clause, (
+            f"W20b: the {backend} clause must state that its fallback counts "
+            "UNCACHED prompt tokens. W20b removed the cached term from "
+            "llama's live rate (collectors/llm.py:679-688) and from vLLM's "
+            "raw delta (:1120-1136), so a clause that discloses a fallback "
+            "without naming its numerator leaves the reader unable to tell "
+            f"which shipped value the gauge holds; found {clause!r}")
+        residue = clause.replace("uncached", "").replace(
+            "prompt_tokens_cached_total", "")
+        assert "cached" not in residue, (
+            f"W20b: the {backend} clause must not describe the shipped value "
+            "as cached-INCLUSIVE — that was W20a's disclosure and W20b "
+            "retired it. After every dashboard start, counter reset, "
+            "all-cache-hit workload and sub-threshold prefill the gauge holds "
+            "an uncached rate (or `–` on a vLLM build with no "
+            "prompt_tokens_cached_total). Strip `uncached` and that metric "
+            f"name and no `cached` may remain; found {clause!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -9750,9 +9958,18 @@ _DOC_RATE_BASIS_WORDS = ("window", "counter delta", "delta", "rate",
 # says "this is not the definition" and the word that says what it
 # actually counts. Split across clauses is the evasion — "Falls back to the
 # per-scrape live rate until the first request completes" (the text W20a
-# replaced) is a true sentence that hides the cached-inclusive half.
+# replaced) is a true sentence that hides the numerator. W20b changed which
+# numerator is the truth: both fallbacks are UNCACHED now, so the word the
+# clause must carry is `uncached`.
 _DOC_FALLBACK_MARKERS = ("fallback", "falls back", "before the first",
                          "until the first")
+
+# W20b: the second half of the disclosure — the fallback is not a startup
+# curiosity. A section may say it in either direction ("persists
+# indefinitely", "not startup-only"); what it may not do is stop at "before
+# the first completion".
+_DOC_PERSISTENCE_MARKERS = ("indefinitely", "not startup-only",
+                            "not a startup-only")
 
 
 def _doc_section(doc: str, heading: str) -> str:
@@ -9804,42 +10021,53 @@ def test_llm_backends_doc_makes_no_universal_rate_basis_claim():
         f"{offenders}")
 
 
-def test_llm_backends_doc_discloses_the_cached_inclusive_fallbacks():
-    """W20a (docs invariant): the llama.cpp and vLLM sections must each
-    disclose, INSIDE ONE CLAUSE, that their pre-completion value is
-    cached-inclusive.
+def test_llm_backends_doc_discloses_the_prompt_rate_fallbacks():
+    """W20a (docs invariant), re-valued by W20b because the behaviour changed
+    by owner decision — say so plainly rather than routing around it.
 
-    Both backends compute an uncached rate as their headline number and
-    both fall back to a cached-INCLUSIVE one: llama's per-slot live rate
-    adds Δprompt_processed + Δcached (collectors/llm.py:674-678) and vLLM
-    writes the raw Δprompt_total / Δelapsed (:1113-1116), which the window
-    mean overrides only `if rates:` (:1188-1191). The llama bullet named
-    its fallback two lines after insisting "cache hits do no prefill
-    work", without saying the fallback reverses that; the vLLM bullet
-    said "rather than a raw delta" and omitted that the raw delta is what
-    you see until the first completion. Both are live after every
-    dashboard start and every counter reset — and indefinitely for a
-    fully-cached or sub-`_LLAMA_MIN_PREFILL_S` workload.
+    W20a required the llama.cpp and vLLM sections to disclose, inside ONE
+    CLAUSE, that their pre-completion value is cached-INCLUSIVE. W20b removed
+    the cached term from both fallbacks: llama's per-slot live rate drops
+    Δcached (collectors/llm.py:679-688) and vLLM's raw delta subtracts
+    Δcached and omits the rate outright on a build with no
+    `prompt_tokens_cached_total` (:1120-1136). The old assertion would now
+    pass only on a doc that lies, so it is re-valued to the two facts that
+    remain true:
 
-    The rule is the W18b tooltip rule in doc form: a fallback marker and
-    `cached` must land in the same clause, so a sentence can disclose the
-    fallback without naming its numerator (fails) or name cached tokens
-    without marking them as the fallback (also fails — that is the
-    polarity flip this item is about)."""
+    1. one clause carrying BOTH a fallback marker and the word `uncached` —
+       the section must name the fallback's numerator, not just say it "falls
+       back" (the W18b/W20a one-clause rule, unchanged);
+    2. a persistence marker. W20a made this argument for llama.cpp only; the
+       vLLM raw delta persists just as long — whenever no window sample can
+       be produced (every completion fully cached so Δuncached = 0, ΔTTFT not
+       advancing, or `request_success_total` / the TTFT histogram missing) —
+       and a bullet that stops at "before the first completion" hides that
+       the operator can sit on the fallback indefinitely.
+
+    A mostly-cached engine therefore reads a near-zero prompt rate on both
+    backends. That is honest, and the doc has to carry it."""
     doc = _read_doc("llm-backends.md")
     for heading in ("## llama.cpp", "## vLLM"):
         section = _doc_section(doc, heading)
         hits = [c.strip() for c in _DOC_CLAUSE_SPLIT_RE.split(section)
                 if any(w in c.lower() for w in _DOC_FALLBACK_MARKERS)
-                and "cached" in c.lower()]
+                and "uncached" in c.lower()]
         assert hits, (
-            f"W20a: {heading} must disclose that its pre-completion "
-            "prompt rate is cached-inclusive, in one clause carrying both "
-            f"a fallback marker {_DOC_FALLBACK_MARKERS} and the word "
-            "`cached`. The fallback is the shipped value before the first "
-            "completion and after every counter reset, and it counts the "
-            "opposite of the headline definition; no clause of the section "
-            "says so")
+            f"W20a/W20b: {heading} must disclose, in one clause, that its "
+            "prompt-rate fallback counts UNCACHED tokens — a fallback marker "
+            f"from {_DOC_FALLBACK_MARKERS} and the word `uncached` together. "
+            "W20b removed the cached term from both fallbacks, so naming a "
+            "fallback without naming its numerator leaves the reader unable "
+            "to tell which shipped value the gauge holds")
+        low = section.lower()
+        assert any(w in low for w in _DOC_PERSISTENCE_MARKERS), (
+            f"W20b: {heading} must also say the fallback is NOT startup-only "
+            f"— one of {_DOC_PERSISTENCE_MARKERS} has to appear. It is the "
+            "shipped value after every counter reset, and indefinitely "
+            "whenever no window sample can be produced (all completions "
+            "fully cached, ΔTTFT not advancing, or the success/TTFT series "
+            "missing); a bullet that stops at 'before the first completion' "
+            "misrepresents how long the operator reads it")
 
 
 def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():

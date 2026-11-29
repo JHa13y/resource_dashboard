@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (cached+uncached live rate before the first request), vLLM: uncached tokens per scrape window in which requests completed (cached-inclusive raw delta before the first completion), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (uncached live-rate fallback, which also holds after a counter reset and on an all-cache-hit workload), vLLM: uncached tokens per scrape window in which requests completed (uncached raw-delta fallback, omitted when the engine exports no prompt_tokens_cached_total), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>
@@ -1731,10 +1731,14 @@ class LLMCard {
     promptEl.textContent = m.prompt_tokens_per_s != null ? m.prompt_tokens_per_s : '–';
     if (backend === 'llama') {
       // The gauge is the mean UNCACHED prompt rate over the last 5
-      // completed requests (cache hits do no prefill work); the
-      // cached+uncached per-scrape live rate is only the fallback used
-      // before the first request completes. The label shows the last
-      // prompt's size and cache share.
+      // completed requests (cache hits do no prefill work). The per-scrape
+      // live rate — uncached too since W20b — is the fallback, and it is
+      // NOT a startup-only one: prompt_last persists across scrapes, so it
+      // is also what the card shows after a counter reset, on an
+      // all-cache-hit workload, and for a prefill shorter than
+      // _LLAMA_MIN_PREFILL_S. In those cases the label still reads
+      // "(last 5 reqs) · last N tok · X% cached" while the number is the
+      // live rate. The label shows the last prompt's size and cache share.
       this.q('.llm-prompt-label').textContent = m.prompt_last
         ? `Prompt tokens/s (last 5 reqs) · last ${fmtTok(m.prompt_last.total)} tok · ${m.prompt_last.pct_cached}% cached`
         : `Prompt tokens/s (last 5 reqs) · cached ${m.prompt_cached_tokens_per_s != null ? m.prompt_cached_tokens_per_s : '–'}`;

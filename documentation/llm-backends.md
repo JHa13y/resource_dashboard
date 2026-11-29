@@ -13,11 +13,14 @@ Two rules govern a rate and they are not the same kind of rule. **Continuity** d
 *when* a rate is usable: a scrape gap outside **0.5–15 s** is not a usable window, a rate
 older than the hold is dropped, and the last good rate can be held across longer gaps
 (e.g. right after an outage) so the value never flashes `–`. **Basis** decides what the
-number divides and it is not shared: per completed request (llama.cpp, LiteLLM), per scrape
-window in which requests completed (vLLM), per prefill (strata), per Δt over a counter delta
-(saber). Even continuity is not applied identically — the gap gate guards the vLLM, LiteLLM,
-strata and saber deltas, while llama.cpp divides by whatever elapsed it gets. The per-backend
-bullets below are the authority for both rules.
+number divides, and the **prompt** gauge has no shared one: per completed request
+(llama.cpp, LiteLLM), per scrape window in which requests completed (vLLM), per prefill
+(strata), per Δt over a counter delta (saber). That list is scoped to the prompt gauge on
+purpose — it is false for `gen_tokens_per_s` on two of the five, where llama.cpp divides the
+per-slot `/slots` decode delta by whatever elapsed it gets and vLLM divides
+`generation_tokens_total` by Δt. Even continuity is not applied identically — the gap gate
+guards the vLLM, LiteLLM, strata and saber deltas, while llama.cpp divides by whatever
+elapsed it gets. The per-backend bullets below are the authority for both rules.
 
 ## llama.cpp (`llama-server --metrics`)
 
@@ -26,13 +29,15 @@ bullets below are the authority for both rules.
 - Gen/prompt tokens/s from per-slot live decode counters in `GET /slots`.
 - **Prompt tokens/s gauge**: mean over the last 5 completed requests of **uncached** prompt
   tokens / prefill duration — the same speed llama-server logs as "prompt eval time". Cache
-  hits do no prefill work, so fully-cached requests don't skew it. The fallback is
-  cached-inclusive and it is what the gauge shows before the first request completes: the
-  per-scrape live rate from `/slots` adds Δprocessed **and** Δcached
-  (collectors/llm.py:674-678), which reverses the rule above it. Not a startup-only caveat
+  hits do no prefill work, so fully-cached requests don't skew it. The fallback is uncached
+  too (W20b): the per-scrape live rate from `/slots` divides Δ`n_prompt_tokens_processed` by
+  the scrape gap and adds no Δcached (collectors/llm.py:679-688). The honest consequence is
+  that this fallback reads low or zero between prefills, and it is not a startup-only caveat
   — it is also the value after every counter reset, and it persists indefinitely for a
-  fully-cached workload or a prefill shorter than `_LLAMA_MIN_PREFILL_S`. The gauge label
-  shows the last prompt's size and cache-hit percentage.
+  fully-cached workload or a prefill shorter than `_LLAMA_MIN_PREFILL_S`. A mostly-cached
+  engine therefore reads a near-zero prompt rate; that is its real prefill speed, not a bug.
+  The gauge label shows the last prompt's size and cache-hit percentage, and it persists
+  across scrapes — so it can read "(last 5 reqs)" while the number is the live rate.
 - Per-slot context usage bars, peak context, spec-decode accept rate.
 - Model name and slot count come from `GET /props` (cached 30 s).
 - Uptime is derived from a local per-target usage-state file — single-host, so it is immune
@@ -44,11 +49,18 @@ Detected when `/metrics` responds with `vllm:*` metrics.
 
 - Gen/prompt tokens/s from Prometheus counter deltas; the prompt gauge is the mean over the
   last 5 completed-request windows (Δuncached prompt tokens / ΣTTFT) rather than a raw
-  delta. Before the first completion the gauge shows that raw delta and it is
-  cached-inclusive — Δ`prompt_tokens_total` / Δt with no cached subtraction
-  (collectors/llm.py:1113-1116), because the window mean overrides it only once a sample
-  exists (`:1188-1191`). That is the shipped value after every dashboard
-  start and after every counter reset.
+  delta. That raw-delta fallback is uncached too since W20b —
+  (Δ`prompt_tokens_total` − Δ`prompt_tokens_cached_total`) / Δt, because cached ⊂
+  `prompt_tokens_total` (collectors/llm.py:1120-1136) — and the window mean overrides it
+  only once a sample exists (`if rates:` at `:1209-1212`). On a build that exports no
+  `prompt_tokens_cached_total` the fallback is **omitted** (`–`) rather than emitted
+  cached-inclusive: `–` means unknown here, and the alternative overstates prefill
+  throughput in the flattering direction. That fallback is not startup-only — it is the
+  shipped value after every dashboard start and after every counter reset, and it persists
+  indefinitely whenever no window sample can be produced: every completion fully cached
+  (Δuncached = 0), ΔTTFT not advancing, or `request_success_total` / the TTFT histogram
+  missing. A mostly-cached engine therefore reads a near-zero prompt rate; that is its real
+  prefill speed.
 - KV cache % (per-engine max), Running/Waiting (N/M), E2E latency (lifetime mean).
 - TTFT / ITL (windowed means, omitted when idle), prefix-cache hit %, spec-decode accept.
 - Config line: KV cache tokens, num GPU blocks, block size, cache dtype, GPU memory utilization.
@@ -115,7 +127,9 @@ Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
   (`requests[].prompt_tokens` − `reused`) / Σ `requests[].prompt_ms` over the
   `requests` ring — **not** a `totals.prompt_tokens` counter delta. The counter delta is
   only the fallback (empty ring, no live prefill), and `live.prefill_tok_s_mean` covers
-  an in-flight first prefill.
+  an in-flight first prefill. Since W20b the fallback is Δ(`prompt_tokens` − `reused`) / Δt
+  rather than a raw Δ`prompt_tokens`, and it is omitted (`–`) when either scrape reports no
+  `reused`.
 - Running / queued+waiting batch requests, live tok/s and engine state
   (idle / reading / generating) from `live`.
 - Per-slot context bars from `live.slots` (idle slots show the KV prefix they hold),

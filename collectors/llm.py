@@ -415,9 +415,12 @@ def collect_llama_metrics(
     tracked per-slot — the speed llama-server itself logs) when any
     exist. Before one exists the gauge does NOT show the ``/metrics``
     counter delta described above: the per-slot live delta
-    (Δprompt_processed + Δcached) / Δt from ``/slots`` overwrites it on
-    every scrape that has a comparable previous ``/slots`` sample, so
-    that cached-inclusive live rate is the shipped fallback value. The
+    Δprompt_processed / Δt from ``/slots`` overwrites it on every scrape
+    that has a comparable previous ``/slots`` sample, so that UNCACHED
+    live rate is the shipped fallback value — W20b dropped the old Δcached
+    term, because a cache hit does no prefill work. The honest consequence
+    is that the fallback reads low or zero between prefills, and it
+    persists after a counter reset or on an all-cache-hit workload. The
     counter delta is only what remains when ``/slots`` is unavailable or
     has no matching slot — it spikes for one tick on a large prefill and
     reads 0 afterwards.
@@ -673,14 +676,16 @@ def collect_llama_metrics(
                 # Per-task counters reset when a new request takes the slot:
                 # clamp negative deltas instead of reporting a nonsense rate.
                 d_decoded += max(0, slot["decoded"] - p["decoded"])
-                # Count cached + uncached prompt tokens: the server's own
-                # prompt t/s includes cache hits, and a chat workload is
-                # mostly cache hits (the uncached tail prefills in <1 s and
-                # is aliased away by 1 s scrapes otherwise).
-                d_prompt += (
-                    max(0, slot["prompt_processed"] - p["prompt"])
-                    + max(0, slot["cached"] - p["cached"])
-                )
+                # W20b: UNCACHED prompt tokens only. n_prompt_tokens_processed
+                # is already the uncached counter (cache hits land in
+                # n_prompt_tokens_cache), so adding Δcached on top counted
+                # cache reads as prefill work - the opposite of the
+                # per-request mean below, which is primary and excludes
+                # them. Honest consequence: between prefills, and for a
+                # fully-cached workload, this reads low or zero. That is
+                # acceptable because the last-5-request mean overrides it
+                # whenever it has a sample (`if rates:` below).
+                d_prompt += max(0, slot["prompt_processed"] - p["prompt"])
             if matched:
                 out["gen_tokens_per_s"] = round(d_decoded / slot_elapsed, 1)
                 out["prompt_tokens_per_s"] = round(d_prompt / slot_elapsed, 1)
@@ -1116,9 +1121,19 @@ def collect_vllm_metrics(
         if prompt_total < prev["prompt"]:
             out["prompt_tokens_per_s"] = 0.0  # counter reset
             rates.clear()  # restart: history belongs to old proc
-        else:
+        elif cached_total is not None and prev.get("cached") is not None:
+            # W20b: the raw fallback is UNCACHED too - cached is a SUBSET of
+            # prompt_tokens_total, so the bare Δprompt counts KV-cache reads
+            # as prefill work, inflating it by however cache-heavy the
+            # workload is. Mirrors the subset rule of the
+            # per-request sample below. When the build exposes no
+            # `vllm:prompt_tokens_cached_total` the rate is OMITTED rather
+            # than emitted cached-inclusive: `–` means unknown everywhere
+            # else in this dashboard, and the alternative overstates prefill
+            # throughput in the flattering direction.
             out["prompt_tokens_per_s"] = round(
-                max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)
+                max(0.0, (prompt_total - prev["prompt"])
+                    - max(0.0, cached_total - prev["cached"])) / elapsed, 1)
 
     # --- Prefix cache hit rate (lifetime ratio; omit when queries == 0) ---
     pc_queries = _vllm_sum(_vllm_get_entry(metrics,
@@ -2003,8 +2018,31 @@ def collect_strata_metrics(
             gen_rate = 0.0 if gen_total < prev["gen"] else round(
                 max(0.0, gen_total - prev["gen"]) / elapsed, 1)
         if prompt_total is not None and prev.get("prompt") is not None:
-            prompt_rate = 0.0 if prompt_total < prev["prompt"] else round(
-                max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)
+            if prompt_total < prev["prompt"]:
+                prompt_rate = 0.0  # counter reset
+            elif reused_total is not None and prev.get("reused") is not None:
+                # W20b: fresh (uncached) tokens only - `reused` is a SUBSET
+                # of prompt_tokens (the same nesting as the ring aggregate
+                # below), so the bare Δ counts KV reads as prefill work.
+                # Omitted, not emitted cached-inclusive, when either scrape
+                # lacks `reused`: `–` means unknown. Both operands must be
+                # STORED (new_prev["reused"] below), not just subtracted -
+                # without the stored previous value this branch never fires.
+                #
+                # ASYMMETRY, deliberate: the ring aggregate below
+                # (`fresh = pt - (reused or 0.0)`, :2097) treats a MISSING
+                # per-entry `reused` as zero and so overstates fresh tokens,
+                # while this fallback omits. Do not unify them - the primary
+                # path is verified against the live 192.168.5.220:8081 scrape,
+                # where every ring entry carries `reused` (one of them
+                # `reused: 0`), so absence there is a different situation from
+                # absence across a cross-scrape delta. Logged in
+                # docs/BACKLOG.md.
+                prompt_rate = round(
+                    max(0.0, (prompt_total - prev["prompt"])
+                        - max(0.0, reused_total - prev["reused"])) / elapsed, 1)
+            else:
+                prompt_rate = None
         last_rate: dict[str, Any] = {"gen": gen_rate, "prompt": prompt_rate}
     else:
         last_rate = (prev or {}).get("last_rate")
@@ -2152,6 +2190,10 @@ def collect_strata_metrics(
         new_prev["gen"] = gen_total
     if prompt_total is not None:
         new_prev["prompt"] = prompt_total
+    # The uncached prompt-rate fallback needs the previous `reused` as an
+    # operand, not just the current one (see the rate branch above).
+    if reused_total is not None:
+        new_prev["reused"] = reused_total
     if last_rate is not None:
         new_prev["last_rate"] = last_rate
     # Persist the last-busy ts + last-seen state across scrapes (the
