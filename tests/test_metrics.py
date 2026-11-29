@@ -12118,3 +12118,301 @@ def test_w21_t4_per_target_error_is_named_and_clears(monkeypatch):
     assert [e["status"] for e in collector._llm_latest] == ["up", "up"]
     assert "bad" not in collector.health()["last_errors"]
     assert collector.health()["status"] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# W22 — the two defects the W21 review found (batch-error clear guard,
+# backend churn across a down tick) and the three hazards (F5c KeyError,
+# F5a/b reserved names, F4 log flood). Same harness as the W21 block:
+# _drive_llm_loop runs the loop synchronously on the test thread, so no
+# background thread, no real sleeps, no live host traffic.
+# ---------------------------------------------------------------------------
+
+def test_w22_t1_batch_error_clears_while_one_engine_stays_down(monkeypatch):
+    """T1 (F1): a completed cycle clears the batch "llm" error
+    UNCONDITIONALLY. Reaching the clear already proves the cycle did not
+    raise; a target that is down owns a separate key, recorded and
+    cleared by _collect_one. W21 gated the clear on "no target failed",
+    so one engine staying down skipped it forever and /health kept
+    serving the ORIGINAL batch failure (the stale
+    RuntimeError("can't start new thread")) as a live batch bug — in
+    exactly the dead-engine profile that triggered it. RED with the W21
+    guard restored."""
+    from app import LLMTarget, MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_targets=[
+        LLMTarget("bad", "vllm", "http://b:8000"),
+        LLMTarget("good", "strata", "http://g:8080")])
+    healthy = {"bad": False}
+
+    def vllm_scrape(url, state_key=None):
+        if not healthy["bad"]:
+            return None  # past the stale-hold -> down placeholder
+        return {"status": "up", "gen_tokens_per_s": 7.0}
+
+    monkeypatch.setattr(llm, "collect_vllm_metrics", vllm_scrape)
+    monkeypatch.setattr(llm, "collect_strata_metrics",
+                        lambda url, token, state_key=None:
+                        {"status": "up", "gen_tokens_per_s": 5.0})
+    real_snapshot = collector._targets_snapshot
+    failed = []
+
+    def snapshot():
+        # One batch-level failure (outside _collect_one) records "llm".
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("can't start new thread")
+        return real_snapshot()
+
+    monkeypatch.setattr(collector, "_targets_snapshot", snapshot)
+    # 1 batch-failing cycle, then 3 cycles where "bad" stays down and
+    # "good" is healthy.
+    _drive_llm_loop(collector, 4, monkeypatch)
+
+    errors = collector.health()["last_errors"]
+    assert "llm" not in errors, (
+        "the batch error survived a completed cycle because another "
+        f"target is down: {errors}")
+    assert "bad" in errors, (
+        "the down engine must still report itself by name")
+    assert collector.health()["status"] == "degraded"
+    assert [e["name"] for e in collector._llm_latest] == ["bad", "good"]
+    assert [e["status"] for e in collector._llm_latest] == ["down", "up"]
+    # And when the engine recovers, the whole map is clean.
+    healthy["bad"] = True
+    _drive_llm_loop(collector, 1, monkeypatch)
+    assert collector.health()["last_errors"] == {}
+    assert collector.health()["status"] == "ok"
+
+
+def test_w22_t2_down_placeholder_carries_the_resolved_backend():
+    """T2 (F2) unit level: the placeholder's backend is what the client
+    already saw, never the configured "auto". A pinned target is its own
+    resolved backend; a never-resolved auto target omits the key
+    (absent == unknown, the standing wire rule)."""
+    from app import LLMTarget, _down_entry
+
+    auto = LLMTarget("primary", "auto", None)
+    assert _down_entry(auto) == {"name": "primary", "status": "down"}
+    assert _down_entry(auto, "vllm") == {"name": "primary",
+                                         "backend": "vllm",
+                                         "status": "down"}
+    assert _down_entry(LLMTarget("a", "vllm", "http://a:8000")) == \
+        {"name": "a", "backend": "vllm", "status": "down"}
+    # The W2 exclusion flag still rides the placeholder.
+    assert _down_entry(LLMTarget("q", "auto", None, None, False), "llama") == \
+        {"name": "q", "backend": "llama", "status": "down",
+         "count_in_fleet_total": False}
+
+
+def test_w22_t2_auto_down_tick_keeps_the_backend_string(monkeypatch):
+    """T2 (F2) through the real _collect_one: for the implicit legacy
+    target the CONFIGURED backend is "auto" while a healthy entry carries
+    the RESOLVED "vllm". The client discards a target's whole trend buffer
+    when the backend string changes (templates/index.html:
+    `if (t.backend !== null && t.backend !== backend) t.hist =
+    freshHist();`), and systemSumSeries feeds the fleet chart from that
+    same buffer — so emitting "auto" blanked the engine's chart and its
+    fleet line on every down→up transition. RED if the placeholder emits
+    target.backend again."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llm_backend="auto")
+    target = collector._targets_snapshot()[0]
+    assert target.name == "primary" and target.backend == "auto"
+    live = {"vllm": True}
+    monkeypatch.setattr(llm, "collect_vllm_metrics",
+                        lambda url, state_key=None:
+                        ({"status": "up", "gen_tokens_per_s": 7.0}
+                         if live["vllm"] else None))
+    for name in ("collect_litellm_metrics", "collect_strata_metrics",
+                 "collect_saber_metrics", "collect_llama_metrics"):
+        monkeypatch.setattr(llm, name, lambda *a, **k: None)
+
+    up = collector._collect_one(target)
+    assert up["backend"] == "vllm", "the auto winner is the resolved backend"
+
+    live["vllm"] = False
+    down = collector._collect_one(target)
+    assert down["status"] == "down"
+    assert down.get("backend") == up["backend"], (
+        f"the down tick changed the backend the client sees: "
+        f"{up['backend']!r} -> {down.get('backend')!r}")
+    assert "auto" not in json.dumps(down)
+    # No measurements ride the placeholder either (unchanged contract).
+    assert set(down) == {"name", "backend", "status"}
+
+    live["vllm"] = True
+    assert collector._collect_one(target)["backend"] == "vllm"
+
+
+def test_w22_t2_card_down_branch_blanks_the_backend_label():
+    """T2 (structural): carrying the resolved backend into the
+    placeholder is only safe because the card's down branch never reads
+    m.backend — it blanks the label and hides every per-backend sub-line.
+    If that branch ever starts rendering m.backend, a down card would show
+    a badge for an engine that is not answering."""
+    html = _read_index_html()
+    start = html.index("update(m, displayName, tstate) {")
+    down = html.index("if (!m || m.status === 'down') {", start)
+    branch = html[down:html.index("return;", down)]
+    assert "this.q('.llm-backend').textContent = '';" in branch
+    assert "m.backend" not in branch, (
+        "the down branch must not read m.backend: the placeholder now "
+        "carries the last resolved backend")
+
+
+def test_w22_t3_clear_error_is_idempotent(monkeypatch, caplog):
+    """T3 (F5c): _clear_error used to be an unlocked check-then-act, and
+    one caller (the _upstream_loop success path) sits OUTSIDE its try — a
+    losing race raised KeyError, killed the peer fetch thread and froze
+    that system at its last published sample until restart. The racy dict
+    below reproduces the loser's interleaving (the membership check
+    passes, the key is already gone), so this is RED on the
+    check-then-act build."""
+    import logging
+
+    from app import MetricsCollector
+
+    class _RacyErrors(dict):
+        """The membership check always passes: another thread holding the
+        same key deleted it between the check and the delete."""
+
+        def __contains__(self, key):
+            return True
+
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    collector._record_error("up1", "down (fetch returned None)")
+    with caplog.at_level(logging.INFO, logger="app"):
+        collector._clear_error("up1", log_msg="Upstream up1")
+        # Plain double clear (two recoveries landing on one key).
+        collector._clear_error("up1", log_msg="Upstream up1")
+        # A key that was never recorded.
+        collector._clear_error("never-recorded")
+        # And the race itself.
+        collector._last_errors = _RacyErrors()
+        collector._clear_error("up1", log_msg="Upstream up1")
+    assert "up1" not in collector.health()["last_errors"]
+    recovered = [r for r in caplog.records if "recovered" in r.getMessage()]
+    assert len(recovered) == 1, (
+        f"the recovery must be logged once, got {len(recovered)}")
+
+
+def test_w22_t4_reserved_target_names_warn(monkeypatch, tmp_path, caplog):
+    """T4 (F5a/b): "main" and "llm" are /health last_errors keys owned by
+    the collection cycles. A target taking one of those names can erase
+    another writer's failure (a false ok) or block the batch clear — so it
+    is warned about, loudly, and still loads (non-fatal, W5 style)."""
+    import logging
+
+    import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: llm\n"
+        "    backend: vllm\n"
+        "    url: http://127.0.0.1:8000\n"
+        "  - name: main\n"
+        "    backend: saber\n"
+        "    url: http://127.0.0.1:8080\n"
+    )
+    with caplog.at_level(logging.ERROR, logger="app"):
+        cfg = app_mod.load_config(str(p))
+    settings = app_mod.resolve_settings(_ns(), cfg)
+    # Warned, not fatal: both targets still load and scrape.
+    assert [t.name for t in settings["llm_targets"]] == ["llm", "main"]
+    warnings = app_mod._LLM_CONFIG_WARNINGS
+    assert len(warnings) == 2, warnings
+    assert any("'llm'" in w and "reserved" in w for w in warnings)
+    assert any("'main'" in w and "reserved" in w for w in warnings)
+    errors = [r for r in caplog.records
+              if r.levelno == logging.ERROR and "reserved" in r.getMessage()]
+    assert len(errors) == 2, "each collision is logged at error too"
+
+
+def test_w22_t4_upstream_name_collision_warns(monkeypatch, tmp_path):
+    """T4 (F5a/b): an upstream sharing a target's name writes the same
+    flat last_errors key — the target's success clear can erase a genuine
+    upstream failure (a false ok), and the upstream's error blocks the
+    batch clear. Warned (config-level names; CLI --upstream is merged
+    after load_config and is not visible here)."""
+    import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "upstreams:\n"
+        "  - name: node-a\n"
+        "    url: http://node-a.example.com:5000\n"
+        "llms:\n"
+        "  - name: node-a\n"
+        "    backend: vllm\n"
+        "    url: http://127.0.0.1:8000\n"
+    )
+    cfg = app_mod.load_config(str(p))
+    settings = app_mod.resolve_settings(_ns(), cfg)
+    assert settings["llm_targets"][0].name == "node-a"
+    assert settings["upstreams"][0]["name"] == "node-a"
+    warnings = app_mod._LLM_CONFIG_WARNINGS
+    assert len(warnings) == 1, warnings
+    assert "'node-a'" in warnings[0]
+    assert "upstream" in warnings[0]
+
+
+def test_w22_t4_clean_config_stays_warning_free(monkeypatch, tmp_path):
+    """T4: the ban must not cry wolf — an ordinary target set next to
+    ordinary upstreams produces no config_warnings at all (the W5
+    contract: the key stays ABSENT from /health when clean)."""
+    import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "upstreams:\n"
+        "  - name: node-a\n"
+        "    url: http://node-a.example.com:5000\n"
+        "llms:\n"
+        "  - name: node-a-gpu\n"
+        "    backend: vllm\n"
+        "    url: http://127.0.0.1:8000\n"
+        "  - name: primary\n"
+        "    backend: llama\n"
+        "    url: http://127.0.0.1:5001\n"
+    )
+    cfg = app_mod.load_config(str(p))
+    app_mod.resolve_settings(_ns(), cfg)
+    assert app_mod._LLM_CONFIG_WARNINGS == []
+
+
+def test_w22_t5_recovery_does_not_reset_the_log_throttle(caplog):
+    """T5 (F4): _clear_error popped _last_error_log_ts, so every recovery
+    reset the 60 s suppression clock. An engine whose /metrics is
+    intermittently malformed logged a full traceback per
+    failure/recovery pair, up to 1 Hz — pre-W21 that engine logged once
+    ever. The throttle bounds how often a key may LOG; clearing the error
+    must not reset it. RED while the clear pops the timestamp."""
+    import logging
+
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    with caplog.at_level(logging.DEBUG, logger="app"):
+        for _ in range(3):
+            collector._record_error(
+                "eng", "down (raised ValueError('unclosed brace'))",
+                exc=ValueError("unclosed brace"),
+                log_msg="LLM target eng raised")
+            collector._clear_error("eng", log_msg="LLM target eng")
+    tracebacks = [r for r in caplog.records
+                  if "LLM target eng raised" in r.getMessage()
+                  and r.exc_info is not None]
+    assert len(tracebacks) == 1, (
+        f"a flapping target must log its traceback once, not "
+        f"{len(tracebacks)} times")
+    # The error itself is still recorded on every failure (the throttle
+    # suppresses the LOG, never the /health visibility).
+    collector._record_error("eng", "down (scrape returned None)")
+    assert collector.health()["last_errors"]["eng"] == \
+        "down (scrape returned None)"

@@ -29,7 +29,10 @@
 
 - A persistently failing target logs its exception **once**, then is suppressed for a 60 s
   cooldown (at most one `still failing` warning per cooldown); the recovery is logged once.
-  So a silent log usually means "still failing", not "fixed" — confirm with `/health`.
+  The cooldown clock belongs to the key, not to the current failure — a recovery does not reset
+  it, so a flapping target (an engine whose `/metrics` is intermittently malformed) still logs
+  one traceback rather than one per flap. So a silent log usually means "still failing", not
+  "fixed" — confirm with `/health`.
 - GPU identity / `lspci` work happens off the snapshot critical path; the CPU/memory/LLM
   numbers keep flowing while a slow tool resolves.
 - On Thor a wedged `nvidia-smi` can stall one snapshot by up to its 2 s timeout; SSE keeps
@@ -41,8 +44,14 @@
 curl -s http://127.0.0.1:5000/health | python -m json.tool
 ```
 
-`status: "degraded"` plus a `last_errors` entry names the target that is failing (LLM target
-name, upstream name, or `"main"` for the collection cycle).
+`status: "degraded"` plus a `last_errors` entry names what is failing: an LLM target's name, an
+upstream's name, `"main"` for the main collection cycle, or `"llm"` for the **batch** LLM cycle
+(a failure of the LLM cycle itself, outside any one scrape). Each key clears on its own
+recovery, and the two LLM planes are independent — `"llm"` clears on any LLM cycle that
+completes without raising, even while an engine stays down and keeps reporting under its own
+name.
+`/health` returns **HTTP 200 whatever `status` says**, so `curl -f` and status-code monitors
+never see a degraded dashboard; read the body.
 `last_cycle_duration_s` tells you whether the main loop is overrunning `poll_interval`.
 Field-by-field detail is in [api.md](api.md#health).
 

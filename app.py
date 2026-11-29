@@ -92,6 +92,13 @@ _CONFIG_TARGET_BACKENDS = ("llama", "vllm", "litellm", "strata", "saber")
 # 6th backend must not contribute an unverified meaning either.
 _ACTIVE_GAUGE_BACKENDS = ("llama", "vllm", "strata", "saber")
 _LLM_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}$")
+# W22: `/health` ``last_errors`` is ONE flat namespace, written by the LLM
+# targets (their own names), the upstreams (their names), ``"main"`` (the
+# main collection cycle) and ``"llm"`` (the batch LLM cycle). A target
+# named like another writer's key silently breaks that writer: an upstream
+# sharing a name blocks the batch clear, and a target's success clear can
+# erase a genuine upstream or ``main`` failure (a false ``ok``).
+_LLM_RESERVED_ERROR_KEYS = frozenset({"main", "llm"})
 
 # Legacy single-backend settings keys; `llms` conflicts with any of them
 # (checked by RAW presence — config key present / CLI arg not None — not
@@ -153,12 +160,41 @@ class LLMTarget(NamedTuple):
 _CONFIG_KNOWN_KEYS = frozenset(set(_CONFIG_DEFAULTS) | {"upstreams"})
 
 
-def _validate_llms(entries: Any, fail) -> list[dict[str, Any]]:
+def _config_warning(msg: str) -> None:
+    """W5 style: a config problem that is ignored at load but must be
+    loud — logged at ``error`` and collected into ``_LLM_CONFIG_WARNINGS``
+    (served by ``/health`` as ``config_warnings``)."""
+    log.error(msg)
+    _LLM_CONFIG_WARNINGS.append(msg)
+
+
+def _config_upstream_names(data: dict[str, Any]) -> set[str]:
+    """The names declared by the config file's ``upstreams:`` block.
+
+    As defensively as possible: malformed entries are reported by
+    ``merge_upstreams`` later in the load, and a collision *warning* must
+    not turn one into a crash. CLI ``--upstream`` names are not visible
+    here (they are merged after ``load_config``), so a target colliding
+    with a CLI-only upstream is caught at runtime, not at startup.
+    """
+    entries = data.get("upstreams")
+    if not isinstance(entries, list):
+        return set()
+    return {e["name"] for e in entries
+            if isinstance(e, dict) and isinstance(e.get("name"), str)}
+
+
+def _validate_llms(entries: Any, fail,
+                   upstream_names: set[str] = frozenset()) -> list[dict[str, Any]]:
     """Validate + sanitize an ``llms:`` config block (multi-LLM targets).
 
     Strict by design (hard exit via ``fail``): a mis-scoped scrape target
     would silently produce wrong data, unlike an unreachable upstream
     which self-reports ``down`` in the UI (hence upstreams stay warn+skip).
+
+    ``upstream_names`` (the config file's upstream names) feeds the W22
+    reserved-name check, which is warn-only: a collision degrades
+    ``/health`` reporting, it does not mis-scope a scrape.
     """
     if not isinstance(entries, list) or not entries:
         fail("llms must be a non-empty list of {name, backend, url} "
@@ -183,14 +219,28 @@ def _validate_llms(entries: Any, fail) -> list[dict[str, Any]]:
             suggestion = _llm_key_suggestion(key)
             if suggestion:
                 msg += f"; did you mean {suggestion!r}?"
-            log.error(msg)
-            _LLM_CONFIG_WARNINGS.append(msg)
+            _config_warning(msg)
         name = entry.get("name")
         if not isinstance(name, str) or not _LLM_NAME_RE.fullmatch(name):
             fail(f"llms[{i}].name must match [A-Za-z0-9._-]{{1,64}}")
         if name in seen:
             fail(f"llms[{i}].name {name!r} duplicated")
         seen.add(name)
+        # W22: reserved-name collision (see _LLM_RESERVED_ERROR_KEYS).
+        # Loud and non-fatal, like the unknown-key warning above: the
+        # target still scrapes correctly, only its /health reporting is
+        # entangled with another writer's key.
+        if name in _LLM_RESERVED_ERROR_KEYS:
+            _config_warning(
+                f"llms[{i}].name {name!r} is reserved for /health "
+                f"last_errors (\"llm\" is the batch LLM cycle, \"main\" "
+                f"is the main collection cycle); rename this target")
+        elif name in upstream_names:
+            _config_warning(
+                f"llms[{i}].name {name!r} is also a configured upstream "
+                f"name; /health last_errors is one flat namespace, so "
+                f"the two would overwrite each other's errors - rename "
+                f"one")
         backend = entry.get("backend")
         if backend not in _CONFIG_TARGET_BACKENDS:
             fail(f"llms[{i}].backend must be one of "
@@ -303,7 +353,8 @@ def load_config(path: str | None = None,
             and data["default_view"] not in _CONFIG_VIEWS):
         _fail(f"default_view must be one of {', '.join(_CONFIG_VIEWS)}")
     if "llms" in data:
-        data["llms"] = _validate_llms(data["llms"], _fail)
+        data["llms"] = _validate_llms(data["llms"], _fail,
+                                      _config_upstream_names(data))
     for key in ("host", "llama_url", "vllm_url", "litellm_url"):
         if key in data and not isinstance(data[key], str):
             _fail(f"{key} must be a string")
@@ -596,19 +647,43 @@ def _llm_entries_busy(entries: list[dict[str, Any]] | None) -> bool:
     return False
 
 
-def _down_entry(target: LLMTarget) -> dict[str, Any]:
+def _down_entry(target: LLMTarget,
+                resolved_backend: str | None = None) -> dict[str, Any]:
     """The placeholder entry for a target that failed this cycle.
 
     One shape for every per-target failure path — a scrape returning
     ``None`` past the stale-hold, and a scrape that raises (W21) — so
-    names stay stable in the UI instead of vanishing and history can
-    gap-tick.
+    names stay stable in the UI instead of vanishing.
+
+    ``backend`` is the backend the client ALREADY SEES, not the backend
+    the config happens to name (W22). The client discards a target's
+    whole trend buffer when its backend string changes
+    (``templates/index.html``: ``if (t.backend !== null && t.backend
+    !== backend) t.hist = freshHist();``), and for the implicit legacy
+    target the configured value is ``auto`` while healthy entries carry
+    the RESOLVED ``vllm``/``llama`` — emitting the configured value
+    would blank that engine's chart and its fleet-chart line on every
+    down→up transition. So: ``resolved_backend`` (what the last good
+    scrape measured) wins; a pinned target falls back to its own
+    backend, which is the same string; a never-resolved ``auto`` target
+    emits no ``backend`` key at all (absent == unknown, the standing
+    wire rule) — the client's ``entry.backend || 'llama'`` default can
+    then only reset a buffer that holds nothing but down ticks.
+
+    The card does NOT show this value while down: its ``status ===
+    'down'`` branch blanks the backend label and hides every
+    per-backend sub-line, so carrying a resolved backend forward can
+    never render a stale badge.
 
     W2: the exclusion flag rides the placeholder too. No metric keys: a
     down placeholder never carries a measurement (absent == unknown).
     """
-    entry = {"name": target.name, "backend": target.backend,
-             "status": "down"}
+    backend = resolved_backend or (
+        None if target.backend == "auto" else target.backend)
+    entry: dict[str, Any] = {"name": target.name}
+    if backend is not None:
+        entry["backend"] = backend
+    entry["status"] = "down"
     if not target.count_in_fleet_total:
         entry["count_in_fleet_total"] = False
     return entry
@@ -747,6 +822,11 @@ class MetricsCollector(threading.Thread):
         self._last_errors: dict[str, str] = {}
         self._last_error_log_ts: dict[str, float] = {}
         self._error_cooldown_s: float = 60.0
+        # The backend each target last MEASURED, keyed by target name
+        # (W22). A down placeholder carries this instead of the
+        # configured backend, so the string the client sees does not
+        # change across a down tick — see _down_entry.
+        self._resolved_backends: dict[str, str] = {}
 
         # Seed psutil (first cpu_percent call returns 0.0 and must be discarded)
         psutil.cpu_percent()
@@ -846,11 +926,31 @@ class MetricsCollector(threading.Thread):
 
     def _clear_error(self, key: str, *, log_msg: str | None = None) -> None:
         """Clear a per-target last error (the target recovered). Log the
-        recovery once if it was previously failing."""
-        if key in self._last_errors:
+        recovery once if it was previously failing.
+
+        W22 removes two hazards from this path:
+
+        * It used to be an unlocked check-then-act (``if key in ...``
+          then ``del``). Two threads clearing the same key could both
+          pass the check and the loser raised ``KeyError`` — and the
+          ``_upstream_loop`` call sits OUTSIDE its ``try``, so that one
+          exception killed the peer fetch thread and froze that system at
+          its last published sample until restart. ``pop`` with a
+          sentinel default is atomic under the GIL and idempotent; the
+          sentinel means an empty-string error still counts as "was
+          failing".
+        * The rate-limiter timestamp (``_last_error_log_ts``) now
+          SURVIVES the clear. Popping it reset the 60 s suppression clock
+          on every recovery, so a flapping target (an intermittently
+          malformed ``/metrics``) logged a fresh ``log.exception``
+          traceback per failure/recovery pair, up to 1 Hz. The throttle
+          bounds how often a key may LOG, which is orthogonal to whether
+          it is currently failing; ``_record_error`` still logs the first
+          failure after a cooldown as ``still failing``.
+        """
+        missing = object()
+        if self._last_errors.pop(key, missing) is not missing:
             log.info("%s recovered", log_msg or key)
-            del self._last_errors[key]
-            self._last_error_log_ts.pop(key, None)
 
     def health(self) -> dict[str, Any]:
         """Self-observability snapshot for ``GET /health``: the last main
@@ -894,11 +994,20 @@ class MetricsCollector(threading.Thread):
                     # key (_clear_error is only called with target,
                     # upstream or "main" names), so without this a single
                     # batch failure latches /health at "degraded" for the
-                    # life of the process. Cleared only when no target
-                    # individually failed: an engine that is down is a
-                    # real failure and still reports itself by name.
-                    if not any(t.name in self._last_errors for t in targets):
-                        self._clear_error("llm", log_msg="LLM collection")
+                    # life of the process.
+                    #
+                    # W22: the clear is UNCONDITIONAL. Reaching this line
+                    # already proves the batch cycle completed without
+                    # raising; a target that is down owns a separate key,
+                    # recorded and cleared by _collect_one on its own
+                    # schedule. Gating this on "no target failed" conflated
+                    # the two planes: one engine staying down skipped the
+                    # clear forever, and since nothing else refreshes the
+                    # "llm" entry, the operator kept reading the ORIGINAL
+                    # failure (e.g. RuntimeError("can't start new thread"))
+                    # as a live batch bug in exactly the dead-engine
+                    # profile that triggered it.
+                    self._clear_error("llm", log_msg="LLM collection")
                 else:
                     self._llm_latest = None
             except Exception as e:  # noqa: BLE001
@@ -943,7 +1052,8 @@ class MetricsCollector(threading.Thread):
         except Exception as e:  # noqa: BLE001
             self._record_error(target.name, f"down (raised {e!r})", exc=e,
                                log_msg=f"LLM target {target.name} raised")
-            return _down_entry(target)
+            return _down_entry(
+                target, self._resolved_backends.get(target.name))
 
     def _targets_snapshot(self) -> list[LLMTarget]:
         """Current target list (rebuilt per tick so a mid-run rebind of
@@ -968,7 +1078,12 @@ class MetricsCollector(threading.Thread):
 
         Failed scrape (None past the stale-hold) still yields an entry:
         ``{name, backend, status: "down"}`` — names stay stable in the UI
-        instead of vanishing, and history can gap-tick.
+        instead of vanishing. The chart does NOT gap-tick over it: the
+        card freezes its buffers on a ``down`` entry (index.html
+        ``continue``s on ``entry.status === 'down'``), so the trend line
+        holds its last value for the whole outage and rejoins as if
+        continuous. Gap ticks (labels advance, values null) happen only
+        when the whole SYSTEM is down, i.e. no payload at all.
         """
         if target.backend == "auto":
             data = self._collect_llm(state_key=target.name)
@@ -1007,11 +1122,18 @@ class MetricsCollector(threading.Thread):
             # the log every cycle (T7).
             self._record_error(target.name, "down (scrape returned None)",
                               log_msg=f"LLM target {target.name} down")
-            return _down_entry(target)
+            return _down_entry(
+                target, self._resolved_backends.get(target.name))
         # Success: clear any prior last error for this target (recovery is
         # logged once by _clear_error) (T7).
         self._clear_error(target.name,
                           log_msg=f"LLM target {target.name}")
+        # W22: remember the RESOLVED backend (on the auto path this is the
+        # probe winner, not the configured "auto") so the next down
+        # placeholder can carry it instead of changing the string the
+        # client sees.
+        if data.get("backend"):
+            self._resolved_backends[target.name] = data["backend"]
         # llama process-card attribution: the local biggest-RSS
         # llama-server can only be tied to a llama target when the URL is
         # local AND that target is the dashboard's only llama server

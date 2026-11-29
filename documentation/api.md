@@ -61,7 +61,12 @@ Notes:
 
 - **`llms`** — one entry per configured target, primary first, `status` ∈ `up` / `stale` /
   `down`. Unreachable targets are present as `{name, backend, status: "down"}` placeholders,
-  never missing. `count_in_fleet_total` appears **only when false** (absent = counted,
+  never missing. A placeholder's `backend` is the backend the last good scrape **resolved**,
+  not the configured value (W22): the client discards a target's whole trend buffer when its
+  backend string changes, and the implicit legacy target is configured `auto` while its healthy
+  entries say `vllm`/`llama` — emitting `auto` would blank that engine's chart and its
+  fleet-chart line on every down→up transition. A target that has never resolved a backend
+  omits the key (absent = unknown). `count_in_fleet_total` appears **only when false** (absent = counted,
   so version skew is safe in both directions); fleet consumers (strip, chart, total)
   omit those entries — a system whose targets are all excluded sums to a null gap,
   not a zero.
@@ -169,19 +174,39 @@ Notes:
   "status": "ok",                     // "degraded" when any target has a recent error
   "poll_interval": 1.0,               // configured main-cycle interval (s)
   "last_cycle_duration_s": 0.043,     // wall clock of the last _collect(); null before first
-  "last_errors": {                    // per-target last error; absent = no recent error
+  "last_errors": {                    // per-writer last error; absent = no recent error
     "local": "ConnectionRefusedError(…, 'Connection refused')",
     "node-a": "down (http://node-a.example.com:5001 returned None)",
-    "main": "…"
+    "main": "…",
+    "llm": "RuntimeError(\"can't start new thread\")"   // the batch LLM cycle
   },
   "upstream_removed": 0,            // upstreams dropped after N consecutive failures
   "config_warnings": [ "…" ]         // unknown llms: per-entry keys (ignored); ABSENT when clean
 }
 ```
 
-Keys in `last_errors` are each LLM target's name, each upstream's name, and `"main"` for the
-main collection cycle. A value is the most recent failure — the exception string, or
-`"down (…returned None)"` for a stale-hold expiry.
+Keys in `last_errors` are each LLM target's name, each upstream's name, `"main"` for the
+main collection cycle, and `"llm"` for the **batch** LLM cycle — a failure of the LLM cycle
+itself (the target snapshot, the executor), outside any one scrape. A value is the most recent
+failure — the exception string, or `"down (…returned None)"` for a stale-hold expiry.
+
+That namespace is flat, so an `llms:` target named `main`, `llm`, or the same as a configured
+upstream would write another writer's key: its success clear can erase a genuine upstream or
+`main` failure (a false `ok`). Such a name is not fatal — the target still scrapes — but it is
+logged at `error` on startup and listed under `config_warnings`.
+
+Every key clears on its own recovery, and the two LLM planes are independent:
+
+- a target's own key clears on that target's next successful scrape;
+- `"main"` clears when the main collection cycle completes;
+- `"llm"` clears on **any** LLM cycle that completes without raising — including a cycle in
+  which one engine stayed down. Completing the cycle is the proof the batch is healthy; the
+  down engine keeps reporting itself under its own name. (W21 gated this clear on "no target
+  failed", which conflated the two planes and left a stale `"llm"` entry — the original
+  exception, never refreshed — visible for as long as any engine was down.)
+
+`/health` answers **HTTP 200 regardless of `degraded`**: the health is in the body only, so
+status-code monitoring never would have caught a latched `last_errors` entry — poll the JSON.
 
 `config_warnings` (additive; **absent when clean** — not an always-present empty list)
 lists unknown per-entry keys in `llms:` that were ignored at startup, each with a
