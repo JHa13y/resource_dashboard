@@ -168,3 +168,26 @@ benchmark target and polluted the run, and a spec guard aimed at
 probing missed the leak entirely. **It forbids:** launching
 orchestration traffic through a path the measurement is taken on
 without asking first.
+
+## The token mask and the sentinel test defend known surfaces, not new ones
+
+`LLMTarget` is a `NamedTuple` that carries `token`, so `json.dumps(target)`
+serializes the credential as a plain list — no `TypeError`, no signal, no
+failing test. W26 added two defences and neither one covers that path: the
+`__repr__` mask defends the accidental log line (`log.debug("%r", target)`
+prints `token=<set>`, not the value), and
+`test_configured_token_never_reaches_payload_health_or_log` defends exactly
+the three surfaces it enumerates — the served payload, `/health`, and the
+captured log. **Why:** the invariant is a list of asserted surfaces, not a
+property of the type, so a fourth surface that serializes a target object is
+caught only if someone adds it to that test. Moving the secret out of the
+tuple is the real fix and was declined in W26b deliberately — it touches
+every construction site and the config-resolution path to close a leak that
+does not exist today (W26 traced config → HTTP response clean). **It
+forbids:** reading the W26 invariant as "the token cannot leak" — it means
+"the token does not reach these three places". Whoever adds a surface that
+renders a target (an endpoint listing configured backends, a config export,
+a crash dump) either extends that test's surface list or takes the one-line
+mitigation: a `token`-free projection type — a `NamedTuple` of the fields
+that may travel, built by one helper — handed to the serializer instead of
+the target itself.

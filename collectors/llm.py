@@ -1937,9 +1937,10 @@ def collect_strata_metrics(
     ``http://192.168.5.220:8081/metrics`` on 2026-11-29 reports
     ``totals.prompt_tokens`` 53,794,067 against ``totals.reused``
     49,101,324 (91.3% reuse). ``requests[].reused`` ⊆
-    ``requests[].prompt_tokens`` is a different object, OBSERVED separately
-    in 12/12 ring entries of that scrape (``reused`` present 14 times,
-    ``cache_n`` absent entirely). The objects are not interchangeable — the
+    ``requests[].prompt_tokens`` is the ``requests`` ring, a different
+    object, OBSERVED separately in 12 of 12 ring entries of that scrape
+    (``reused`` present 14 times, ``cache_n`` absent entirely). The objects
+    are not interchangeable — the
     ``totals`` pair drives ``prefix_cache_hit_pct``,
     ``usage.prompt_cached_pct`` and the counter-delta fallback, the ring
     pair is the primary prompt rate — so citing one for the other is a
@@ -2231,9 +2232,9 @@ def collect_strata_metrics(
     # --- Usage (derived; the `totals` nesting — totals.reused ⊆
     #     totals.prompt_tokens — OBSERVED on that object: a 2026-11-29
     #     scrape reports 49,101,324 reused of 53,794,067 prompt tokens.
-    #     The ring-level nesting is a separate observation on a different
-    #     object (12/12 entries). One build, one date; neither is an
-    #     invariant) ---
+    #     The ring-level nesting is a separate observation on the
+    #     ``requests`` object (12 of 12 entries). One build, one date;
+    #     neither is an invariant) ---
     if gen_total is not None or prompt_total is not None:
         usage: dict[str, Any] = {}
         total = 0

@@ -10482,6 +10482,15 @@ def _read_doc(name: str) -> str:
             / "documentation" / name).read_text()
 
 
+def _read_code(relpath: str) -> str:
+    """A source file, read from the repo root. A doc invariant whose claims
+    also live in code comments and docstrings needs this: `documentation/`
+    is not where they are (see
+    test_strata_collector_claims_cite_their_own_object_numbers)."""
+    from pathlib import Path
+    return (Path(__file__).resolve().parent.parent / relpath).read_text()
+
+
 def _doc_prose(text: str) -> str:
     """Length-preserving paragraph join: every line break and its
     indentation becomes the SAME number of spaces, so a claim soft-wrapped
@@ -10674,6 +10683,20 @@ _DOC_VLLM_ANALOGY_RE = re.compile(
 # `observed` somewhere in the bullet proves nothing about WHICH pair was
 # observed, and the 12/12 ring count never read the `totals` pair.
 _DOC_NESTING_OBJECT_RE = re.compile(r"^([a-z][a-z0-9_]*)(?:\[\])?\.")
+# W26b: the measurement each strata object's own scrape reported, from the
+# 2026-11-29 read of http://192.168.5.220:8081/metrics
+# (docs/evidence/strata_totals_20261129.json). Naming the object is a SHAPE
+# check — `… is observed on the `totals` object — … reports 12 of 12 ring
+# entries` names `totals` and says nothing about the `totals` pair, so W26
+# passed a citation for the wrong object. Pinning the VALUES (and banning
+# the other object's vocabulary from the sentence) asserts the pairing, the
+# same rule this repo applies to labels, numerators and markers: a claim is
+# evidence only for what it actually measured.
+#   object -> (values that object's scrape reported, other object's words)
+_DOC_OBJECT_MEASUREMENT = {
+    "totals": (("53,794,067", "49,101,324"), ("ring",)),
+    "requests": (("12 of 12",), ("53,794,067", "49,101,324")),
+}
 # A sentence ends at a period followed by whitespace, so the dots INSIDE
 # `totals.prompt_tokens`, inside an engine URL and inside `91.3%` do not
 # cut an identifier in half.
@@ -10734,6 +10757,11 @@ def _strata_evidence_offender(doc: str, operand: str,
     makes `totals.reused ⊆ totals.prompt_tokens … observed in 12 of 12 ring
     entries` an offender: the sentence names `ring`, and the scrape that
     counted ring entries never read the `totals` pair.
+
+    W26b: naming the object is not citing it. The sentence must also carry
+    that object's measured values and none of the other object's vocabulary
+    (`_DOC_OBJECT_MEASUREMENT`), or a sentence that points at `totals` and
+    quotes the ring count still passes.
     """
     match = _DOC_NESTING_OBJECT_RE.match(operand)
     if match is None:
@@ -10746,15 +10774,31 @@ def _strata_evidence_offender(doc: str, operand: str,
     claim_start = start - begin
     pair = _DOC_NESTED_PAIR_RE.search(doc, start, stop)
     claim_stop = (pair.end() if pair else end) - begin
+    pin = _DOC_OBJECT_MEASUREMENT.get(obj)
+    if pin is None:
+        return (f"{operand!r} names {obj!r}, a strata object with no entry "
+                "in _DOC_OBJECT_MEASUREMENT — add the values its own scrape "
+                "reported instead of letting the claim pass unpinned")
+    must, must_not = pin
     for s_begin, s_end in _doc_sentence_spans(para):
         if s_end <= claim_start:
             continue
         sentence = para[s_begin:claim_start] + para[claim_stop:s_end]
-        if _DOC_EVIDENCE_MARKER in sentence:
-            return None if obj in sentence else (
-                f"the {operand!r} claim's evidence "
-                f"({sentence.strip()!r}) never names {obj!r} — it is "
-                "evidence for a different object")
+        if _DOC_EVIDENCE_MARKER not in sentence:
+            continue
+        if obj not in sentence:
+            return (f"the {operand!r} claim's evidence "
+                    f"({sentence.strip()!r}) never names {obj!r} — it is "
+                    "evidence for a different object")
+        missing = [v for v in must if v not in sentence]
+        borrowed = [v for v in must_not if v in sentence]
+        if missing or borrowed:
+            return (f"the {operand!r} claim's evidence "
+                    f"({sentence.strip()!r}) is not that object's "
+                    f"measurement: it must carry {list(must)} and none of "
+                    f"{list(must_not)}; missing {missing}, borrowed "
+                    f"{borrowed}")
+        return None
     return (f"no sentence at or after the {operand!r} claim carries the "
             f"{_DOC_EVIDENCE_MARKER!r} marker")
 
@@ -10804,9 +10848,28 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
     so each claim now cites its own object's numbers. A symbol claim whose
     operand names an object must therefore carry its marker in a sentence
     that names that object, with the nested pair itself excluded — the word
-    `observed` alone is not evidence. **M1:** cite the ring evidence for the
-    `totals` claim → FAIL. A strata claim may not substitute the analogy for
-    the observation."""
+    `observed` alone is not evidence.
+
+    W26b: naming the object was still only a check on the CITATION'S SHAPE.
+    Replacing the totals numbers with the ring count — `… is **observed**
+    on the `totals` object — a read-only scrape … reports **12 of 12 ring
+    entries**, i.e. 91.3% reuse` — left the suite GREEN at 451, because
+    "on the `totals` object" names the object no matter what the sentence
+    then cites. The rule now pins the measured values
+    (`_DOC_OBJECT_MEASUREMENT`) and bans the other object's vocabulary from
+    the sentence: assert the pairing, not the presence of a name. **M1:**
+    cite the ring evidence for the `totals` claim → FAIL (no
+    `53,794,067`/`49,101,324`, and `ring` is the other object's word).
+    **M2:** swap the numbers between the two sentences → FAIL (each loses
+    its own measurement and gains the other's). A strata claim may not
+    substitute the analogy for the observation.
+
+    Scope: this scan reads `documentation/*.md` only — the premise-marker
+    and analogy rules of W25b read every paragraph that says `nested`, and
+    pointed at a collector they would indict prose unrelated to strata's
+    nesting. The object rule alone is applied to the two code sites in
+    collectors/llm.py by
+    test_strata_collector_claims_cite_their_own_object_numbers."""
     offenders = []
     seen = []
     for name in _TRACKED_DOCS:
@@ -10860,10 +10923,61 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
         "scraped; 401). Strata's nesting is OBSERVED, on two objects with "
         "two separate scrapes: `totals.reused ⊆ totals.prompt_tokens "
         "`(2026-11-29: 49,101,324 of 53,794,067) and `requests[].reused ⊆ "
-        "requests[].prompt_tokens` (12/12 ring entries) — mark each claim "
-        "with the matching word, name its object next to that evidence, and "
+        "requests[].prompt_tokens` (12 of 12 ring entries) — mark each claim "
+        "with the matching word, carry that object's own numbers next to "
+        "that evidence, and "
         f"do not justify strata by vLLM; found "
         f"{list(dict.fromkeys(offenders))}")
+
+
+def test_strata_collector_claims_cite_their_own_object_numbers():
+    """W26b (code-site invariant): the strata evidence sites in
+    collectors/llm.py — the `collect_strata_metrics` docstring and the
+    usage comment — must satisfy the SAME object-evidence rule the docs
+    scan enforces, pinned values included.
+
+    Why a second test instead of adding collectors/llm.py to
+    `_TRACKED_DOCS`: that scan is three rules, and two of them (premise
+    marker per claim, vLLM-analogy ban) fire on every paragraph that says
+    `nested`/`subset`. Pointed at a 2.9k-line collector they indict prose
+    that has nothing to do with strata's nesting — the LiteLLM note at
+    `collectors/llm.py:1464` legitimately reads `unlike vLLM's nested
+    cached ⊂ prompt accounting`, and the rate-window comment at :2092
+    mentions `reused` without being a nesting claim. Rewriting that is a
+    different week's change, so only the object rule transfers here, and it
+    is applied to `reused` symbol claims (strata's operand) only.
+
+    It has to transfer, because W26 got the code site wrong in exactly the
+    way M1 mutates the doc: the docstring's ring claim read `OBSERVED
+    separately in 12/12 ring entries of that scrape` and never named the
+    `requests` object at all — invisible purely because no test read the
+    file (fixed here: it names the `requests` ring and carries 12 of 12).
+    A rule that only guards `documentation/` is a rule about where the
+    sentence lives, not about the claim.
+    """
+    doc = _read_code("collectors/llm.py")
+    prose = _doc_prose(doc)
+    offenders = []
+    checked = []
+    for m in _DOC_NESTING_SYMBOL_RE.finditer(prose):
+        operand = m.group(1).strip("`").lower()
+        if "reused" not in operand:
+            continue
+        line = doc[:m.start()].count("\n") + 1
+        checked.append(f"collectors/llm.py:{line} {operand}")
+        bad = _strata_evidence_offender(doc, operand, m.start(), m.end())
+        if bad:
+            offenders.append(f"collectors/llm.py:{line} {bad}")
+    assert len(checked) >= 2, (
+        "W26b: this scan is vacuous unless collectors/llm.py carries both "
+        f"strata object claims (`totals.reused`, `requests[].reused`); "
+        f"found {checked}")
+    assert not offenders, (
+        "W26b: the strata nesting claims in collectors/llm.py must cite "
+        "their own object's measurement, as documentation/llm-backends.md "
+        "does — the `totals` pair with 53,794,067 / 49,101,324 and no "
+        "mention of the ring, the `requests` ring with 12 of 12 and neither "
+        f"totals counter; found {offenders}")
 
 
 def test_llm_backends_doc_makes_no_universal_rate_basis_claim():
