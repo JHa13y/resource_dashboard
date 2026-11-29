@@ -155,7 +155,11 @@ Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
   (idle / reading / generating) from `live`.
 - Per-slot context bars from `live.slots` (idle slots show the KV prefix they hold),
   free/total batch slots, spec-decode (MTP) accept rate from `totals.drafts_*`.
-- KV prefix reuse % (`totals.reused` ⊂ `totals.prompt_tokens`, nested like vLLM's cached accounting).
+- KV prefix reuse % (`totals.reused` ⊆ `totals.prompt_tokens`). That nesting is **observed**, not
+  assumed: a live scrape of `http://192.168.5.220:8081/metrics` showed `reused` ⊆ `prompt_tokens`
+  in **12 of 12** ring entries (`reused` present 14 times, `cache_n` absent entirely). Evidence
+  from one build on one date — not an invariant, and not borrowed from vLLM, whose cached nesting
+  is an unverified **premise** (see the vLLM bullet above).
 - TTFT / E2E / ITL as windowed means over newly finished entries of the `requests` ring
   buffer (`prompt_ms` / `duration_s` / `decode_tok_s`).
 - Usage summary: total/gen tokens, prompt-cached %, uptime from `totals.since`.

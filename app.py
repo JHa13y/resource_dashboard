@@ -437,7 +437,6 @@ def _validate_llms(entries: Any, fail,
                 f"target is scraped without credentials — remove the key, "
                 f"or expect a 401 from an engine that requires one")
         primary = entry.get("primary", False)
-        primary = entry.get("primary", False)
         if not isinstance(primary, bool):
             fail(f"llms[{i}].primary must be a boolean")
         if primary:

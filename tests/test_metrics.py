@@ -10498,6 +10498,131 @@ def _doc_section(doc: str, heading: str) -> str:
     return _doc_prose(doc[start:nxt if nxt > 0 else len(doc)])
 
 
+# W25b: a nesting claim is only worth its evidence, and the two backends
+# that make one are NOT in the same evidentiary state. vLLM's
+# `cached ⊂ prompt_tokens_total` is a PREMISE — its `/metrics` answers
+# 401 here, so nothing in this repo has ever read one — while strata's
+# `reused ⊆ prompt_tokens` is OBSERVED (a live scrape, the subset holding
+# in 12 of 12 ring entries). Borrowing vLLM's phrasing for strata imported
+# vLLM's uncertainty into the better-evidenced claim, and a doc reader
+# cannot tell the two apart without a marker. Two markers, because they
+# mean two different things: a rule we rely on unobserved, vs a
+# measurement one build made on one date.
+_DOC_NESTING_SYMBOL_RE = re.compile(r"([A-Za-z0-9_.`]+)\s*[\u2282\u2286]")
+# The same claim in prose, for a doc that drops the symbol. Only read in a
+# paragraph that also names one of the two operands, so `an upstream's own
+# systems array is never nested` (api.md) stays out of scope.
+_DOC_NESTING_WORDING_RE = re.compile(r"\bsubset\b|\bnest(?:ed|ing)\b", re.I)
+_DOC_PREMISE_MARKER = "premise"
+_DOC_EVIDENCE_MARKER = "observed"
+# A strata nesting claim justified by vLLM rather than by its own scrape.
+_DOC_VLLM_ANALOGY_RE = re.compile(
+    r"(?:like|as in|same as|mirrors|inherited from)\s+`?vllm|vllm[- ]style",
+    re.I)
+
+
+# Where a claim's own statement ends: a blank line, or the next
+# top-level bullet. A blank-line block is too wide here — these docs are
+# long bullet lists with no blank lines between items, so the whole list
+# would read as one claim and every bullet would inherit its neighbours'
+# markers (and its operands, which is how `systems array is never nested`
+# in api.md got classified as a strata claim).
+_DOC_BLOCK_BREAK_RE = re.compile(r"\n[ \t]*\n|(?<=\n)- ")
+
+
+def _doc_paragraph(doc: str, start: int, end: int) -> str:
+    """The bullet or paragraph that holds [start, end) — one claim, one
+    scope. Offsets come from `_doc_prose(doc)`, which is length-preserving,
+    so they index the raw text as well.
+
+    Wider than `_doc_clause` on purpose: the marker sits in the
+    neighbouring sentence (`on the premise that cached ⊂ …`, then
+    `**That premise is unverified**`), so a clause scope would demand a
+    marker per sentence instead of one per claim."""
+    begin = 0
+    for m in _DOC_BLOCK_BREAK_RE.finditer(doc):
+        if m.start() >= start:
+            break
+        begin = m.end()
+    stop = len(doc)
+    nxt = _DOC_BLOCK_BREAK_RE.search(doc, end)
+    if nxt:
+        stop = nxt.start()
+    return doc[begin:stop]
+
+
+def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
+    """W25b (docs invariant): every subset/nesting claim in the tracked
+    docs must carry the marker that matches ITS OWN backend's evidence.
+
+    The defect was not a wrong number, it was a borrowed hedge: strata's
+    bullet read `totals.reused ⊂ totals.prompt_tokens, nested like vLLM's
+    cached accounting`, which is the better-evidenced claim citing the
+    worse-evidenced one as its authority. vLLM has never been scraped
+    successfully here (`401 missing or wrong API key`), so its nesting is
+    a premise with a falsification condition (collectors/llm.py,
+    `collect_vllm_metrics` docstring — kept in that ONE place). Strata's
+    nesting was observed in a live scrape: the subset held in 12 of 12
+    ring entries. Neither is an invariant, but they are not equally
+    uncertain, and a reader who cannot tell them apart will either trust a
+    guess or distrust a measurement.
+
+    So: classify each claim by the operand on the left of the subset
+    symbol (`reused` → strata, `cached` → vLLM), then require the strata
+    claim to carry the evidence marker and the vLLM claim to carry the
+    premise marker, in the same paragraph. Deleting either marker fails
+    (M1). A strata claim may not substitute the analogy for the
+    observation."""
+    offenders = []
+    seen = []
+    for name in _TRACKED_DOCS:
+        doc = _read_doc(name)
+        assert doc.strip(), f"W25b: documentation/{name} is empty"
+        prose = _doc_prose(doc)
+        claims = [(m.group(1).strip("`").lower(), m.start(), m.end())
+                  for m in _DOC_NESTING_SYMBOL_RE.finditer(prose)]
+        # Prose-form claims, classified by whichever operand the paragraph
+        # names (no symbol to read the left operand off).
+        for m in _DOC_NESTING_WORDING_RE.finditer(prose):
+            para = _doc_paragraph(doc, m.start(), m.end()).lower()
+            operand = ("reused" if "reused" in para
+                       else "cached" if "cached" in para else "")
+            if operand:
+                claims.append((operand, m.start(), m.end()))
+        for operand, start, end in claims:
+            if "reused" in operand:
+                backend, marker = "strata", _DOC_EVIDENCE_MARKER
+            elif "cached" in operand:
+                backend, marker = "vLLM", _DOC_PREMISE_MARKER
+            else:
+                continue
+            para = _doc_paragraph(doc, start, end).lower()
+            line = doc[:start].count("\n") + 1
+            where = f"documentation/{name}:{line}"
+            seen.append(f"{where} {backend}")
+            if marker not in para:
+                offenders.append(
+                    f"{where} states a {backend} nesting claim without the "
+                    f"{marker!r} marker")
+            if backend == "strata":
+                analogy = _DOC_VLLM_ANALOGY_RE.search(para)
+                if analogy:
+                    offenders.append(
+                        f"{where} justifies the strata nesting by analogy "
+                        f"to vLLM ({analogy.group(0)!r}) instead of by the "
+                        "scrape that observed it")
+    assert len({s.split()[-1] for s in seen}) == 2, (
+        "W25b: this scan is vacuous unless the tracked docs carry BOTH a "
+        f"vLLM and a strata nesting claim; found {seen}")
+    assert not offenders, (
+        "W25b: a nesting claim must say what its evidence is. vLLM's "
+        "cached ⊂ prompt_tokens_total is an unverified PREMISE (never "
+        "scraped; 401) and strata's reused ⊆ prompt_tokens is OBSERVED "
+        "(live scrape, 12/12 ring entries) — mark each claim with the "
+        f"matching word, and do not justify strata by vLLM; found "
+        f"{list(dict.fromkeys(offenders))}")
+
+
 def test_llm_backends_doc_makes_no_universal_rate_basis_claim():
     """W20a (docs invariant): no clause of `llm-backends.md` may attach a
     universal quantifier over the backend set to rate-basis vocabulary.

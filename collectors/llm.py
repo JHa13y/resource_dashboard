@@ -1242,8 +1242,11 @@ def collect_vllm_metrics(
         if d_req > 0:
             d_ttft = max(0.0, ttft_sum - prev["ttft_sum"])
             if d_ttft > 0:
-                # Uncached tokens only (cached is a SUBSET of prompt
-                # total): mirrors the llama per-request semantics.
+                # Uncached tokens only, on the nested-cached PREMISE:
+                # cached ⊂ prompt_total is assumed, never observed (the
+                # falsification condition lives in the
+                # collect_vllm_metrics docstring — do not restate it
+                # here). Mirrors the llama per-request semantics.
                 d_prompt = max(0.0, prompt_total - prev["prompt"])
                 # W25 (F6): same clamp as the raw fallback above. A cached
                 # counter that steps backwards while prompt grows made the
@@ -1928,10 +1931,15 @@ def collect_strata_metrics(
     or non-JSON) keeps the <=15 s stale hold, mirroring the
     vLLM/LiteLLM collectors. Never raises.
 
-    Counter semantics: ``totals.reused`` is a SUBSET of
-    ``totals.prompt_tokens`` (nested KV prefix reuse, vLLM-style
-    accounting), so the usage total is ``prompt_total + gen_total`` (NOT
-    + reused). Restart resets the counters -> one 0.0 rate tick.
+    Counter semantics: ``totals.reused`` ⊆ ``totals.prompt_tokens`` —
+    OBSERVED, not assumed: a live scrape showed the subset holding in
+    12/12 ring entries (``reused`` present 14 times, ``cache_n`` absent
+    entirely). That is evidence from one build on one date, not an
+    invariant. It is NOT borrowed from vLLM — whose cached nesting is an
+    unverified premise (see ``collect_vllm_metrics``) — so citing vLLM
+    here would dress a measurement in someone else's uncertainty. The
+    usage total is therefore ``prompt_total + gen_total`` (NOT + reused).
+    Restart resets the counters -> one 0.0 rate tick.
 
     Latency lines come from the request ring buffer: requests whose
     ``time`` (epoch s) exceeds the previous scrape's watermark contribute
@@ -2211,7 +2219,9 @@ def collect_strata_metrics(
                 out["gen_tokens_per_s"] = decode
     req_watermark = max(seen_times) if seen_times else watermark
 
-    # --- Usage (derived; Strata totals are NESTED: reused ⊂ prompt) ---
+    # --- Usage (derived; strata reused ⊆ prompt: OBSERVED in a live
+    #     scrape, 12/12 ring entries — one build, one date, not an
+    #     invariant) ---
     if gen_total is not None or prompt_total is not None:
         usage: dict[str, Any] = {}
         total = 0
