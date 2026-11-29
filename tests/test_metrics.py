@@ -2810,8 +2810,8 @@ def test_collect_vllm_raw_prompt_rate_excludes_cached():
     per-request sample (cached ⊂ prompt_tokens_total).
 
     `rates` must stay empty or the windowed mean overwrites the value under
-    test (`if rates:` at collectors/llm.py:1209), and a fixture that lets a
-    completion sample fire passes on unmutated HEAD. So
+    test (the `rates` gate, `if rates:` at collectors/llm.py:1261), and a
+    fixture that lets a completion sample fire passes on unmutated HEAD. So
     `request_success_total` is held flat at 5 → Δreq == 0 → no sample, and
     the emitted gauge IS the raw fallback: (400 − 390) / 2 s = 5.0. Drop the
     cached subtraction and it reads 200.0 (M2)."""
@@ -7797,8 +7797,8 @@ def test_repr_distinguishes_an_empty_token_from_a_set_one(reset_strata_state):
     """W27 item 4 (M5): ``token: ""`` must not render as ``<set>``.
 
     ``__repr__`` masked on ``value is not None``, but every collector gates
-    on TRUTHINESS (``collectors/llm.py:1976``:
-    ``{"Authorization": …} if token else {}``) and ``_validate_llms``
+    on TRUTHINESS (``collectors/llm.py:1976``: ``Authorization`` sent only
+    ``if token else {}``) and ``_validate_llms``
     accepts an empty string (it only rejects a non-string). So an operator
     debugging a 401 read ``token=<set>`` in a debug line, concluded the
     credential was configured, and the wire was sending no ``Authorization``
@@ -10521,8 +10521,9 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     #
     # W18b narrows it. The bare ban forbade a TRUE fact: the fallback is
     # real, and before the first completed request the shipped value IS
-    # the cached+uncached live rate (collectors/llm.py:680 vs :781,
-    # documentation/llm-backends.md:23-24), so the strictly more accurate
+    # the cached+uncached live rate (collectors/llm.py:680 vs :781, and
+    # the llama.cpp bullet of documentation/llm-backends.md), so the
+    # strictly more accurate
     # tooltip `uncached last-5 mean (cached+uncached before the first
     # request)` failed it — the assertion could not tell "the definition
     # is X" from "the fallback is X", and it blocked the same class of
@@ -11337,11 +11338,12 @@ def test_strata_collector_claims_cite_their_own_object_numbers():
     `_TRACKED_DOCS`: that scan is three rules, and two of them (premise
     marker per claim, vLLM-analogy ban) fire on every paragraph that says
     `nested`/`subset`. Pointed at a 2.9k-line collector they indict prose
-    that has nothing to do with strata's nesting — the LiteLLM note at
-    `collectors/llm.py:1464` legitimately reads `unlike vLLM's nested
-    cached ⊂ prompt accounting`, and the rate-window comment at
-    :2096-2116 mentions `reused` without being a nesting claim. Rewriting that is a
-    different week's change, so only the object rule transfers here, and it
+    that has nothing to do with strata's nesting — the LiteLLM note in
+    `collect_litellm_metrics` legitimately reads `unlike vLLM's nested
+    cached ⊂ prompt accounting`, and the W20b rate-window comment inside
+    `collect_strata_metrics` mentions `reused` without being a nesting
+    claim. Rewriting that is a different week's change, so only the object
+    rule transfers here, and it
     is applied to `reused` symbol claims (strata's operand) only.
 
     It has to transfer, because W26 got the code site wrong in exactly the
@@ -11590,6 +11592,35 @@ def test_doc_object_rule_checks_the_marker_sentence_not_the_span():
 _GITIGNORED_CITE_RE = re.compile(r"(?<![\w./-])docs/[A-Za-z0-9_.-]")
 
 
+def _git_tracked_files() -> tuple[Path, list[str]]:
+    """The repository root and the files `git` tracks in it.
+
+    Shared by the repository invariants (a gitignored citation, a drifting
+    line number): the rule is about the repository, so the scan runs over
+    `git ls-files`, not a hand-kept list — a new tracked file carrying the
+    same defect is the same defect, wherever it lands.
+    """
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    try:
+        # `Popen`, not `subprocess.run`: the autouse `no_real_nvidia` fixture
+        # replaces `run` with a mock for every test in this file, and that
+        # patch is about GPU CLIs, not about git.
+        with subprocess.Popen(["git", "-C", str(root), "ls-files", "-z"],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            out, err = proc.communicate()
+            code = proc.returncode
+    except OSError as exc:  # no git binary on PATH
+        raise AssertionError(
+            f"cannot enumerate the tracked files ({exc}); these are "
+            "repository invariants, so they cannot be checked without git"
+        ) from exc
+    assert code == 0, f"git ls-files failed: {err}"
+    return root, [name for name in out.split("\0") if name]
+
+
 def test_tracked_files_never_cite_a_gitignored_path():
     """W28 item 1 (repository invariant): no tracked file may cite a path
     under a gitignored directory.
@@ -11618,25 +11649,7 @@ def test_tracked_files_never_cite_a_gitignored_path():
 
     **W28 M1:** restore that pointer to the collector comment → FAIL.
     """
-    import subprocess
-
-    root = Path(__file__).resolve().parent.parent
-    try:
-        # `Popen`, not `subprocess.run`: the autouse `no_real_nvidia` fixture
-        # replaces `run` with a mock for every test in this file, and that
-        # patch is about GPU CLIs, not about git.
-        with subprocess.Popen(["git", "-C", str(root), "ls-files", "-z"],
-                              stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True) as proc:
-            out, err = proc.communicate()
-            code = proc.returncode
-    except OSError as exc:  # no git binary on PATH
-        raise AssertionError(
-            f"W28: cannot enumerate the tracked files ({exc}); the "
-            "gitignored-citation rule is a repository invariant, so it "
-            "cannot be checked without git") from exc
-    assert code == 0, f"W28: git ls-files failed: {err}"
-    files = [name for name in out.split("\0") if name]
+    root, files = _git_tracked_files()
     # W29 item 4: one element satisfies `assert files`, and a wrong repo
     # root would supply plenty. Name the files the scan exists to police.
     assert {"collectors/llm.py", "app.py",
@@ -11674,6 +11687,151 @@ def test_tracked_files_never_cite_a_gitignored_path():
         "provenance is not in the repository — move what matters into "
         f"`documentation/`, or say the source is untracked without naming "
         f"a path; found {offenders}")
+
+
+# A citation of the form `path/to/file.ext:NNNN`, optionally a range
+# `:NNNN-NNNN`. Three shapes are deliberately NOT matched and are logged as
+# blind spots rather than fixed: a bare `:NNNN` continuation (no file to
+# resolve it against), an absolute path, and a reference by heading.
+_LINE_CITE_RE = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9_./-]+\.(?:py|md|html|js|json|css|sh))"
+    r":(\d{1,6})(?:\s*-\s*(\d{1,6}))?")
+
+# A backticked NAME: `some_name`. Deliberately strict — a code span holding
+# punctuation (`if rates:`, `class="x"`) names nothing the guard could
+# search for, so it stays unguarded rather than inventing a false positive.
+_CITED_NAME_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{3,})`")
+
+# How far a cited line may sit from the name the citing line pairs with it.
+# Six lines is what one inserted comment block looks like, and that is
+# exactly the drift this session kept re-fixing.
+_CITE_PROXIMITY_S = 5
+
+
+def _line_citation_audit(root: Path,
+                         files: list[str]) -> tuple[list[str], int, set[str]]:
+    """Check every `path.ext:NNNN` citation in `files`.
+
+    Returns (offenders, citations, citing files). Each offender names the
+    CITATION (`citing_file:citing_line -> what is wrong`), never a count:
+    "3 offenders" tells a reader nothing they can act on.
+    """
+    offenders: list[str] = []
+    citations = 0
+    citing: set[str] = set()
+    target_lines: dict[str, list[str] | None] = {}
+    for rel in files:
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text()
+        except UnicodeDecodeError:
+            continue  # a binary asset cannot carry a prose citation
+        for number, line in enumerate(text.splitlines(), 1):
+            for cite in _LINE_CITE_RE.finditer(line):
+                citations += 1
+                citing.add(rel)
+                target = cite.group(1)
+                start = int(cite.group(2))
+                end = int(cite.group(3) or cite.group(2))
+                where = f"{rel}:{number} {cite.group(0)}"
+                if target not in target_lines:
+                    try:
+                        target_lines[target] = (root / target).read_text(
+                        ).splitlines()
+                    except (OSError, UnicodeDecodeError):
+                        target_lines[target] = None
+                lines = target_lines[target]
+                if lines is None:
+                    offenders.append(
+                        f"{where} -> {target} is not a readable tracked "
+                        "file, so the citation cannot be followed")
+                    continue
+                dead = sorted({n for n in (start, end)
+                               if n < 1 or n > len(lines)
+                               or not lines[n - 1].strip()})
+                if dead:
+                    offenders.append(
+                        f"{where} -> {target} has {len(lines)} lines and "
+                        f"line(s) {dead} are past the end or blank")
+                    continue
+                names = _CITED_NAME_RE.findall(line)
+                if names:
+                    window = "\n".join(
+                        lines[max(0, start - 1 - _CITE_PROXIMITY_S):
+                              end + _CITE_PROXIMITY_S])
+                    offenders += [
+                        f"{where} -> `{name}` does not appear within "
+                        f"±{_CITE_PROXIMITY_S} lines of "
+                        f"{target}:{start}-{end}"
+                        for name in names if name not in window]
+    return offenders, citations, citing
+
+
+def test_line_number_citations_land_where_they_claim():
+    """W29b item 3 (repository invariant): a `path.ext:NNNN` citation must
+    still point at a real, non-blank line — and, when the citing line names
+    a backticked identifier, at that identifier's neighbourhood.
+
+    Line numbers here have been re-fixed three times this session and each
+    fix drifted again within one commit: `_PEER_PROJECTION_KEYS` was cited
+    at collectors/llm.py line 2848 when the tuple starts at 2847, and the
+    strata rate-window comment at lines 2096-2116 when it runs to 2121.
+    That is not carelessness, it is arithmetic against a moving target, so
+    the rule the scan enforces is the rule the docs now follow: **cite the
+    symbol when the target has a name** — grep finds it and it cannot
+    drift — and keep a line number only for an inline statement that has
+    no name, paired with a backticked token from that line.
+
+    Per citation, in every tracked file:
+      * `NNNN` is within the cited file's line count — **M3:** cite a line
+        past end-of-file → FAIL;
+      * that line is not blank (a blank line is what a one-line drift
+        lands on, and it is what collectors/llm.py line 1209 was);
+      * where the citing line also carries a backticked identifier of 4+
+        characters, that identifier appears within ±5 lines of the cited
+        range — **M2:** move a cited definition six lines without updating
+        its citation → FAIL.
+
+    Both halves ship. The proximity half is narrow by construction: it
+    fires only where a citation and a backticked name share a line, which
+    is the pairing the rule asks for, and widening it to every backticked
+    token on a citing line indicts prose that never claimed proximity.
+
+    Anti-vacuity is the sibling's standard and for the same reason: a scan
+    over the wrong root finds nothing and passes. Counting citations would
+    not catch it — this suite alone carries enough to satisfy any floor —
+    so the test names the files whose citations it must have read.
+
+    What it cannot do (logged, not fixed): a citation to a line that
+    exists, is non-blank, and says something else entirely still passes —
+    this is a drift guard, not a semantics check. The W18b comment that
+    points at a `gauge-label llm-summary-label` class in the HTML is that
+    case: the line exists and is non-blank, and no such class ships. Only
+    a reader caught it.
+    """
+    root, files = _git_tracked_files()
+    offenders, citations, citing = _line_citation_audit(root, files)
+    # Anti-vacuity, the sibling standard: a wrong root enumerates nothing
+    # useful, and an empty scan passes. Counting citations is not enough —
+    # this suite alone carries enough of them to satisfy any floor — so name
+    # the files the rule exists to police.
+    assert {"app.py", "tests/test_metrics.py",
+            "documentation/DECISIONS.md"} <= citing, (
+        f"W29b: the citation scan ran over {len(files)} tracked files and "
+        f"found citations in {sorted(citing)}; a scan that reads none of "
+        "the files that carry them is not a passing rule")
+    assert citations >= 10, (
+        f"W29b: the citation scan checked {citations} citations out of "
+        f"{len(files)} tracked files; a scan that finds nothing is not a "
+        "passing rule")
+    assert not offenders, (
+        "W29b: a `path.ext:NNNN` citation no longer lands where it claims. "
+        "If the target has a name, cite the name — `symbol_name` "
+        "(optionally with the file) is findable by grep and cannot drift. "
+        "If it has no name, fix the number and pair it with a backticked "
+        f"token from that line; found {offenders}")
 
 
 def test_llm_backends_doc_makes_no_universal_rate_basis_claim():
@@ -13903,12 +14061,12 @@ def test_w25_per_key_disclosure_covers_every_summed_key():
     The W24 docstring's case "(f)" claimed a PEER system "always" looked
     zero-contributor because "the fleet projection carries no prompt rate".
     FALSE, and retired with the rest of the merged-suffix shape:
-    `_PEER_PROJECTION_KEYS` includes `llms` (collectors/llm.py:2848) and
-    forwards it whole (`:2890`), so a peer's entries DO carry
-    `prompt_tokens_per_s`. The projection that lacks it is the LOCAL
-    system's `systems[].metrics.llms[]` (app.py:852-857), which
-    renderLlmSummary never sees — it reads the top-level payload through
-    detailMetrics().
+    `_PEER_PROJECTION_KEYS` (`collectors/llm.py`) includes `llms` and
+    `collect_upstream_metrics` forwards it whole, so a peer's entries DO
+    carry `prompt_tokens_per_s`. The projection that lacks it is the
+    LOCAL system's `systems[].metrics.llms[]`, built by
+    `_fleet_llm_entry` (app.py), which renderLlmSummary never sees — it
+    reads the top-level payload through detailMetrics().
 
     Executed locally in node (not part of CI, same harness shape as the
     W9/W10 throwaway checks): strata-up + vllm-up-without-a-prompt-rate

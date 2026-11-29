@@ -62,11 +62,11 @@ re-fabricating `0.0` on a vLLM reset tick, and extending the operand check
 to strata (or any other backend) without an owner decision about what a
 reset tick means.
 
-## One cached operand, four missing-value policies
+## One cached operand, three missing-value policies
 
 `cached` (vLLM, llama) and `reused` (strata) are one operand — the
 KV-cache share of the prompt counter — and when it is MISSING, the
-aggregate paths do four deliberately different things.
+aggregate paths do three deliberately different things.
 
 **The nesting is a premise, not a fact (W25, F9).** Every uncached path
 below assumes `cached ⊂ prompt_tokens_total`, so that `prompt − cached`
@@ -97,37 +97,35 @@ correct.
   (`collectors/llm.py:506-508`) never reads
   `llamacpp:prompt_tokens_cached_total`, and the per-request ring or the
   slot live rate replaces it **only when those produce a value**
-  (`:792-794`). That is the fourth policy — "emit cached-inclusive, hope a
-  later uncached path overwrites it" — and it is the shape W24 removed
-  from vLLM. It was undocumented until W25 and is still shipped: this
+  (`:792-794`). That is a policy of its own — "emit cached-inclusive,
+  hope a later uncached path overwrites it" — and it is the shape W24
+  removed from vLLM. It was undocumented until W25 and is still shipped: this
   entry records it, it does not authorise it. The asymmetry that leaves
   llama's *live* slot rate honest: `n_prompt_tokens_processed` is already
   the uncached counter (`:679-691`), so that path needs no operand at all.
-- **strata's request ring counts a missing per-entry `reused` as
-  ZERO**, which overstates fresh tokens. That makes strata the odd one
-  out — vLLM's fallback and ring now agree. **The argument for it:**
-  inside one ring entry `prompt_tokens` is present and authoritative —
-  the entry IS one completed request — so an entry with no `reused`
-  reads as "this request reused nothing", and zero is the value that
-  sentence means. Dropping such a sample instead would silently shrink
-  the Σ fresh / Σ `prompt_ms` window: the tile would still read "(last 5
-  reqs)" while averaging four, and nothing on screen separates "no reuse
-  reported" from "fewer completions". The same choice across a
-  cross-scrape delta would be a different claim — there an absent
-  `totals.reused` means the build exports no such counter, so the
-  uncached delta is unknown and the fallback emits `–`. **What the
-  artifact supports:** the tracked scrape
+- **strata's request ring OMITS too (since W29)**: an entry with no
+  `reused` appends no sample, so the ring can never contribute a
+  cached-inclusive numerator. It used to count a missing `reused` as
+  ZERO, which overstates fresh tokens, and the argument that justified
+  it — inside one ring entry `prompt_tokens` is present and
+  authoritative, the entry IS one completed request, so a missing
+  `reused` reads as "this request reused nothing" — is retired with the
+  policy it justified. **The criterion both strata paths now share:**
+  `totals` is a **capability surface** — a missing counter means the
+  build does not export it; a ring entry is a **datum surface** — a
+  missing field could mean the event had none. No scrape of this build
+  tells the two readings apart, so neither path guesses zero and `–`
+  means unknown. **What the artifact supports:** the tracked scrape
   (`documentation/evidence/strata_totals_20261129.json`, 2026-11-29)
   shows every `$.requests[].` entry carrying `reused` — 12 of 12,
-  smallest 67,025, none of them zero — so the zero-on-absent branch has
-  never fired on the only scrape this repository holds. That counts how
-  OFTEN the branch runs; it says nothing about whether the policy is
-  right, and it is not verification of it. The entry-shape reading above
-  is the support, and no scrape of this build can test it, because no
-  entry here lacks `reused`. An earlier revision of this bullet offered
-  the frequency count as verification of the policy and cited a zero
-  entry the artifact does not contain; W27 removed the citation, W28
-  separates the two claims.
+  smallest 67,025, none of them zero — so the omit branch has never
+  fired on the only scrape this repository holds. That counts how OFTEN
+  the branch runs; it says nothing about whether the policy is right,
+  and it is not verification of it. An earlier revision of this bullet
+  offered the frequency count as verification of the zero-on-absent
+  policy and cited a zero entry the artifact does not contain; W27
+  removed the citation, W28 separated the two claims, W29 replaced the
+  policy.
 - **llama's per-request ring SKIPS THE SAMPLE** when
   `n_prompt_tokens_processed` is 0: a fully-cached request did no
   prefill work, so there is no rate to record. That gate is on the
@@ -136,11 +134,17 @@ correct.
 **Why:** each path is verified against a different engine, and the one
 that could invent a flattering number on a busy cached-heavy engine
 (vLLM's ring) is the one that had to give up its extra sample. **It
-forbids:** unifying the four without an owner decision, and any path that
+forbids:** unifying the three without an owner decision, and any path that
 emits a cached-inclusive prompt rate because the uncached one is unknown —
 including a ring that samples anyway and then overwrites the omission.
-llama's `/metrics` delta is a standing exception to that prohibition,
-recorded here so it stops being invisible; closing it is an owner call.
+Since W29 the only path in this section that still treats an ABSENT
+operand as zero is llama's `/metrics` delta above: a standing exception to
+the prohibition above, recorded as an owner call, exactly as its
+first-scrape `setdefault` `0.0` is recorded under "Missing metric =
+omitted, never null". So a reader holding the headline rule can place any
+`0` this section describes: it is never the `active_requests` measurement,
+and it is either one of those two recorded exceptions or the forbidden
+case.
 
 ## Queued and Deferred are never summed
 
