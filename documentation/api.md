@@ -66,7 +66,10 @@ Notes:
   backend string changes, and the implicit legacy target is configured `auto` while its healthy
   entries say `vllm`/`llama` — emitting `auto` would blank that engine's chart and its
   fleet-chart line on every down→up transition. A target that has never resolved a backend
-  omits the key (absent = unknown). `count_in_fleet_total` appears **only when false** (absent = counted,
+  omits the key, and the client reads an absent backend as **unchanged** (W23), keeping the
+  backend it already had for that target — not as `llama`. (It used to default it, which reset
+  a target's history on a dashboard restart during an outage: the page's per-target state
+  outlives the server process.) `count_in_fleet_total` appears **only when false** (absent = counted,
   so version skew is safe in both directions); fleet consumers (strip, chart, total)
   omit those entries — a system whose targets are all excluded sums to a null gap,
   not a zero.
@@ -181,7 +184,7 @@ Notes:
     "llm": "RuntimeError(\"can't start new thread\")"   // the batch LLM cycle
   },
   "upstream_removed": 0,            // upstreams dropped after N consecutive failures
-  "config_warnings": [ "…" ]         // unknown llms: per-entry keys (ignored); ABSENT when clean
+  "config_warnings": [ "…" ]         // ignored llms: keys + reserved names; ABSENT when clean
 }
 ```
 
@@ -190,10 +193,14 @@ main collection cycle, and `"llm"` for the **batch** LLM cycle — a failure of 
 itself (the target snapshot, the executor), outside any one scrape. A value is the most recent
 failure — the exception string, or `"down (…returned None)"` for a stale-hold expiry.
 
-That namespace is flat, so an `llms:` target named `main`, `llm`, or the same as a configured
-upstream would write another writer's key: its success clear can erase a genuine upstream or
-`main` failure (a false `ok`). Such a name is not fatal — the target still scrapes — but it is
-logged at `error` on startup and listed under `config_warnings`.
+That namespace is flat, so a name claimed by two writers is one writer's failure erased (a
+false `ok`). Both directions are checked at startup and warned about, never fatal: an `llms:`
+target named `main`, `llm`, or the same as a configured upstream, and an **upstream** named
+`main` (erased every successful cycle by the main loop's clear), `llm` (erased by the batch
+clear) or `local` — the last is not an error key but the fleet's local *system* key, which a
+peer taking that name would overwrite. Each is logged at `error` on startup and listed under
+`config_warnings`. Names given to `--upstream` on the command line are not checked against
+`llms:` targets at all.
 
 Every key clears on its own recovery, and the two LLM planes are independent:
 
@@ -209,8 +216,9 @@ Every key clears on its own recovery, and the two LLM planes are independent:
 status-code monitoring never would have caught a latched `last_errors` entry — poll the JSON.
 
 `config_warnings` (additive; **absent when clean** — not an always-present empty list)
-lists unknown per-entry keys in `llms:` that were ignored at startup, each with a
-"did you mean" suggestion when one is close. A config warning is not a scrape failure:
+lists the config problems that are ignored at startup but must not be silent: unknown
+per-entry keys in `llms:` (each with a "did you mean" suggestion when one is close) and
+the reserved/colliding names above. A config warning is not a scrape failure:
 it does **not** flip `status` to `"degraded"`.
 
 `/health` never consumes or mutates the metrics snapshot, so it stays readable even when

@@ -28,7 +28,12 @@
 ## Reading the logs
 
 - A persistently failing target logs its exception **once**, then is suppressed for a 60 s
-  cooldown (at most one `still failing` warning per cooldown); the recovery is logged once.
+  cooldown (at most one `still failing` warning per cooldown); the recovery is logged once,
+  on the same 60 s limit. A target that fails with a **different error string** logs a fresh
+  traceback immediately: the shape follows whether the error *changed*, so a flap (which
+  repeats the string) stays quiet while a new failure mode is not swallowed by an old one's
+  cooldown. Before that, a key logged a traceback exactly once for the life of the process —
+  `/health` would say `down (raised ValueError('unclosed brace'))` with no traceback anywhere.
   The cooldown clock belongs to the key, not to the current failure — a recovery does not reset
   it, so a flapping target (an engine whose `/metrics` is intermittently malformed) still logs
   one traceback rather than one per flap. So a silent log usually means "still failing", not

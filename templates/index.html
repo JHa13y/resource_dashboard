@@ -670,7 +670,14 @@ function updateSystemEntry(name, status, metrics) {
     // false excludes the target from the fleet sums (read per scrape,
     // so a config flip is picked up without a buffer reset).
     t.counted = entry.count_in_fleet_total !== false;
-    const backend = entry.backend || 'llama';
+    // W23: an ABSENT backend means UNCHANGED, not the default backend.
+    // A down placeholder for a never-resolved `auto` target carries no
+    // backend (and a peer's fleet projection carries `backend: null`),
+    // while sysState is module-level JS that survives a server restart —
+    // defaulting here fabricated a backend ahead of the comparison, so
+    // restarting the dashboard during an engine outage reset that
+    // target's chart and its fleet-chart line.
+    const backend = entry.backend || t.backend || 'llama';
     if (t.backend !== null && t.backend !== backend) t.hist = freshHist();
     t.backend = backend;
     const h = t.hist;
@@ -722,18 +729,25 @@ function gapTick(h) {
 
 /* Normalize a system's metrics payload into a list of LLM entries.
    New builds ship `llms[]`; version-skewed payloads carrying only `llm`
-   shim to one entry (backend defaults to llama). Single source of truth
-   for the version skew: fleet strip, charts and cards all go through
-   this. */
+   shim to one entry. Single source of truth for the version skew: fleet
+   strip, charts and cards all go through this.
+
+   W23: an absent backend passes through as null (unknown) and is NOT
+   defaulted here. This runs BEFORE updateSystemEntry resolves the
+   backend against the target's previous value (and on the fleet path,
+   where there is no comparison at all), so a default invented here
+   would be invented ahead of that resolution too. The only consumer of
+   the value is the card badge, whose `down` branch blanks the label and
+   hides every per-backend sub-line before reaching its own fallback. */
 function normalizeLlms(metrics, systemName) {
   if (Array.isArray(metrics && metrics.llms)) {
-    return metrics.llms.map(e => ({ ...e, backend: e.backend || 'llama' }));
+    return metrics.llms.map(e => ({ ...e, backend: e.backend ?? null }));
   }
   const llm = metrics && metrics.llm;
   const e = llm ? { ...llm } : { status: 'down' };
   return [{ ...e,
             name: systemName || 'primary',
-            backend: e.backend || 'llama' }];
+            backend: e.backend ?? null }];
 }
 
 /* Sum of a system's per-target series, tail-aligned (frozen buffers lag

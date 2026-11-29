@@ -12416,3 +12416,333 @@ def test_w22_t5_recovery_does_not_reset_the_log_throttle(caplog):
     collector._record_error("eng", "down (scrape returned None)")
     assert collector.health()["last_errors"]["eng"] == \
         "down (scrape returned None)"
+
+
+# ---------------------------------------------------------------------------
+# W23 — the W22 follow-ups: the client half of the backend fix (F-A), the
+# log-shape and recovery-throttle holes (F-C, F-B), the upstream side of the
+# reserved-name check (F-D), and two latent precedence/reachability fixes.
+# Same harness as the W21/W22 blocks: _drive_llm_loop runs the LLM loop
+# synchronously on the test thread — no background thread, no real sleeps,
+# no live host traffic.
+# ---------------------------------------------------------------------------
+
+def _js_code(text: str) -> str:
+    """Strip JS comments so a structural pin asserts on CODE only.
+
+    The W18b lesson: a bare substring search also matches the prose around
+    a fix, and comments get reworded by the very next docs pass. (Neither
+    body this module pins contains a ``//`` sequence in a string literal.)
+    """
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"(?m)//.*$", "", text)
+
+
+def _update_system_entry_body() -> str:
+    """The body of ``updateSystemEntry`` (the per-target buffer path),
+    comments stripped."""
+    html = _read_index_html()
+    start = html.index("function updateSystemEntry(")
+    end = html.index("function gapTick(", start)
+    return _js_code(html[start:end])
+
+
+def test_w23_t1_absent_backend_resolves_against_the_previous_value():
+    """T1 (F-A, STRUCTURAL): an absent ``backend`` must mean UNCHANGED.
+
+    W22 omitted ``backend`` for a never-resolved ``auto`` target on the
+    theory that absent == unknown, and the client answered with
+    ``entry.backend || 'llama'`` BEFORE the reset comparison — while
+    ``sysState`` is module-level JS that survives a server restart
+    (EventSource reconnects and the buffers are never cleared). So
+    restarting the dashboard during an engine outage handed a fabricated
+    ``llama`` to a target the client still held as ``vllm``, emptied that
+    engine's card chart and its fleet-chart line, and refilled them from
+    zero.
+
+    Pinned as a relation, not a literal: the resolution must read the
+    per-target state the comparison reads, must precede the comparison,
+    and the comparison must consume the RESOLVED value. RED with
+    ``entry.backend || 'llama'`` restored at the reset site (M1)."""
+    body = _update_system_entry_body()
+    resolved_m = re.search(
+        r"const\s+(\w+)\s*=\s*entry\.backend\s*\|\|\s*(\w+)\.backend\b([^;]*);",
+        body)
+    assert resolved_m, (
+        "an absent entry.backend must fall back to the backend the target "
+        "already had, before any default is applied")
+    resolved, fallback_src = resolved_m.group(1), resolved_m.group(2)
+    assert fallback_src != resolved, (
+        f"{resolved} cannot be its own previous value")
+
+    cmp_m = re.search(
+        r"if\s*\(\s*(\w+)\.backend\s*!==\s*null\s*&&\s*\1\.backend\s*!=="
+        r"\s*(\w+)\s*\)", body)
+    assert cmp_m, (
+        "the buffer reset must compare the target's stored backend with "
+        "the resolved value")
+    compared_obj, compared_operand = cmp_m.group(1), cmp_m.group(2)
+    assert compared_operand == resolved, (
+        "the reset comparison must use the RESOLVED backend, not the raw "
+        f"payload value ({compared_operand!r})")
+    assert fallback_src == compared_obj, (
+        "the fallback must read the same per-target state the comparison "
+        f"reads: {fallback_src!r} vs {compared_obj!r}")
+    assert resolved_m.end() <= cmp_m.start(), (
+        "the backend must be resolved BEFORE the reset comparison")
+
+    # No fabricated backend inside the comparison/reset statement.
+    stmt = body[cmp_m.start():]
+    stmt = stmt[:stmt.index(";") + 1]
+    assert "'llama'" not in stmt, (
+        f"the reset must not default a backend: {stmt.strip()!r}")
+
+
+def test_w23_t1_normalize_llms_does_not_fabricate_a_backend():
+    """T1 (F-A, STRUCTURAL): ``normalizeLlms`` must pass an absent backend
+    through as unknown. It runs BEFORE updateSystemEntry resolves the
+    backend (and on the fleet path, where there is no comparison at all),
+    so a default invented here is invented ahead of the "unchanged"
+    resolution too. RED with the fabrication restored (M2)."""
+    html = _read_index_html()
+    start = html.index("function normalizeLlms(")
+    end = html.index("\n}", start)
+    body = _js_code(html[start:end])
+    assigns = re.findall(r"backend:\s*([^,}\n]+)", body)
+    assert len(assigns) == 2, (
+        "both return paths (llms[] and the llm shim) must still carry the "
+        f"backend through, found {assigns}")
+    for expr in assigns:
+        assert "??" in expr and "null" in expr, (
+            f"an absent backend must pass through as unknown, got {expr!r}")
+    assert "'llama'" not in body, (
+        "normalizeLlms must not default a backend: it runs ahead of the "
+        "reset comparison")
+
+
+def test_w23_t1_no_normalize_llms_consumer_needs_a_non_null_backend():
+    """T1 (F-A, STRUCTURAL): the fix is only safe because nothing that
+    consumes normalizeLlms output branches on the backend. The card's
+    badge has its own fallback, but its ``down`` branch blanks the label
+    first (pinned by test_w22_t2_card_down_branch_blanks_the_backend_label);
+    the sums, the strip and the reporting status must stay backend-blind
+    or a null would silently drop an engine from a fleet total."""
+    html = _read_index_html()
+    for fn, nxt in (("function systemSumSeries(", "function systemLabels("),
+                    ("function fleetSum(", "function reportingStatus("),
+                    ("function reportingStatus(",
+                     "function partialTotalTitle("),
+                    ("function engineTotals(", "function renderLlmSummary(")):
+        start = html.index(fn)
+        body = _js_code(html[start:html.index(nxt, start)])
+        assert "backend" not in body, (
+            f"{fn.rstrip('(')} must not branch on the backend: a null "
+            "backend now flows through normalizeLlms by design")
+
+
+def test_w23_t2_a_different_failure_mode_gets_its_own_traceback(caplog):
+    """T2 (F-C): _record_error chose its log shape from ``last_log is not
+    None`` rather than from whether the error CHANGED — and W22 made the
+    timestamp survive clears — so after a key's FIRST-EVER failure it
+    never logged a traceback again. A ConnectionRefused followed a week
+    later by ``ValueError: unclosed brace`` left /health saying
+    ``down (raised ValueError('unclosed brace'))`` with no traceback
+    anywhere in the log, and for a parser bug the traceback IS the
+    diagnosis. Keying on the error string separates a flap (same string,
+    still suppressed) from a new failure mode. RED with
+    ``last_log is not None`` restored (M3)."""
+    import logging
+
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    refused = "down (raised ConnectionRefusedError(111, 'refused'))"
+    parser = "down (raised ValueError('unclosed brace'))"
+    with caplog.at_level(logging.DEBUG, logger="app"):
+        collector._record_error("eng", refused,
+                                exc=ConnectionRefusedError(111, "refused"),
+                                log_msg="LLM target eng raised")
+        # A flap inside the window: the same string, still suppressed.
+        collector._record_error("eng", refused,
+                                exc=ConnectionRefusedError(111, "refused"),
+                                log_msg="LLM target eng raised")
+        # A DIFFERENT failure mode, still inside the window.
+        collector._record_error("eng", parser, exc=ValueError("unclosed brace"),
+                                log_msg="LLM target eng raised")
+    logs = [r for r in caplog.records
+            if "LLM target eng raised" in r.getMessage()]
+    assert len(logs) == 2, (
+        "the first failure and the new failure mode must both log, and "
+        f"the repeat must stay suppressed; got {len(logs)}")
+    assert all(r.exc_info is not None for r in logs), (
+        "a new failure mode must log with exception info")
+    assert "new failure mode" in logs[1].getMessage()
+    assert "ConnectionRefusedError" in logs[1].getMessage(), (
+        "the second record must name what it stopped being")
+    # /health still carries the latest failure, suppressed or not.
+    assert collector.health()["last_errors"]["eng"] == parser
+
+
+def test_w23_t3_the_recovery_line_is_throttled(caplog):
+    """T3 (F-B): _record_error is rate-limited and _clear_error's
+    ``"%s recovered"`` was not, so a key flapping at poll rate logged
+    ZERO failure lines (suppressed) and a "recovered" line at up to 1 Hz
+    indefinitely — a log that appears to recover continuously from
+    invisible failures. The recovery runs on its OWN clock, because
+    sharing the failure stamp would swallow the first recovery after any
+    logged failure (the T7 and W22 T3 contracts). RED when the recovery
+    is un-throttled (M4)."""
+    import logging
+
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=1.0, llama_enabled=False)
+    # One at_level block for the whole test: caplog resets the logger's
+    # level when the context exits, so an INFO recovery logged outside it
+    # is filtered away and the "resumed after the cooldown" assert below
+    # would fail for the wrong reason.
+    with caplog.at_level(logging.DEBUG, logger="app"):
+        for _ in range(5):
+            collector._record_error("eng", "down (scrape returned None)",
+                                    log_msg="LLM target eng down")
+            collector._clear_error("eng", log_msg="LLM target eng")
+        recovered = [r for r in caplog.records
+                     if "recovered" in r.getMessage()]
+        assert len(recovered) == 1, (
+            f"a flapping key must log one recovery line per cooldown, got "
+            f"{len(recovered)}")
+        # The throttle bounds the RATE: after a cooldown the next
+        # recovery logs again.
+        collector._last_recovery_log_ts["eng"] = time.monotonic() - 61.0
+        collector._record_error("eng", "down (scrape returned None)")
+        collector._clear_error("eng", log_msg="LLM target eng")
+        assert len([r for r in caplog.records
+                    if "recovered" in r.getMessage()]) == 2, (
+            "the recovery line must resume after the cooldown")
+        # A key that was never failing still logs nothing.
+        collector._clear_error("never-recorded", log_msg="never-recorded")
+        assert len([r for r in caplog.records
+                    if "never-recorded" in r.getMessage()]) == 0
+
+
+def test_w23_t4_reserved_upstream_names_warn(monkeypatch, tmp_path, caplog):
+    """T4 (F-D): W22's reserved-name check is one-directional — it polices
+    ``llms:`` names against the internal keys, never an UPSTREAM name. An
+    upstream named ``main`` has its error erased every successful cycle by
+    the main loop's ``_clear_error("main")``; one named ``llm`` is erased
+    by W22's unconditional batch clear — the same false-``ok`` hazard,
+    left open on the other side. ``local`` is a different namespace: the
+    fleet's local SYSTEM key, which a peer taking that name overwrites.
+    Warn-only (W5 style), and the target/upstream collision stays a
+    SINGLE report (from _validate_llms, naming the llms index). RED with
+    the upstream-side check removed (M5)."""
+    import logging
+
+    import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "upstreams:\n"
+        "  - name: main\n"
+        "    url: http://127.0.0.1:5000\n"
+        "  - name: llm\n"
+        "    url: http://127.0.0.1:5001\n"
+        "  - name: local\n"
+        "    url: http://127.0.0.1:5002\n"
+        "  - name: node-a\n"
+        "    url: http://node-a.example.com:5000\n"
+        "llms:\n"
+        "  - name: node-a\n"
+        "    backend: vllm\n"
+        "    url: http://127.0.0.1:8000\n"
+    )
+    with caplog.at_level(logging.ERROR, logger="app"):
+        cfg = app_mod.load_config(str(p))
+    settings = app_mod.resolve_settings(_ns(), cfg)
+    # Warned, not fatal: the peer list and the target both load.
+    assert [u["name"] for u in settings["upstreams"]] == \
+        ["main", "llm", "local", "node-a"]
+    assert settings["llm_targets"][0].name == "node-a"
+    warnings = app_mod._LLM_CONFIG_WARNINGS
+    assert len(warnings) == 4, warnings
+    for name in ("main", "llm", "local"):
+        hits = [w for w in warnings
+                if w.startswith("upstreams[") and f"{name!r}" in w
+                and "reserved" in w]
+        assert len(hits) == 1, f"{name!r} must warn from the upstream side"
+    collision = [w for w in warnings if "'node-a'" in w]
+    assert len(collision) == 1, (
+        f"the target/upstream collision is reported once, not twice: "
+        f"{collision}")
+    errors = [r for r in caplog.records
+              if r.levelno == logging.ERROR and "reserved" in r.getMessage()]
+    assert len(errors) == 3, "each reserved upstream name is logged at error"
+
+
+def test_w23_t4_ordinary_upstream_names_stay_warning_free(monkeypatch,
+                                                          tmp_path):
+    """T4: the upstream-side ban must not cry wolf — names that merely
+    share a prefix with a reserved one are fine (the check is exact, not a
+    substring match), and neither is a peer named after a host."""
+    import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "upstreams:\n"
+        "  - name: main-node\n"
+        "    url: http://main-node.example.com:5000\n"
+        "  - name: locals\n"
+        "    url: http://locals.example.com:5000\n"
+        "  - name: llms\n"
+        "    url: http://llms.example.com:5000\n"
+        "llms:\n"
+        "  - name: node-a-gpu\n"
+        "    backend: vllm\n"
+        "    url: http://127.0.0.1:8000\n"
+    )
+    cfg = app_mod.load_config(str(p))
+    app_mod.resolve_settings(_ns(), cfg)
+    assert app_mod._LLM_CONFIG_WARNINGS == []
+
+
+def test_w23_t5a_a_pinned_target_takes_its_backend_from_config():
+    """T5a (LATENT — no live bug): ``resolved_backend or (None if
+    target.backend == "auto" else target.backend)`` let a stale
+    ``_resolved_backends`` entry override CONFIG for a PINNED target.
+    Config is authoritative when the backend is pinned: check
+    ``!= "auto"`` first, then the map. Unreachable today because a pinned
+    target only ever records its own backend in that map."""
+    from app import LLMTarget, _down_entry
+
+    pinned = LLMTarget("a", "vllm", "http://a:8000")
+    assert _down_entry(pinned, "saber") == {"name": "a", "backend": "vllm",
+                                            "status": "down"}
+    # An auto target still carries what the last good scrape measured.
+    assert _down_entry(LLMTarget("p", "auto", None), "vllm")["backend"] == \
+        "vllm"
+    # And a never-resolved auto target still omits the key (absent ==
+    # unknown; the client resolves it as "unchanged", W23 T1).
+    assert "backend" not in _down_entry(LLMTarget("p", "auto", None))
+
+
+def test_w23_t5b_the_batch_error_clears_with_the_tier_disabled(monkeypatch):
+    """T5b (LATENT — no live bug): the unconditional ``"llm"`` clear sat
+    INSIDE ``if self.llama_enabled:``. If that flag ever flipped off after
+    a batch failure, /health latched at "degraded" on the original
+    exception with nothing left to clear it — the W22 hazard one level up.
+    Unreachable today because nothing rebinds ``llama_enabled`` after
+    startup; this pins the position of the clear."""
+    from app import MetricsCollector
+
+    collector = MetricsCollector(poll_interval=0.1, llama_enabled=False)
+    collector._record_error("llm", 'RuntimeError("can\'t start new thread")',
+                            log_msg="Error collecting LLM metrics")
+    _drive_llm_loop(collector, 1, monkeypatch)
+    errors = collector.health()["last_errors"]
+    assert "llm" not in errors, (
+        f"a completed cycle with the tier disabled must clear the batch "
+        f"error: {errors}")
+    assert collector.health()["status"] == "ok"
+    assert collector._llm_latest is None

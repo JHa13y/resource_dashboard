@@ -61,9 +61,12 @@ all upstream threads on shutdown.
   published on the next idle tick, so a short "generating" state is never lost.
 - **Rate windows**: `0.5 ≤ elapsed ≤ 15 s`; a longer gap holds the last computed rate rather
   than reporting a spike or `–`.
-- **Log rate limiting**: a persistently failing target logs its exception once, then is
-  suppressed for a 60 s cooldown (one `still failing` warning per cooldown), and a recovery
-  is logged once — instead of the old per-cycle `log.exception` flood.
+- **Log rate limiting**: a failing target logs its exception, then repeats of the **same**
+  error string are suppressed for a 60 s cooldown (one `still failing` warning per cooldown);
+  a **different** error string is a new failure mode and logs its own traceback immediately.
+  The recovery line runs on the same 60 s limit, on its own clock — instead of the old
+  per-cycle `log.exception` flood, and instead of the flood of `recovered` lines a flapping
+  key wrote while every failure line stayed suppressed.
 - **`/health`** exposes the last cycle duration and per-target last errors so a wedge is
   visible without tailing logs.
 - **Strata slot diagnosability**: `slots_busy`, `last_busy_ts`, `state_seen`,

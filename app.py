@@ -99,6 +99,13 @@ _LLM_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}$")
 # sharing a name blocks the batch clear, and a target's success clear can
 # erase a genuine upstream or ``main`` failure (a false ``ok``).
 _LLM_RESERVED_ERROR_KEYS = frozenset({"main", "llm"})
+# W23: the upstream side reserves one name MORE than the target side.
+# "main"/"llm" are /health last_errors keys owned by the collection
+# cycles; "local" is not an error key but the fleet's local SYSTEM key
+# (``metrics.systems[0]``), which the client keys its per-system state
+# (tab, cards, trend buffers) by — a peer named "local" replaces the
+# machine's own row with the peer's.
+_UPSTREAM_RESERVED_NAMES = _LLM_RESERVED_ERROR_KEYS | {"local"}
 
 # Legacy single-backend settings keys; `llms` conflicts with any of them
 # (checked by RAW presence — config key present / CLI arg not None — not
@@ -174,14 +181,53 @@ def _config_upstream_names(data: dict[str, Any]) -> set[str]:
     As defensively as possible: malformed entries are reported by
     ``merge_upstreams`` later in the load, and a collision *warning* must
     not turn one into a crash. CLI ``--upstream`` names are not visible
-    here (they are merged after ``load_config``), so a target colliding
-    with a CLI-only upstream is caught at runtime, not at startup.
+    here (they are merged after ``load_config``) and a target colliding
+    with a CLI-only upstream is NOT checked: nothing else compares the
+    two planes, at startup or at runtime.
     """
     entries = data.get("upstreams")
     if not isinstance(entries, list):
         return set()
     return {e["name"] for e in entries
             if isinstance(e, dict) and isinstance(e.get("name"), str)}
+
+
+def _check_upstream_names(data: dict[str, Any]) -> None:
+    """W23: the upstream-side reserved-name check — the other direction
+    of W22's, which polices ``llms:`` names against these keys.
+
+    An upstream named ``main`` has its error erased every successful
+    cycle by the main loop's ``_clear_error("main")``, and one named
+    ``llm`` is erased by the unconditional batch clear: the same
+    false-``ok`` hazard W22 warns about for a *target* named ``main`` or
+    ``llm``, left open on the upstream side. ``local`` is a different
+    namespace — the fleet's local system key — and a peer taking it
+    overwrites the local machine's row, tab and card state.
+
+    Warn-only, exactly like the target-side check: a collision degrades
+    reporting, it does not mis-scope a scrape.
+
+    An upstream sharing a name with an ``llms:`` target is reported once,
+    by ``_validate_llms``, which names the ``llms[i]`` index the operator
+    has to edit; checking it here too would emit the same collision
+    twice. CLI ``--upstream`` names are not visible at load time and are
+    not checked (see ``_config_upstream_names``).
+    """
+    entries = data.get("upstreams")
+    if not isinstance(entries, list):
+        return
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue  # reported by merge_upstreams (warn + skip)
+        name = entry.get("name")
+        if isinstance(name, str) and name in _UPSTREAM_RESERVED_NAMES:
+            _config_warning(
+                f"upstreams[{i}].name {name!r} is reserved "
+                f"(\"llm\" is the batch LLM cycle, \"main\" is the main "
+                f"collection cycle, \"local\" is the fleet's local "
+                f"system); the two write that key every cycle, so this "
+                f"peer's errors would be erased (a false ok) and its "
+                f"fleet state merged - rename it")
 
 
 def _validate_llms(entries: Any, fail,
@@ -355,6 +401,9 @@ def load_config(path: str | None = None,
     if "llms" in data:
         data["llms"] = _validate_llms(data["llms"], _fail,
                                       _config_upstream_names(data))
+    # W23: the reverse direction (an upstream stealing a cycle error key
+    # or the local system key), which _validate_llms cannot see.
+    _check_upstream_names(data)
     for key in ("host", "llama_url", "vllm_url", "litellm_url"):
         if key in data and not isinstance(data[key], str):
             _fail(f"{key} must be a string")
@@ -663,12 +712,21 @@ def _down_entry(target: LLMTarget,
     target the configured value is ``auto`` while healthy entries carry
     the RESOLVED ``vllm``/``llama`` — emitting the configured value
     would blank that engine's chart and its fleet-chart line on every
-    down→up transition. So: ``resolved_backend`` (what the last good
-    scrape measured) wins; a pinned target falls back to its own
-    backend, which is the same string; a never-resolved ``auto`` target
-    emits no ``backend`` key at all (absent == unknown, the standing
-    wire rule) — the client's ``entry.backend || 'llama'`` default can
-    then only reset a buffer that holds nothing but down ticks.
+    down→up transition. So: a PINNED target emits its own backend
+    (config is authoritative for a pinned target — a stale map entry
+    must not override it, W23); an ``auto`` target emits
+    ``resolved_backend`` (what the last good scrape measured); a
+    never-resolved ``auto`` target emits no ``backend`` key at all
+    (absent == unknown, the standing wire rule).
+
+    An absent backend means UNCHANGED to the client, not ``llama``
+    (W23): ``updateSystemEntry`` resolves it against the backend the
+    target already had. The old ``entry.backend || 'llama'`` default
+    could NOT "only reset a buffer that holds nothing but down ticks",
+    because ``sysState`` is module-level JS that outlives the process —
+    restarting the dashboard during an outage handed a fabricated
+    ``llama`` to a target the client still held as ``vllm``, and that
+    target's chart and fleet line emptied.
 
     The card does NOT show this value while down: its ``status ===
     'down'`` branch blanks the backend label and hides every
@@ -678,8 +736,8 @@ def _down_entry(target: LLMTarget,
     W2: the exclusion flag rides the placeholder too. No metric keys: a
     down placeholder never carries a measurement (absent == unknown).
     """
-    backend = resolved_backend or (
-        None if target.backend == "auto" else target.backend)
+    backend = (target.backend if target.backend != "auto"
+               else resolved_backend)
     entry: dict[str, Any] = {"name": target.name}
     if backend is not None:
         entry["backend"] = backend
@@ -821,6 +879,13 @@ class MetricsCollector(threading.Thread):
         self._last_cycle_duration: float | None = None
         self._last_errors: dict[str, str] = {}
         self._last_error_log_ts: dict[str, float] = {}
+        # W23: the error STRING that was last LOGGED for each key. The
+        # log shape turns on whether the error CHANGED, so a repeat (a
+        # flap) stays suppressed while a different failure mode gets its
+        # own traceback. Like the timestamp, it survives _clear_error.
+        self._last_error_logged: dict[str, str] = {}
+        # W23: the recovery line's own throttle clock (see _clear_error).
+        self._last_recovery_log_ts: dict[str, float] = {}
         self._error_cooldown_s: float = 60.0
         # The backend each target last MEASURED, keyed by target name
         # (W22). A down placeholder carries this instead of the
@@ -902,27 +967,52 @@ class MetricsCollector(threading.Thread):
 
         A persistently failing target would otherwise log an exception
         every cycle (the every-cycle ``log.exception`` flood). Instead:
-        the first failure logs the exception (with traceback); failures
-        within ``_error_cooldown_s`` are suppressed, and after
-        the cooldown a single ``still failing`` warning is logged (at
-        most once per cooldown). The error string is always recorded in
-        ``_last_errors`` regardless of the log suppression, so ``/health``
-        always reflects the latest failure.
+        a failure whose error string DIFFERS from the last one logged
+        for this key is a new failure mode and logs immediately, with
+        the traceback; a repeat of the same string is suppressed for
+        ``_error_cooldown_s``, and after the cooldown a single ``still
+        failing`` warning is logged (at most once per cooldown). The
+        error string is always recorded in ``_last_errors`` regardless
+        of the log suppression, so ``/health`` always reflects the
+        latest failure.
+
+        W23: the shape is chosen by whether the ERROR CHANGED, not by
+        whether the key has ever logged. It used to be chosen by
+        ``last_log is not None``, and since W22 the timestamp survives
+        ``_clear_error``, so a key logged a traceback exactly once for
+        the life of the process: a ``ConnectionRefused`` followed a week
+        later by ``ValueError: unclosed brace`` put the new string on
+        /health with no traceback anywhere, and for a parser bug the
+        traceback is the whole diagnosis. Keying on the string keeps a
+        flap (which repeats the string) suppressed.
         """
         self._last_errors[key] = error
         now = time.monotonic()
         last_log = self._last_error_log_ts.get(key)
-        if last_log is not None and (now - last_log) < self._error_cooldown_s:
-            return  # suppressed (within the cooldown)
+        logged = self._last_error_logged.get(key)
+        if (logged == error and last_log is not None
+                and (now - last_log) < self._error_cooldown_s):
+            return  # the same failure, inside the cooldown (suppressed)
         self._last_error_log_ts[key] = now
+        self._last_error_logged[key] = error
         msg = log_msg or f"Error: {key}"
-        if last_log is not None:
+        if logged is None:
+            if exc is not None:
+                log.exception(msg)
+            else:
+                log.warning(msg)
+        elif logged != error:
+            # A different failure mode on a key that has failed before:
+            # the traceback is the diagnosis, and naming the previous
+            # error makes the transition readable.
+            if exc is not None:
+                log.exception("%s — new failure mode (was: %s)",
+                              msg, logged)
+            else:
+                log.warning("%s — new failure mode (was: %s)", msg, logged)
+        else:
             log.warning("%s — still failing, suppressing for %.0fs",
                         msg, self._error_cooldown_s)
-        elif exc is not None:
-            log.exception(msg)
-        else:
-            log.warning(msg)
 
     def _clear_error(self, key: str, *, log_msg: str | None = None) -> None:
         """Clear a per-target last error (the target recovered). Log the
@@ -947,9 +1037,26 @@ class MetricsCollector(threading.Thread):
           bounds how often a key may LOG, which is orthogonal to whether
           it is currently failing; ``_record_error`` still logs the first
           failure after a cooldown as ``still failing``.
+
+        * W23 throttles the recovery line. ``_record_error`` was
+          rate-limited and this was not, so a key flapping at poll rate
+          logged ZERO failure lines and a ``recovered`` line at up to
+          1 Hz indefinitely — a log that appears to recover continuously
+          from invisible failures. It runs on its OWN clock
+          (``_last_recovery_log_ts``), not ``_last_error_log_ts``: the
+          failure and the recovery are different messages, and sharing
+          one stamp would suppress the FIRST recovery after any logged
+          failure (both the T7 and W22 T3 contracts are that a recovery
+          is logged once).
         """
         missing = object()
         if self._last_errors.pop(key, missing) is not missing:
+            now = time.monotonic()
+            last_recovery = self._last_recovery_log_ts.get(key)
+            if (last_recovery is not None
+                    and (now - last_recovery) < self._error_cooldown_s):
+                return  # a recovery was already logged in this cooldown
+            self._last_recovery_log_ts[key] = now
             log.info("%s recovered", log_msg or key)
 
     def health(self) -> dict[str, Any]:
@@ -989,27 +1096,36 @@ class MetricsCollector(threading.Thread):
                         ) as ex:
                             self._llm_latest = list(
                                 ex.map(self._collect_guarded, targets))
-                    # W21: a cycle that completed without raising clears
-                    # the batch-level error. Nothing else ever clears that
-                    # key (_clear_error is only called with target,
-                    # upstream or "main" names), so without this a single
-                    # batch failure latches /health at "degraded" for the
-                    # life of the process.
-                    #
-                    # W22: the clear is UNCONDITIONAL. Reaching this line
-                    # already proves the batch cycle completed without
-                    # raising; a target that is down owns a separate key,
-                    # recorded and cleared by _collect_one on its own
-                    # schedule. Gating this on "no target failed" conflated
-                    # the two planes: one engine staying down skipped the
-                    # clear forever, and since nothing else refreshes the
-                    # "llm" entry, the operator kept reading the ORIGINAL
-                    # failure (e.g. RuntimeError("can't start new thread"))
-                    # as a live batch bug in exactly the dead-engine
-                    # profile that triggered it.
-                    self._clear_error("llm", log_msg="LLM collection")
                 else:
                     self._llm_latest = None
+                # W21: a cycle that completed without raising clears
+                # the batch-level error. Nothing else ever clears that
+                # key (_clear_error is only called with target,
+                # upstream or "main" names), so without this a single
+                # batch failure latches /health at "degraded" for the
+                # life of the process.
+                #
+                # W22: the clear is UNCONDITIONAL. Reaching this line
+                # already proves the batch cycle completed without
+                # raising; a target that is down owns a separate key,
+                # recorded and cleared by _collect_one on its own
+                # schedule. Gating this on "no target failed" conflated
+                # the two planes: one engine staying down skipped the
+                # clear forever, and since nothing else refreshes the
+                # "llm" entry, the operator kept reading the ORIGINAL
+                # failure (e.g. RuntimeError("can't start new thread"))
+                # as a live batch bug in exactly the dead-engine
+                # profile that triggered it.
+                #
+                # W23: it also sits OUTSIDE the ``llama_enabled`` branch,
+                # for the same reason one level up — the branch's own
+                # success is the proof. Inside it, a scraping tier that
+                # failed and then got disabled (``llama_enabled`` ever
+                # flipping off after a batch failure) left the "llm"
+                # entry latched with nothing left to clear it. Not
+                # reachable today: nothing rebinds ``llama_enabled``
+                # after startup.
+                self._clear_error("llm", log_msg="LLM collection")
             except Exception as e:  # noqa: BLE001
                 # Batch-level (not per-target) failure — something outside
                 # _collect_one (the target snapshot, the executor). Kept as
