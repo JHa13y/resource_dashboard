@@ -3002,7 +3002,18 @@ def test_collect_vllm_prompt_rate_ring_omitted_without_cached_counter():
 
 
 def test_collect_vllm_counter_reset_rebaselines():
-    """A decreasing counter (server restart) yields 0 rate."""
+    """A decreasing counter (server restart) yields 0 rate.
+
+    W25 (item 3 / F2) RE-VALUES the prompt assertion DELIBERATELY, under
+    the standing authorization — not as collateral. This fixture has no
+    ``prompt_tokens_cached_total`` line, so the uncached delta is unknown
+    and the reset tick must not fabricate ``0.0`` for a rate it cannot
+    compute: the UI counts any non-null value as a contributor, so that
+    invented ``0`` suppressed the partial-total disclosure on the one tick
+    the sum is genuinely partial. ``gen_tokens_per_s`` keeps its ``0.0``
+    (it has no cached operand that could be missing), and the
+    cached-present reset below is what now pins the ``0.0`` itself.
+    """
     from collectors.llm import collect_vllm_metrics
 
     llm._vllm_prev["primary"] = {"ts": 1000.0, "gen": 10000.0,
@@ -3019,7 +3030,222 @@ def test_collect_vllm_counter_reset_rebaselines():
 
     assert result is not None
     assert result["gen_tokens_per_s"] == 0.0
-    assert result["prompt_tokens_per_s"] == 0.0
+    assert "prompt_tokens_per_s" not in result, (
+        "W25 (F2, M4): a reset on a build with no cached operand omits the "
+        "prompt rate; the reset tick's 0.0 is only a measurement when that "
+        "rate's operands exist")
+
+    # The same reset with BOTH cached operands present: the operands for
+    # the rate exist, so `0.0` ("this window restarted") is still emitted.
+    llm._vllm_prev["primary"] = {"ts": 1000.0, "gen": 10000.0,
+                                     "prompt": 10000.0, "cached": 4000.0}
+    body_cached = body + (
+        'vllm:prompt_tokens_cached_total{engine="0",model_name="M"} 80.0\n'
+    )
+    clock = _FakeClock(start=1001.0)
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body_cached.encode())), \
+         patch("app.time.monotonic", clock):
+        second = collect_vllm_metrics("http://127.0.0.1:9999")
+
+    assert second is not None
+    assert second["prompt_tokens_per_s"] == 0.0, (
+        "W25: with both cached operands the reset tick's 0.0 stays — the "
+        "operand check must not turn the reset path into a blanket omission")
+
+
+def test_collect_vllm_ring_drained_by_a_stale_gap_on_a_no_cached_build():
+    """W25 (F1) — the reproduction shipped as a real test (was
+    ``docs/evidence/f1_ring_ghost_repro.py``, which fails on W24).
+
+    W24's chain was "no cached operand ⇒ no sample ⇒ ring empties ⇒ rate
+    omitted", and the middle step is false: the ring's only drain sat behind
+    ``rate_ok``, so after an outage longer than ``_RATE_MAX_GAP_S`` — the
+    NORMAL case, model load is minutes — the clear never ran, ``set_prev``
+    then stored the restarted engine's low counters so the decrease
+    condition could never fire again, and the unconditional ``if rates:``
+    published the pre-outage mean forever, still labelled "last 5 windows".
+
+    Shape: fill the ring on a cached-present build, advance past
+    ``_RATE_MAX_GAP_S``, then scrape a restarted engine with no cached
+    counter and assert the rate is ABSENT (not a number, not ``0.0``).
+    RED when the clear moves back inside ``rate_ok`` (M1)."""
+    from collectors.llm import collect_vllm_metrics
+
+    def body(gen, prompt, cached, req, ttft_sum, ttft_count):
+        lines = (
+            f'vllm:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
+            f'vllm:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+        )
+        if cached is not None:
+            lines += (f'vllm:prompt_tokens_cached_total{{engine="0",'
+                      f'model_name="M"}} {cached}\n')
+        lines += (
+            f'vllm:request_success_total{{engine="0",model_name="M"}} {req}\n'
+            f'vllm:time_to_first_token_seconds_sum{{engine="0",model_name="M"}} {ttft_sum}\n'
+            f'vllm:time_to_first_token_seconds_count{{engine="0",model_name="M"}} {ttft_count}\n'
+        )
+        return lines.encode()
+
+    def scrape(clock, payload):
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_vllm_server(payload)), \
+                patch("app.time.monotonic", clock):
+            return collect_vllm_metrics("http://127.0.0.1:9999")
+
+    clock = _FakeClock()
+    # 1. a cached-present build, two busy windows: the ring fills.
+    scrape(clock, body(0, 0, 0, 0, 0.0, 0))
+    clock.advance(1.0)
+    second = scrape(clock, body(10, 600, 200, 3, 0.4, 3))
+    clock.advance(1.0)
+    third = scrape(clock, body(20, 1300, 550, 5, 0.9, 5))
+    # The premise of the rest of the test: the ring really did fill.
+    assert second["prompt_tokens_per_s"] == 1000.0
+    assert third["prompt_tokens_per_s"] == 850.0
+
+    # 2. the engine is down for 60 s (> _RATE_MAX_GAP_S) and comes back
+    #    RESTARTED (counters low) on a build with no cached counter.
+    clock.advance(60.0)
+    after = scrape(clock, body(1, 50, None, 1, 0.1, 1))
+    assert "prompt_tokens_per_s" not in after, (
+        "W25 (F1): the stale gap must drain the ring; the pre-outage mean "
+        f"{after.get('prompt_tokens_per_s')} describes a process that is gone")
+
+    # 3. keep ticking on the no-cached build: the omission is permanent,
+    #    not a first-tick artifact (this is the loop that published 850.0
+    #    on every tick for the whole life of the dashboard before W25).
+    for i in range(4):
+        clock.advance(1.0)
+        tick = scrape(clock, body(2 + i, 60 + i, None, 1, 0.1, 1))
+        assert "prompt_tokens_per_s" not in tick, (
+            f"W25 (F1): tick {i} published the pre-outage mean "
+            f"{tick.get('prompt_tokens_per_s')} on a build that can no "
+            "longer sample")
+
+
+def test_collect_vllm_ring_drained_by_a_counter_decrease_without_cached():
+    """W25 (F1), the other side of the gate: a counter decrease drains the
+    ring even on a tick where the cached-operand gate skips the whole rate
+    block. On the W24 code the clear lived inside
+    ``if prompt_total < prev["prompt"]`` — inside ``rate_ok``, and reached
+    only because that branch emitted its own ``0.0``; moving the drain next
+    to the cached operand check (the other gate this week opens) would
+    silently keep pre-restart history."""
+    from collectors.llm import collect_vllm_metrics
+
+    def body(gen, prompt, cached, req, ttft_sum, ttft_count):
+        lines = (
+            f'vllm:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
+            f'vllm:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+        )
+        if cached is not None:
+            lines += (f'vllm:prompt_tokens_cached_total{{engine="0",'
+                      f'model_name="M"}} {cached}\n')
+        lines += (
+            f'vllm:request_success_total{{engine="0",model_name="M"}} {req}\n'
+            f'vllm:time_to_first_token_seconds_sum{{engine="0",model_name="M"}} {ttft_sum}\n'
+            f'vllm:time_to_first_token_seconds_count{{engine="0",model_name="M"}} {ttft_count}\n'
+        )
+        return lines.encode()
+
+    def scrape(clock, payload):
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_vllm_server(payload)), \
+                patch("app.time.monotonic", clock):
+            return collect_vllm_metrics("http://127.0.0.1:9999")
+
+    clock = _FakeClock()
+    scrape(clock, body(0, 0, 0, 0, 0.0, 0))
+    clock.advance(1.0)
+    scrape(clock, body(10, 600, 200, 3, 0.4, 3))
+    clock.advance(1.0)
+    assert scrape(clock, body(20, 1300, 550, 5, 0.9, 5))["prompt_tokens_per_s"] == 850.0
+
+    # Restart INSIDE the rate window (no stale gap to blame) on a build
+    # that has since lost the cached counter: nothing may be published.
+    clock.advance(1.0)
+    after = scrape(clock, body(1, 40, None, 1, 0.1, 1))
+    assert "prompt_tokens_per_s" not in after, (
+        "W25 (F1): the counter decrease must drain the ring outside the "
+        "cached-operand gate")
+
+
+def test_collect_vllm_ring_holds_its_mean_across_a_short_idle_gap():
+    """W25 scopes the drain, so that the F1 fix cannot "pass" by clearing
+    on every non-sampling tick: an engine that is simply idle produces no
+    sample and keeps publishing the last mean, which is the behaviour
+    ``documentation/llm-backends.md`` documents ("persists indefinitely
+    whenever no window sample can be produce"). Only a gap longer than
+    ``_RATE_MAX_GAP_S`` or a counter decrease drains it."""
+    from collectors.llm import collect_vllm_metrics
+
+    def body(gen, prompt, cached, req, ttft_sum, ttft_count):
+        return (
+            f'vllm:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
+            f'vllm:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+            f'vllm:prompt_tokens_cached_total{{engine="0",model_name="M"}} {cached}\n'
+            f'vllm:request_success_total{{engine="0",model_name="M"}} {req}\n'
+            f'vllm:time_to_first_token_seconds_sum{{engine="0",model_name="M"}} {ttft_sum}\n'
+            f'vllm:time_to_first_token_seconds_count{{engine="0",model_name="M"}} {ttft_count}\n'
+        ).encode()
+
+    def scrape(clock, payload):
+        with patch("collectors.llm.urllib.request.urlopen",
+                   side_effect=make_vllm_server(payload)), \
+                patch("app.time.monotonic", clock):
+            return collect_vllm_metrics("http://127.0.0.1:9999")
+
+    clock = _FakeClock()
+    scrape(clock, body(0, 0, 0, 0, 0.0, 0))
+    clock.advance(1.0)
+    scrape(clock, body(10, 600, 200, 3, 0.4, 3))
+    clock.advance(1.0)
+    scrape(clock, body(20, 1300, 550, 5, 0.9, 5))
+
+    # Idle windows, scraped inside the rate window: no new sample, and the
+    # ring's mean survives.
+    for _ in range(3):
+        clock.advance(1.0)
+        idle = scrape(clock, body(20, 1300, 550, 5, 0.9, 5))
+        assert idle["prompt_tokens_per_s"] == 850.0
+
+
+def test_collect_vllm_ring_clamps_a_backwards_cached_counter():
+    """W25 (F6): the ring subtracts the cached delta with the SAME clamp as
+    the raw fallback. Without the inner `max(0.0, ...)` a cached counter
+    that steps backwards while prompt grows makes the subtraction ADD
+    tokens, and the outer clamp cannot catch it — it only floors the
+    result at 0. Here prompt grows by 100 while cached drops by 400: the
+    sample is 100 uncached tokens over 0.4 s = 250.0, not 500/0.4 = 1250.0
+    (which is what the unclamped subtraction yields)."""
+    from collectors.llm import collect_vllm_metrics
+
+    def body(gen, prompt, cached, req, ttft_sum, ttft_count):
+        return (
+            f'vllm:generation_tokens_total{{engine="0",model_name="M"}} {gen}\n'
+            f'vllm:prompt_tokens_total{{engine="0",model_name="M"}} {prompt}\n'
+            f'vllm:prompt_tokens_cached_total{{engine="0",model_name="M"}} {cached}\n'
+            f'vllm:request_success_total{{engine="0",model_name="M"}} {req}\n'
+            f'vllm:time_to_first_token_seconds_sum{{engine="0",model_name="M"}} {ttft_sum}\n'
+            f'vllm:time_to_first_token_seconds_count{{engine="0",model_name="M"}} {ttft_count}\n'
+        ).encode()
+
+    clock = _FakeClock()
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body(0, 1000, 500, 1, 0.5, 1))), \
+         patch("app.time.monotonic", clock):
+        collect_vllm_metrics("http://127.0.0.1:9999")
+
+    clock.advance(1.0)
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_vllm_server(body(10, 1100, 100, 2, 0.9, 2))), \
+         patch("app.time.monotonic", clock):
+        result = collect_vllm_metrics("http://127.0.0.1:9999")
+
+    assert result["prompt_tokens_per_s"] == 250.0, (
+        "W25 (F6): the ring must clamp the cached delta at 0 like the "
+        "fallback does")
 
 
 def test_collect_vllm_rate_window_too_short():
@@ -7087,9 +7313,16 @@ def test_llms_config_validation_errors(tmp_path):
             load_config(str(p))
 
 
-def test_validate_llms_token_nulled_for_backend_without_token_support(caplog):
-    """W7: a `token` on a backend that cannot use one (vllm) is warned
-    and nulled — never silently accepted."""
+def test_validate_llms_token_retained_for_backend_without_token_support(caplog):
+    """W7 (re-valued by W25 / F7): a `token` on a backend that cannot use
+    one (vllm) is warned about — and RETAINED.
+
+    W24 warned and nulled, which made a warn-only feature a data-plane
+    change: the nulling is what turned a wrong derivation into dropped
+    credentials on the backends that do authenticate. Retention is inert —
+    the `vllm` branch of `_collect_one` never passes `target.token`, and
+    `collect_vllm_metrics` takes no token parameter and builds no header
+    from one. RED when `token = None` comes back (M2)."""
     from app import _validate_llms
 
     def fail(msg):
@@ -7101,13 +7334,14 @@ def test_validate_llms_token_nulled_for_backend_without_token_support(caplog):
               "url": "http://192.0.2.1:8000", "token": "sk-123"}],
             fail)
 
-    assert clean[0]["token"] is None
+    assert clean[0]["token"] == "sk-123", (
+        "W25 (F7/M2): a warning must not change what goes on the wire")
     assert any("token ignored" in m for m in caplog.messages)
 
 
 def test_validate_llms_token_kept_for_strata(caplog):
     """W7: a `token` on a strata entry is kept (sent as a Bearer
-    header), not warned or nulled like other non-litellm backends."""
+    header), not warned about like the backends that ignore the key."""
     from app import _validate_llms
 
     def fail(msg):
@@ -7147,8 +7381,10 @@ def test_validate_llms_token_on_ignoring_backend_warns_and_names_it(
               "url": "http://192.0.2.1:8000", "token": "sk-secret"}],
             fail)
 
-    # Still dropped, never forwarded to a collector that cannot use it.
-    assert clean[0]["token"] is None
+    # Retained, and still never forwarded: the dispatch, not validation,
+    # is what keeps it off the wire (W25 / F7).
+    assert clean[0]["token"] == "sk-secret", (
+        "W25 (F7/M2): the warning must not drop the credential")
     warns = [w for w in app_mod._LLM_CONFIG_WARNINGS if "token ignored" in w]
     assert len(warns) == 1, warns
     assert "vllm" in warns[0], (
@@ -7202,6 +7438,131 @@ def test_validate_llms_token_warning_is_deduped(monkeypatch):
 
     warns = [w for w in app_mod._LLM_CONFIG_WARNINGS if "token ignored" in w]
     assert len(warns) == 1, warns
+
+
+def test_validate_llms_token_warning_suppressed_when_derivation_broke(
+        monkeypatch, caplog):
+    """W25 (F7): an EMPTY derived set means the AST derivation broke, and
+    the correct response is silence — not a warning that names the two
+    backends which DO authenticate.
+
+    With an empty set the message used to render as `… takes no Bearer
+    token (only ), so this target is scraped without credentials`, and the
+    `token = None` beside it dropped a working credential from litellm and
+    strata. RED when the suppression is removed so the empty set fires the
+    warning (M3)."""
+    import app as app_mod
+    from app import _validate_llms
+
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    monkeypatch.setattr(app_mod, "_token_backends", lambda: frozenset())
+
+    def fail(msg):
+        raise AssertionError(f"a warning must not be fatal: {msg}")
+
+    with caplog.at_level(logging.WARNING, logger="app"):
+        clean = _validate_llms(
+            [{"name": "v", "backend": "vllm",
+              "url": "http://192.0.2.1:8000", "token": "sk-1"},
+             {"name": "l", "backend": "litellm",
+              "url": "http://192.0.2.1:4000", "token": "sk-2"},
+             {"name": "s", "backend": "strata",
+              "url": "http://192.0.2.1:8080", "token": "sk-3"}],
+            fail)
+
+    assert app_mod._LLM_CONFIG_WARNINGS == [], (
+        "W25 (F7/M3): a broken derivation must suppress the warning, not "
+        "emit one that names the backends that use the token")
+    assert not any("token ignored" in m for m in caplog.messages)
+    # And nothing is dropped on the way: the failure mode this guards is
+    # two healthy targets turning into 401s.
+    assert [e["token"] for e in clean] == ["sk-1", "sk-2", "sk-3"]
+
+
+def test_token_backends_sourceless_deployment_degrades_to_no_warning(
+        monkeypatch):
+    """W25 (F7): a source-less deployment must not refuse to boot over a
+    config warning. `load_config` calls `_validate_llms` with no `try`, so
+    the `inspect.getsource` / `ast.parse` pair is wrapped and the answer
+    degrades to an empty set — which `_validate_llms` reads as "say
+    nothing`."""
+    import inspect as inspect_mod
+
+    import app as app_mod
+    from app import _validate_llms
+
+    def _raise(_obj):
+        raise OSError("source not available")
+
+    monkeypatch.setattr(inspect_mod, "getsource", _raise)
+    monkeypatch.setattr(app_mod, "_LLM_CONFIG_WARNINGS", [])
+    app_mod._token_backends.cache_clear()
+    try:
+        assert app_mod._token_backends() == frozenset(), (
+            "W25: an unreadable dispatch must degrade to an empty set, "
+            "not raise")
+
+        def fail(msg):
+            raise AssertionError(f"must not raise at boot: {msg}")
+
+        clean = _validate_llms(
+            [{"name": "v", "backend": "vllm",
+              "url": "http://192.0.2.1:8000", "token": "sk-1"}], fail)
+    finally:
+        app_mod._token_backends.cache_clear()
+
+    assert clean[0]["token"] == "sk-1"
+    assert app_mod._LLM_CONFIG_WARNINGS == []
+
+
+def test_retained_token_on_an_ignoring_backend_never_reaches_the_wire(
+        tmp_path):
+    """W25 (F7): the claim that makes retention safe, verified end to end
+    instead of asserted in a comment — a `token:` on a vllm entry now
+    survives validation, so the DISPATCH must be what keeps it off the
+    wire. `collect_vllm_metrics` / `collect_llama_metrics` /
+    `collect_saber_metrics` take no token parameter and build no header
+    from one; only the litellm and strata collectors do."""
+    import urllib.request as _ur
+
+    from app import MetricsCollector, load_config, resolve_settings
+
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        "llms:\n"
+        "  - name: v\n    backend: vllm\n    url: http://v:8080\n"
+        "    token: sk-MUST-NOT-LEAVE\n    primary: true\n"
+        "  - name: l\n    backend: llama\n    url: http://l:8081\n"
+        "    token: sk-LLAMA-NOPE\n"
+        "  - name: b\n    backend: saber\n    url: http://b:8082\n"
+        "    token: sk-SABER-NOPE\n"
+    )
+    settings = resolve_settings(_ns(), load_config(str(p)))
+    collector = MetricsCollector(poll_interval=0.1,
+                                llm_targets=settings["llm_targets"])
+
+    calls: list[tuple[str, dict]] = []
+
+    def fake_urlopen(req, timeout=None):
+        url = str(getattr(req, "full_url", req))
+        headers = dict(req.header_items()) \
+            if isinstance(req, _ur.Request) else {}
+        calls.append((url, headers))
+        return _http_response(b"{}")
+
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=fake_urlopen):
+        for target in collector.llm_targets:
+            collector._collect_one(target)
+
+    # Every target was actually scraped (llama also probes /health).
+    assert {u.split("://", 1)[1].split("/")[0] for u, _ in calls} \
+        == {"v:8080", "l:8081", "b:8082"}, calls
+    for url, headers in calls:
+        for key, value in headers.items():
+            assert key.lower() != "authorization", (
+                f"W25 (F7): {url} sent an Authorization header")
+            assert "sk-" not in str(value)
 
 
 def test_llms_block_per_entry_token_reaches_wire_end_to_end(tmp_path):
@@ -12272,9 +12633,17 @@ def test_w10_summary_reporting_suffix_pairing():
     rate, and the tooltip is the shared partialTotalTitle the fleet strip
     already uses (one disclosure shape, not two). The W10 pairing itself
     is unchanged — a contributing count over shouldCount, a tooltip that
-    names the silent engines, hidden when everything reports. The per-key
-    half is pinned by
-    test_w24_summary_suffix_reached_from_per_key_comparison."""
+    names the silent engines, hidden when everything reports.
+
+    W25 UPDATED two of them DELIBERATELY, again not as collateral: item 4
+    moved the per-key half OFF the header and onto each summed tile, so
+    the suffix is once again purely the STATUS disclosure —
+    `partialTotalTitle(rep.missing)` over `if (rep.missing.length > 0)`.
+    The W24 shape made a prompt-specific claim read as a statement about
+    all five totals (3 live engines, 3 reporting `gen`, 2 reporting
+    `prompt` → the header said `· 2 of 3 reporting` beside a COMPLETE Gen
+    sum). The per-key half is now pinned by
+    test_w25_per_key_disclosure_covers_every_summed_key."""
     html = _read_index_html()
     s_open = html.index('<div class="card" id="llm-summary"')
     s_block = html[s_open:_div_close_after(html, s_open)]
@@ -12301,12 +12670,12 @@ def test_w10_summary_reporting_suffix_pairing():
         "W10: the 'N of M reporting' text must be set over shouldCount")
     assert "rep.contributing" in body, (
         "W10: the live-engine count must still drive the suffix")
-    # the tooltip names the silent engines (W24: in the shape the strip
-    # already uses, instead of a second inline wording).
-    assert "suffix.title = partialTotalTitle(missing);" in body, (
-        "W10: the suffix tooltip must name the silent engines")
+    # W25 (item 4): the header answers ONE question — which counted
+    # engines are silent by STATUS. The per-key gaps live on the tiles.
+    assert "suffix.title = partialTotalTitle(rep.missing);" in body, (
+        "W10: the suffix tooltip must name the status-silent engines")
     # shown only when the silent list is non-empty.
-    assert "if (missing.length > 0)" in body, (
+    assert "if (rep.missing.length > 0)" in body, (
         "W10: the suffix must be hidden when everything reports")
 
 
@@ -12338,53 +12707,98 @@ def test_w24_engine_totals_counts_contributors_per_summed_key():
         "W24: the per-key count must use the same live filter as sum()")
 
 
-def test_w24_summary_suffix_reached_from_per_key_comparison():
-    """W24 (F2, STRUCTURAL): the partial-total disclosure must be reached
-    from the per-key contributor comparison, not only from status, and
-    both reasons must write the suffix ONCE — one condition over one
-    merged name list, so the status branch cannot overwrite the per-key
-    one (the same `if rates:` shape W24 fixes in the collector). RED when
-    the per-key comparison is dropped (M3).
+def test_w25_per_key_disclosure_covers_every_summed_key():
+    """W25 (F3, STRUCTURAL; replaces
+    test_w24_summary_suffix_reached_from_per_key_comparison): the
+    disclosure W24 wired for `prompt` must be wired for EVERY summed key,
+    and scoped per tile. RED when only `prompt` is wired again (M5) — four
+    of the five table rows disappear.
+
+    Why the other four mattered: `active_requests` is omitted for litellm
+    by design, `requests_waiting` for llama and `requests_deferred` for
+    everything but llama, so a litellm + vLLM fleet's **Active** total was
+    a one-engine sum with no badge and no suffix. And the W24 header
+    suffix made a prompt-specific numerator read as a claim about all five
+    totals: 3 live engines, 3 reporting `gen`, 2 reporting `prompt` ->
+    `· 2 of 3 reporting` beside a COMPLETE Gen sum.
+
+    The W24 docstring's case "(f)" claimed a PEER system "always" looked
+    zero-contributor because "the fleet projection carries no prompt rate".
+    FALSE, and retired with the rest of the merged-suffix shape:
+    `_PEER_PROJECTION_KEYS` includes `llms` (collectors/llm.py:2765) and
+    forwards it whole (`:2807`), so a peer's entries DO carry
+    `prompt_tokens_per_s`. The projection that lacks it is the LOCAL
+    system's `systems[].metrics.llms[]` (app.py:852-857), which
+    renderLlmSummary never sees — it reads the top-level payload through
+    detailMetrics().
 
     Executed locally in node (not part of CI, same harness shape as the
     W9/W10 throwaway checks): strata-up + vllm-up-without-a-prompt-rate
-    renders ` · 1 of 2 reporting` naming vllm; one down engine still
-    renders the W10 ` · 1 of 2 reporting`; down + key-silent renders
-    ` · 1 of 3 reporting` naming BOTH; a peer system (the fleet
-    projection carries no prompt rate, so zero contributors) and an
-    excluded silent target both stay hidden."""
+    puts `partial Prompt tokens/s total — 1 of 2 reporting engines
+    contribute; 1 does not: vllm` on the Prompt tile and nothing on Gen;
+    a litellm + vLLM fleet says the same on the Active tile; one DOWN
+    engine still renders the W10 ` · 1 of 2 reporting` header; a key with
+    zero contributors keeps `–` and no tooltip."""
     html = _read_index_html()
+    et = re.search(r"function engineTotals\(entries\) \{(.*?)\n\}",
+                   html, re.S)
+    assert et, "engineTotals not found"
+    totals_body = et.group(1)
     m = re.search(r"function renderLlmSummary\(sys, entries\) \{(.*?)\n\}",
-                 html, re.S)
+                  html, re.S)
     assert m, "renderLlmSummary not found"
-    body = m.group(1)
-    # (a) the per-key count is compared against the engine count.
-    assert ("totals.contributors.prompt < rep.contributing" in body), (
-        "W24: the per-key contributor count must be compared against the "
-        "live engine count")
-    # (b) the extra names come from the KEY, not from status.
-    assert "e.prompt_tokens_per_s == null" in body, (
-        "W24: the silent-for-the-key engines must be found by the missing "
-        "key, not by their status")
-    # (c) ONE condition over the merged list writes the suffix.
-    assert "const missing = rep.missing.concat(silent);" in body, (
-        "W24: the status-missing and per-key-silent names must merge "
-        "into one list")
-    assert "if (missing.length > 0)" in body, (
-        "W24: the suffix must be shown from the merged list alone")
-    # (d) the tooltip is the shared shape, not a second one.
-    assert "suffix.title = partialTotalTitle(missing);" in body, (
-        "W24: the disclosure must reuse partialTotalTitle")
-    # (e) the numerator is the per-key count when an up engine is silent.
-    assert ("silent.length > 0 ? totals.contributors.prompt"
-            " : rep.contributing" in body), (
-        "W24: the 'N of M' numerator must be the per-key count when an "
-        "up engine contributes nothing")
-    # (f) zero contributors stays honest `–` instead of a false
-    #     disclosure (a peer system's projection has no prompt rate).
-    assert "totals.contributors.prompt > 0" in body, (
-        "W24: a key nobody contributes must read `–`, not '0 of N'")
+    body = _js_code(m.group(1))
 
+    # (a) engineTotals names the engines silent for EVERY summed key, from
+    #     the same `live` array the counts use (F5: one filter, one place —
+    #     the renderer must not re-derive it inline).
+    assert "silent: {" in totals_body, (
+        "W25: engineTotals must expose the silent names per summed key")
+    for field, key in (("gen", "gen_tokens_per_s"),
+                       ("prompt", "prompt_tokens_per_s"),
+                       ("active", "active_requests"),
+                       ("queued", "requests_waiting"),
+                       ("deferred", "requests_deferred")):
+        assert f"{field}: silentFor('{key}')" in totals_body, (
+            f"W25 (M5): silent.{field} must name the engines that carry no "
+            f"{key!r}")
+    assert "live.filter(e => e[key] == null)" in totals_body, (
+        "W25 (F5): the names must come from the shared `live` filter")
+    # ...and NOT from a second inline copy of that filter in the renderer
+    # (F5: one count from one place, names from the same place).
+    assert "e.count_in_fleet_total !== false" not in body, (
+        "W25 (F5): renderLlmSummary must consume engineTotals' names, not "
+        "re-derive the counted + up/stale filter")
+    assert "e.status === 'up' || e.status === 'stale'" not in body, (
+        "W25 (F5): same — the status filter belongs to engineTotals")
+
+    # (b) the renderer walks ONE table covering all five tiles.
+    for field, label in (("gen", "Gen tokens/s"),
+                         ("prompt", "Prompt tokens/s"),
+                         ("active", "Active"),
+                         ("queued", "Queued"),
+                         ("deferred", "Deferred")):
+        assert f"['{field}', '{label}']" in body, (
+            f"W25 (M5): the {field} tile must carry a per-key disclosure")
+    assert "for (const [key, label] of summaryTiles)" in body, (
+        "W25: the disclosure must be one loop over the tile table")
+    assert "totals.contributors[key] > 0" in body, (
+        "W25: a key nobody contributes must read `–`, not '0 of N'")
+    assert "totals.silent[key]" in body, (
+        "W25: the tooltip must name the engines silent for THAT key")
+    assert "partialKeyTitle(label, totals.contributors[key]" in body, (
+        "W25: the per-key tooltip is its own wording, per tile")
+
+    # (c) the two disclosures stay two sentences: status-silent on the
+    #     header, key-silent on the tile. An engine whose status is `up`
+    #     must never be described as "not reporting".
+    assert "partialTotalTitle(rep.missing)" in body, (
+        "W25: the header suffix keeps the status-only wording")
+    km = re.search(r"function partialKeyTitle\(.*?\) \{(.*?)\n\}", html, re.S)
+    assert km, "partialKeyTitle not found"
+    assert "not reporting" not in km.group(1), (
+        "W25 (F3): the key-missing wording must not reuse the status "
+        "wording — the engine IS reporting")
 
 def test_w10_strip_cells_partial_tooltip():
     """W10 (STRUCTURAL): both the Active and the Gen tok/s strip

@@ -32,21 +32,77 @@ hides it in the other. **It forbids:** defaulting absent metrics to
 `null`/`0`, and reporting a missing rate as `0` (a litellm `0.0` means
 *idle past the hold window*, not "no tokens this second").
 
-## One cached operand, three missing-value policies
+**Known violation, recorded rather than fixed (W25, F4):** llama's
+`/metrics` path ends with `out.setdefault("gen_tokens_per_s", 0.0)` /
+`out.setdefault("prompt_tokens_per_s", 0.0)`
+(`collectors/llm.py:518-519`), so a first scrape — or a build missing
+either counter — ships a confident `0.0` for a rate that was never
+measured, against this entry's own rule. It is usually overwritten in the
+same tick by the windowed gauge or the slot live rate, which is why it
+stays invisible; on a first scrape with no gauge it IS the shipped value.
+Closing it changes what a llama first tick looks like everywhere (card,
+chart, W9 tile), so it is not a docs-week change.
+
+## A counter reset emits `0.0` only where that rate's operands exist
+
+A counter decrease (engine restart) means "this window restarted", and
+`0.0` is the repo-wide spelling for it. Since W25 (F2) vLLM emits it for
+`prompt_tokens_per_s` **only when both cached operands exist**
+(`collectors/llm.py:1146-1155`): on a build with no
+`vllm:prompt_tokens_cached_total` the uncached delta is unknown, and a
+fabricated `0` is worse than `–` because the UI counts any non-null value
+as a *contributor* to a fleet total — so the reset tick suppressed the
+partial-total disclosure on the one tick the sum is genuinely partial.
+**The remaining exception is strata** (`collectors/llm.py:2071`), which
+still sets `0.0` on a decrease without consulting `reused`. **Why:** this
+qualifies the rule above from the client's point of view, and it was
+recorded only in a working note `.gitignore` excludes; anything that
+qualifies a rule stated in `documentation/` belongs here. **It forbids:**
+re-fabricating `0.0` on a vLLM reset tick, and extending the operand check
+to strata (or any other backend) without an owner decision about what a
+reset tick means.
+
+## One cached operand, four missing-value policies
 
 `cached` (vLLM, llama) and `reused` (strata) are one operand — the
-KV-cache subset of the prompt counter — and when it is MISSING, the
-aggregate paths do three deliberately different things.
+KV-cache share of the prompt counter — and when it is MISSING, the
+aggregate paths do four deliberately different things.
 
-- **Counter-delta fallbacks OMIT**: llama's live-rate fallback, vLLM's
-  raw delta and strata's counter delta emit no rate key when either
-  side of the delta lacks the operand. `–` means unknown (owner's
-  option B, W20b). **vLLM's completed-request ring follows the same
-  rule since W24** — it appends no sample at all. It used to subtract
-  `cached` only when it happened to be present, and the ring mean then
-  OVERWROTE the fallback's omission, so the rule held only while the
-  ring was empty (first tick, after a reset, or an engine that
-  completes nothing) — the idle case, where the rate is ~0 anyway.
+**The nesting is a premise, not a fact (W25, F9).** Every uncached path
+below assumes `cached ⊂ prompt_tokens_total`, so that `prompt − cached`
+is the prefill work. Nothing in this repo has ever read a live vLLM
+`/metrics` that answers: the scrape attempted returns `401 missing or
+wrong API key`. What would falsify it: any scrape where
+`prompt_tokens_cached_total > prompt_tokens_total`, or vLLM source/docs
+defining the counter as exclusive. If it EXCLUDES cached, both vLLM paths
+clamp to `0` on a fully-cached engine and W20b/W24 hide a number that was
+correct.
+
+- **Counter-delta fallbacks OMIT**: vLLM's raw delta and strata's counter
+  delta emit no rate key when either side of the delta lacks the operand.
+  `–` means unknown (owner's option B, W20b). **vLLM's completed-request
+  ring follows the same rule since W24** — it appends no sample at all. It
+  used to subtract `cached` only when it happened to be present, and the
+  ring mean then OVERWROTE the fallback's omission, so the rule held only
+  while the ring was empty (first tick, after a reset, or an engine that
+  completes nothing) — the idle case, where the rate is ~0 anyway. Since
+  W25 (F1) the ring is also **drained** by a gap longer than
+  `_RATE_MAX_GAP_S` or by a counter decrease, outside both gates
+  (`collectors/llm.py:1130-1136`); its only drain had sat inside
+  `rate_ok`, so after an outage longer than 15 s the pre-outage mean was
+  published forever.
+- **llama's `/metrics` counter delta emits a CACHED-INCLUSIVE rate and
+  hopes to be overwritten**: `out["prompt_tokens_per_s"] =
+  round(max(0.0, prompt_total - prev["prompt"]) / elapsed, 1)`
+  (`collectors/llm.py:506-508`) never reads
+  `llamacpp:prompt_tokens_cached_total`, and the per-request ring or the
+  slot live rate replaces it **only when those produce a value**
+  (`:792-794`). That is the fourth policy — "emit cached-inclusive, hope a
+  later uncached path overwrites it" — and it is the shape W24 removed
+  from vLLM. It was undocumented until W25 and is still shipped: this
+  entry records it, it does not authorise it. The asymmetry that leaves
+  llama's *live* slot rate honest: `n_prompt_tokens_processed` is already
+  the uncached counter (`:679-691`), so that path needs no operand at all.
 - **strata's request ring counts a missing per-entry `reused` as
   ZERO**, which overstates fresh tokens. Verified against the live
   scrape, where every ring entry carries `reused` (one of them
@@ -61,10 +117,11 @@ aggregate paths do three deliberately different things.
 **Why:** each path is verified against a different engine, and the one
 that could invent a flattering number on a busy cached-heavy engine
 (vLLM's ring) is the one that had to give up its extra sample. **It
-forbids:** unifying the three without an owner decision, and any path
-that emits a cached-inclusive prompt rate because the uncached one is
-unknown — including a ring that samples anyway and then overwrites the
-omission.
+forbids:** unifying the four without an owner decision, and any path that
+emits a cached-inclusive prompt rate because the uncached one is unknown —
+including a ring that samples anyway and then overwrites the omission.
+llama's `/metrics` delta is a standing exception to that prohibition,
+recorded here so it stops being invisible; closing it is an owner call.
 
 ## Queued and Deferred are never summed
 

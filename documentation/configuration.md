@@ -145,8 +145,15 @@ Rules:
   and strata**. On any other backend it was accepted by validation, ignored
   by the scrape and never mentioned; since W24 it warns the same W5 way as
   an unknown key — logged at `error` at startup and listed in `/health`'s
-  `config_warnings`, naming the backend (never the value) — and the value is
-  dropped rather than forwarded. A vLLM behind an API key answers
+  `config_warnings`, naming the backend (never the value). **The warning is
+  the only effect**: since W25 the value is retained rather than dropped,
+  because nulling it made a warn-only feature a data-plane change — if the
+  AST-derived backend set ever came back empty or wrong, the warning fired
+  on litellm and strata and their working credential went with it (two
+  healthy targets, two 401s). Retention is inert: the dispatch never hands
+  `target.token` to a collector outside that set, and `collect_vllm_metrics`
+  / `collect_llama_metrics` / `collect_saber_metrics` take no token
+  parameter and build no header from one. A vLLM behind an API key answers
   `401 missing or wrong API key` and the target reads `down`: **vLLM bearer
   support is not implemented** (owner decision pending).
 - `count_in_fleet_total` (default `true`): when `false`, the target is excluded from the

@@ -258,10 +258,35 @@ def _token_backends() -> frozenset[str]:
     through another collector changes this set by itself; the drift guard
     in ``tests/test_metrics.py`` pins the current answer, so the change
     still surfaces as a failing test instead of a quietly stale warning.
+
+    Two limits an operator of the guard must know (W25):
+
+    * It matches a branch that *mentions* ``target.token``, not one that
+      plumbs the value into a request. A branch that logs the token, or
+      compares it, would join this set without sending a credential — the
+      warning would then stay silent about a target that ignores the key.
+      That errs towards silence, which is the safe direction now that the
+      warning has no data-plane effect (see ``_validate_llms``).
+    * When the drift guard goes red, the reflex is "fix the dispatch
+      analysis", NOT "update the pin". The pin is the only thing that
+      notices the dispatch moved; editing it to match a broken analysis is
+      how this function starts lying.
+
+    Returns an EMPTY set when the source cannot be read or parsed
+    (source-less deployment: frozen/optimized install, missing ``.py``).
+    A fleet dashboard must not refuse to boot over a config warning, and
+    ``load_config`` calls ``_validate_llms`` with no ``try`` — so the
+    failure degrades to "no derivation", which ``_validate_llms`` reads as
+    "say nothing".
     """
-    # `inspect.getsource` of a method keeps the class-body indentation.
-    tree = ast.parse(
-        textwrap.dedent(inspect.getsource(MetricsCollector._collect_one)))
+    try:
+        # `inspect.getsource` of a method keeps the class-body indentation.
+        tree = ast.parse(
+            textwrap.dedent(inspect.getsource(MetricsCollector._collect_one)))
+    except (OSError, TypeError, SyntaxError, ValueError):
+        # OSError: source unavailable. TypeError: unparsable object.
+        # SyntaxError/ValueError: the source that was found does not parse.
+        return frozenset()
 
     def _branch_backend(test: ast.expr) -> str | None:
         """The name in a ``target.backend == "<name>"`` dispatch test."""
@@ -278,7 +303,9 @@ def _token_backends() -> frozenset[str]:
         return None
 
     def _sends_token(body: list[ast.stmt]) -> bool:
-        """Whether that branch reads ``target.token`` anywhere."""
+        """Whether that branch reads ``target.token`` anywhere — see the
+        outer docstring: *mentions* it, which is not the same as sending
+        it."""
         return any(isinstance(node, ast.Attribute)
                    and node.attr == "token"
                    and isinstance(node.value, ast.Name)
@@ -308,6 +335,18 @@ def _validate_llms(entries: Any, fail,
     ``upstream_names`` (the config file's upstream names) feeds the W22
     reserved-name check, which is warn-only: a collision degrades
     ``/health`` reporting, it does not mis-scope a scrape.
+
+    The W24 ``token:`` warning below is WARN-ONLY IN FACT, not just in
+    wording (W25 / F7). It used to also drop the value, which made a
+    feature that only *warns* a data-plane change: if the AST-derived
+    backend set ever came back empty or wrong without CI noticing, the
+    warning fired on **litellm and strata** and their working credential
+    went out with it — two healthy targets turned into 401s. Passing the
+    token through to a backend that ignores it is inert instead: the
+    ``vllm`` / ``llama`` / ``saber`` branches of ``_collect_one`` never
+    receive ``target.token``, and those three collectors take no token
+    parameter and build no header from one (only
+    ``collect_litellm_metrics`` and ``collect_strata_metrics`` do).
     """
     if not isinstance(entries, list) or not entries:
         fail("llms must be a non-empty list of {name, backend, url} "
@@ -315,6 +354,18 @@ def _validate_llms(entries: Any, fail,
     seen: set[str] = set()
     primaries = 0
     clean: list[dict[str, Any]] = []
+    # W25 (F7): the derived set, read once per validation pass, and a
+    # sanity gate on it. An empty set — or one without `litellm`, the
+    # backend that has taken a token since W1 — is the signal that the
+    # derivation itself broke (source-less deployment, or a dispatch
+    # refactor plus a pinned-empty-set edit to the drift test). Trusting it
+    # would render `… takes no Bearer token (only ), so this target is
+    # scraped without credentials` about the two backends that DO send it.
+    # Suppress the warning when the derivation is not trustworthy: the
+    # token is retained regardless, so a suppressed warning costs one lost
+    # hint while a wrong one costs an operator deleting a working credential.
+    token_backends = _token_backends()
+    derivation_ok = "litellm" in token_backends
     for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
             fail(f"llms[{i}] must be a mapping")
@@ -364,21 +415,28 @@ def _validate_llms(entries: Any, fail,
         token = entry.get("token")
         if token is not None and not isinstance(token, str):
             fail(f"llms[{i}].token must be a string")
-        if token is not None and backend not in _token_backends():
+        if token is not None and derivation_ok \
+                and backend not in token_backends:
             # W24 (the W5 class, one key narrower): `token` is a valid
             # entry key, so validation ACCEPTED it on e.g. a vLLM entry
             # and the scrape then went out without credentials —
             # `collect_vllm_metrics` takes no token parameter at all, and
             # a live vLLM ``/metrics`` answered HTTP 401 `missing or wrong
-            # API key`. Warn (non-fatal) and drop the value, naming the
-            # backend; key names only, never the token value.
+            # API key`. Warn (non-fatal), naming the backend; key names
+            # only, never the token value.
+            #
+            # W25 (F7): the value is RETAINED. Dropping it here was the
+            # side effect that made a warn-only feature dangerous, and it
+            # changed nothing on the wire for these backends anyway — the
+            # dispatch never hands `target.token` to a collector that is
+            # not in `token_backends`.
             _config_warning_once(
                 f"llms[{i}].token ignored: backend {backend!r} takes no "
                 f"Bearer token (only "
-                f"{' and '.join(sorted(_token_backends()))}), so this "
+                f"{' and '.join(sorted(token_backends))}), so this "
                 f"target is scraped without credentials — remove the key, "
                 f"or expect a 401 from an engine that requires one")
-            token = None
+        primary = entry.get("primary", False)
         primary = entry.get("primary", False)
         if not isinstance(primary, bool):
             fail(f"llms[{i}].primary must be a boolean")

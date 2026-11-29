@@ -118,10 +118,16 @@ Notes:
   received input tokens per completed request, strata counts fresh tokens
   per prefill, saber counts computed prefill rows per second) — the tile's
   tooltip says so; it is a disclosure, not a fix. The tile's
-  `· N of M reporting` suffix fires for **both** ways an engine can be
-  silent: not `up`/`stale` (W10), and `up` but carrying no value for the
-  summed key — an engine with no `prompt_tokens_per_s` contributes nothing
-  to the Prompt total while its status says it is reporting (W24).
+  `· N of M reporting` suffix fires for the engines that are silent by
+  **status** — not `up`/`stale` (W10). The other way an engine can be
+  silent, `up` but carrying no value for one summed key (litellm reports no
+  `active_requests`, llama no `requests_waiting`, an idle vLLM no
+  `prompt_tokens_per_s`), is disclosed **on that tile** instead: the tile's
+  value carries a `partial <key> total — K of N reporting engines
+  contribute; M do not: <names>` tooltip (W25 item 4 — W24 had folded both
+  reasons into the one header suffix, which made a prompt-specific count
+  read as a claim about all five totals and called an `up` engine "not
+  reporting").
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
   `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —
@@ -133,7 +139,12 @@ Notes:
   `prompt_tokens_per_s`) a scrape pair where either scrape reports no
   `vllm:prompt_tokens_cached_total` — the uncached delta is unknown, so
   **neither** the completed-request ring **nor** the raw fallback samples it
-  (W24: the ring appends no sample rather than a cached-inclusive one), and
+  (W24: the ring appends no sample rather than a cached-inclusive one) —
+  and since W25 nothing stale can publish in its place either: the ring is
+  drained by a gap longer than 15 s or by a counter decrease (F1), and a
+  reset tick emits `0.0` only when both cached operands exist (F2), so on
+  such a build the key is absent on **every** tick, not merely the idle
+  ones, and
   (for strata's `prompt_tokens_per_s`) a scrape pair where either scrape
   reports no `totals.reused` — the counter-delta fallback only; its request
   ring treats a missing per-entry `reused` as zero, see

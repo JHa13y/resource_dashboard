@@ -992,9 +992,17 @@ def collect_vllm_metrics(
     ``status: "stale"`` for up to ``_VLLM_STALE_MAX_AGE_S`` seconds so a
     transient timeout doesn't flicker the UI to "unreachable".
 
-    Counter semantics (confirmed against vLLM docs/source): prompt_tokens_cached_total
-    is a SUBSET of prompt_tokens_total (nested, not disjoint). Usage total is
-    therefore ``prompt_total + gen_total`` (NOT + cached).
+    Counter premise — **unverified**, and named as such since W25: the
+    uncached prompt rates and the usage total treat
+    ``prompt_tokens_cached_total`` as a SUBSET of ``prompt_tokens_total``
+    (nested, not disjoint), so usage is ``prompt_total + gen_total`` (NOT
+    + cached). Nothing in this repo has ever observed a live vLLM ``/metrics``
+    that answers: the one scrape attempted returns HTTP 401. What would
+    falsify it: any scrape where ``prompt_tokens_cached_total >
+    prompt_tokens_total``, or vLLM source/docs defining the counter as
+    exclusive. If it EXCLUDES cached, both vLLM prompt-rate paths clamp to 0
+    on a fully-cached engine and the W20b/W24 subtraction hides a number
+    that was correct.
     """
 
     def _stale_or_none() -> dict[str, Any] | None:
@@ -1109,6 +1117,23 @@ def collect_vllm_metrics(
 
     # --- Rates (Δ counters / elapsed; window guards) ---
     rate_ok = prev is not None and 0.5 <= elapsed <= _RATE_MAX_GAP_S
+    # W25 (F1): the ring's drain must run OUTSIDE `rate_ok` and outside the
+    # cached-operand gate. It used to sit inside the counter-decrease branch
+    # below — which is itself inside `rate_ok` — so after an outage longer
+    # than _RATE_MAX_GAP_S (the NORMAL case: model load is minutes) the
+    # clear never ran, and `set_prev` then stored the restarted engine's low
+    # counters, so the decrease condition could never fire again. `if rates:`
+    # is unconditional, so the pre-outage mean was published forever on a
+    # build that can no longer sample at all. A ring that cannot sample must
+    # not keep publishing; llama already gets this right at :490-495, where
+    # the clear sits outside its rate gate.
+    if prev is not None and (
+            elapsed > _RATE_MAX_GAP_S
+            or (gen_total is not None and prev.get("gen") is not None
+                and gen_total < prev["gen"])
+            or (prompt_total is not None and prev.get("prompt") is not None
+                and prompt_total < prev["prompt"])):
+        rates.clear()  # stale gap or restart: history belongs to the old window/proc
     # Each rate is computed only when the previous scrape has that counter
     # (a version rename mid-flight may lack it): omit the rate key otherwise.
     if rate_ok and gen_total is not None and prev.get("gen") is not None:
@@ -1119,11 +1144,19 @@ def collect_vllm_metrics(
                 max(0.0, gen_total - prev["gen"]) / elapsed, 1)
     if rate_ok and prompt_total is not None and prev.get("prompt") is not None:
         if prompt_total < prev["prompt"]:
-            out["prompt_tokens_per_s"] = 0.0  # counter reset
-            rates.clear()  # restart: history belongs to old proc
+            # W25 (F2): `0.0` on a reset means "this window restarted", and
+            # it is only a statement about the PROMPT rate when that rate's
+            # operands exist. On a build with no `prompt_tokens_cached_total`
+            # the uncached delta is unknown, and a fabricated `0` is worse
+            # than `–`: the UI counts any non-null value as a contributor,
+            # so the reset tick suppressed the partial-total disclosure on
+            # the one tick the sum is genuinely partial.
+            if cached_total is not None and prev.get("cached") is not None:  # type: ignore[union-attr]
+                out["prompt_tokens_per_s"] = 0.0
         elif cached_total is not None and prev.get("cached") is not None:
-            # W20b: the raw fallback is UNCACHED too - cached is a SUBSET of
-            # prompt_tokens_total, so the bare Δprompt counts KV-cache reads
+            # W20b: the raw fallback is UNCACHED too - cached is treated as a
+            # SUBSET of prompt_tokens_total (unverified premise, see the
+            # docstring), so the bare Δprompt counts KV-cache reads
             # as prefill work, inflating it by however cache-heavy the
             # workload is. Mirrors the subset rule of the
             # per-request sample below. When the build exposes no
@@ -1212,8 +1245,13 @@ def collect_vllm_metrics(
                 # Uncached tokens only (cached is a SUBSET of prompt
                 # total): mirrors the llama per-request semantics.
                 d_prompt = max(0.0, prompt_total - prev["prompt"])
+                # W25 (F6): same clamp as the raw fallback above. A cached
+                # counter that steps backwards while prompt grows made the
+                # subtraction ADD tokens, and the outer clamp cannot catch
+                # that (it only floors the result at 0).
                 d_prompt = max(
-                    0.0, d_prompt - (cached_total - prev["cached"])
+                    0.0,
+                    d_prompt - max(0.0, cached_total - prev["cached"])
                 )
                 if d_prompt > 0:
                     rates.append(d_prompt / d_ttft)
@@ -1238,7 +1276,8 @@ def collect_vllm_metrics(
             out["config"] = _parse_vllm_config(cfg_entry)
             _vllm_config_cache[state_key] = (now_ts, out["config"])
 
-    # --- Usage (derived; vLLM counters are NESTED: cached ⊂ prompt) ---
+    # --- Usage (derived; cached is TREATED as nested, cached ⊂ prompt —
+    # unverified premise, see the docstring) ---
     if gen_total is not None or prompt_total is not None:
         usage: dict[str, Any] = {}
         total = 0

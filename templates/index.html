@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (uncached live-rate fallback, which also holds after a counter reset and on an all-cache-hit workload), vLLM: uncached tokens per scrape window in which requests completed (uncached raw-delta fallback; the whole vLLM rate is omitted when the engine exports no prompt_tokens_cached_total), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (uncached live-rate fallback, which also holds after a counter reset and on an all-cache-hit workload), vLLM: uncached tokens per scrape window in which requests completed (uncached raw-delta fallback; the whole vLLM rate is omitted when the engine exports no prompt_tokens_cached_total, and a gap over 15 s or a counter reset drains the window mean so a pre-outage number cannot survive it), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>
@@ -820,6 +820,21 @@ function partialTotalTitle(missing) {
   return `partial total — ${missing.length} ` +
     (missing.length === 1 ? 'target' : 'targets') +
     ` not reporting: ${missing.join(', ')}`;
+}
+
+/* W25 (F3): the OTHER kind of partial, with its own wording. The title
+   above is about engines whose STATUS is silent — they are not reporting
+   at all. This one is about an engine that IS up and says so, but cannot
+   answer this one question: litellm reports no `active_requests` by
+   design, llama no `requests_waiting`, and only llama reports
+   `requests_deferred`, so a litellm + vLLM fleet's Active total is a
+   one-engine sum. Calling that "1 target not reporting: vllm2" — about an
+   engine whose own card reads `up` — misattributes the gap, so the two
+   cases are never merged into one sentence. */
+function partialKeyTitle(label, contributors, live, silent) {
+  return `partial ${label} total — ${contributors} of ${live} reporting ` +
+    `engines contribute; ${silent.length} ` +
+    (silent.length === 1 ? 'does not' : 'do not') + `: ${silent.join(', ')}`;
 }
 
 /* Fleet summary strip: one row per system
@@ -2071,6 +2086,12 @@ function engineTotals(entries) {
   // the tile implies, and nothing said so. Count contributors per summed
   // key, over the same counted + up/stale filter `sum` uses.
   const contributors = (key) => live.filter(e => e[key] != null).length;
+  /* W25 (F5): the NAMES of the engines a summed key is missing come from
+     the same `live` array as the counts above. renderLlmSummary used to
+     re-derive the count_in_fleet_total -> up/stale filter inline, so the
+     suffix's numerator and the tooltip's list could disagree about which
+     engines were even in scope. One filter, one place. */
+  const silentFor = (key) => live.filter(e => e[key] == null).map(e => e.name);
   return {
     gen: sum('gen_tokens_per_s'),
     prompt: sum('prompt_tokens_per_s'),
@@ -2083,6 +2104,13 @@ function engineTotals(entries) {
       active: contributors('active_requests'),
       queued: contributors('requests_waiting'),
       deferred: contributors('requests_deferred'),
+    },
+    silent: {
+      gen: silentFor('gen_tokens_per_s'),
+      prompt: silentFor('prompt_tokens_per_s'),
+      active: silentFor('active_requests'),
+      queued: silentFor('requests_waiting'),
+      deferred: silentFor('requests_deferred'),
     },
     excludedCount,
     contributing: live.length,
@@ -2139,49 +2167,55 @@ function renderLlmSummary(sys, entries) {
     badge.style.display = 'none';
     badge.removeAttribute('title');
   }
-  // Reporting suffix (W10): when a counted engine is silent, the
-  // totals are partial — say so ("· 2 of 3 reporting") and name
-  // the silent engines in the tooltip. Hidden when everything
-  // reports. (No status dot on the card: a summary is not a host,
-  // and a green dot on it would be a false health signal.)
-  //
-  // W24 (F2) adds the second way an engine is silent: up/stale but
-  // carrying NOTHING for the summed key. An idle vLLM — or one whose
-  // build has no prompt_tokens_cached_total (W20b/W24) — has no
-  // prompt_tokens_per_s at all, so the tile showed the other engine's
-  // number as the fleet total and named nobody: reportingStatus counts an
-  // engine missing only when its STATUS is not up/stale, so neither the
-  // excludes badge nor the W10 suffix fired and partialTotalTitle was
-  // never reached. Both reasons feed ONE suffix and ONE tooltip (the
-  // shared partialTotalTitle wording, not a second tooltip path) out of
-  // ONE condition — two writes to this element would let the later one
-  // overwrite the earlier, which is the bug W24 fixes in the collector.
+  /* Reporting suffix (W10): the counted engines whose STATUS is silent.
+     W25 (F3) narrows it back to exactly that. W24 had folded the per-key
+     gaps into this one <h2> element, which made a prompt-specific claim
+     read as a statement about all five totals: with 3 live engines where
+     3 report `gen` and 2 report `prompt`, the header said `· 2 of 3
+     reporting` beside a COMPLETE Gen sum. One claim per place — the header
+     answers "is every engine reporting at all", each tile answers "who is
+     behind MY number" (below). */
   const rep = reportingStatus(entries);
-  // The per-key gap only counts while at least one engine contributes:
-  // with zero contributors the tile already reads `–` (unknown, honest),
-  // and that is also how a PEER system always looks, because the fleet
-  // projection carries no prompt rate at all.
-  const silent = totals.contributors.prompt > 0
-    && totals.contributors.prompt < rep.contributing
-    ? entries.filter(e => e.count_in_fleet_total !== false)
-             .filter(e => e.status === 'up' || e.status === 'stale')
-             .filter(e => e.prompt_tokens_per_s == null)
-             .map(e => e.name)
-    : [];
-  const missing = rep.missing.concat(silent);
   const suffix = document.getElementById('llm-summary-reporting');
-  if (missing.length > 0) {
-    // The numerator is the per-key contributor count when an UP engine is
-    // among the silent ones (it is the honest count behind the number on
-    // show); otherwise the W10 live-engine count, unchanged.
-    suffix.textContent =
-      ` · ${silent.length > 0 ? totals.contributors.prompt : rep.contributing}` +
+  if (rep.missing.length > 0) {
+    suffix.textContent = ` · ${rep.contributing}` +
       ` of ${rep.shouldCount} reporting`;
-    suffix.title = partialTotalTitle(missing);
+    suffix.title = partialTotalTitle(rep.missing);
     suffix.style.display = '';
   } else {
     suffix.style.display = 'none';
     suffix.removeAttribute('title');
+  }
+  /* Per-key disclosure (W25 F3): the identical false-total hazard that
+     W24 closed for Prompt was still live for the other four summed keys —
+     a key some live engine never reports is a partial sum with no badge
+     and no suffix. Every summed tile gets its own, scoped to that tile;
+     the tooltip sits on the VALUE element so the Prompt gauge's
+     mixed-definition tooltip on the container survives. A key nobody
+     contributes already reads `–` (honest unknown), so it gets no tooltip —
+     which is also how a system whose engines report nothing for that key
+     looks. (The claim this week retires: a PEER system "always" looked
+     zero-contributor because "the fleet projection carries no prompt
+     rate". False — `_PEER_PROJECTION_KEYS` includes `llms` and forwards it
+     whole, so a peer's entries do carry it. The projection that lacks the
+     prompt rate is the LOCAL system's `systems[].metrics.llms[]`, which
+     this function never sees: it reads the top-level payload.) */
+  const summaryTiles = [
+    ['gen', 'Gen tokens/s'],
+    ['prompt', 'Prompt tokens/s'],
+    ['active', 'Active'],
+    ['queued', 'Queued'],
+    ['deferred', 'Deferred'],
+  ];
+  for (const [key, label] of summaryTiles) {
+    const tile = document.getElementById('llm-summary-' + key);
+    if (!tile) continue;
+    if (totals.contributors[key] > 0 && totals.silent[key].length > 0) {
+      tile.title = partialKeyTitle(label, totals.contributors[key],
+                                   totals.contributing, totals.silent[key]);
+    } else {
+      tile.removeAttribute('title');
+    }
   }
   card.style.display = '';
 }

@@ -50,21 +50,38 @@ Detected when `/metrics` responds with `vllm:*` metrics.
 - Gen/prompt tokens/s from Prometheus counter deltas; the prompt gauge is the mean over the
   last 5 completed-request windows (Δuncached prompt tokens / ΣTTFT) rather than a raw
   delta. That raw-delta fallback is uncached too since W20b —
-  (Δ`prompt_tokens_total` − Δ`prompt_tokens_cached_total`) / Δt, because cached ⊂
-  `prompt_tokens_total` (collectors/llm.py:1120-1136) — and the window mean overrides it
-  only once a sample exists (`if rates:` at `:1220-1222`). On a build that exports no
-  `prompt_tokens_cached_total` the fallback is **omitted** (`–`) rather than emitted
-  cached-inclusive: `–` means unknown here, and the alternative overstates prefill
-  throughput in the flattering direction. Since W24 the **window mean obeys the same
-  rule** — no cached operand, no ring sample — so on such a build the prompt rate is
-  omitted outright, not just its fallback; before that the ring appended the bare
-  Δprompt and `if rates:` overwrote the omission, which made the rule visible only
-  while the ring was empty. That fallback is not startup-only — it is the
-  shipped value after every dashboard start and after every counter reset, and it persists
-  indefinitely whenever no window sample can be produced: every completion fully cached
-  (Δuncached = 0), ΔTTFT not advancing, or `request_success_total` / the TTFT histogram
-  missing. A mostly-cached engine therefore reads a near-zero prompt rate; that is its real
-  prefill speed.
+  (Δ`prompt_tokens_total` − Δ`prompt_tokens_cached_total`) / Δt, on the
+  premise that cached ⊂ `prompt_tokens_total`
+  (collectors/llm.py:1156-1166). **That premise is unverified**: the one
+  live vLLM `/metrics` scrape attempted here answers `401 missing or wrong
+  API key`, so the nesting is taken from vLLM docs, not observed. It is
+  falsified by any scrape where `prompt_tokens_cached_total >
+  prompt_tokens_total`, or by vLLM defining the counter as exclusive — in
+  which case both vLLM paths clamp to 0 on a fully-cached engine and this
+  subtraction hides a number that was correct (see
+  [DECISIONS.md](DECISIONS.md#one-cached-operand-four-missing-value-policies)).
+  The window mean overrides the fallback only once a sample exists
+  (`if rates:` at `:1257-1259`). On a build that exports no
+  `prompt_tokens_cached_total` the fallback is **omitted** (`–`) rather than
+  emitted cached-inclusive: `–` means unknown here, and the alternative
+  overstates prefill throughput in the flattering direction. Since W24 the
+  **window mean obeys the same rule** — no cached operand, no ring sample —
+  so on such a build the prompt rate is omitted outright, not just its
+  fallback; before that the ring appended the bare Δprompt and `if rates:`
+  overwrote the omission, which made the rule visible only while the ring
+  was empty. W25 (F1) closed the other half of that hole: the ring's only
+  drain had sat inside the `0.5–15 s` rate window, so after an outage longer
+  than 15 s — the normal case, model load is minutes — a pre-restart mean
+  was published forever. It is now drained by any gap over 15 s and by any
+  counter decrease, outside both gates (`:1130-1136`), and a reset tick
+  emits `0.0` only when both cached operands exist (`:1146-1155`). That
+  fallback is not startup-only — it is the shipped value after every
+  dashboard start and after every counter reset, and it persists for as
+  long as the scrape keeps arriving inside the 15 s window whenever no
+  window sample can be produced: every completion fully cached (Δuncached =
+  0), ΔTTFT not advancing, or `request_success_total` / the TTFT histogram
+  missing. A mostly-cached engine therefore reads a near-zero prompt rate;
+  that is its real prefill speed.
 - KV cache % (per-engine max), Running/Waiting (N/M), E2E latency (lifetime mean).
 - TTFT / ITL (windowed means, omitted when idle), prefix-cache hit %, spec-decode accept.
 - Config line: KV cache tokens, num GPU blocks, block size, cache dtype, GPU memory utilization.
