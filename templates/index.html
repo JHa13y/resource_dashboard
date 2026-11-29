@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request, vLLM: uncached tokens per scrape window in which requests completed, LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (cached+uncached live rate before the first request), vLLM: uncached tokens per scrape window in which requests completed (cached-inclusive raw delta before the first completion), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>
@@ -1732,7 +1732,13 @@ class LLMCard {
       ctxEl.style.color = '';
       ctxLabelEl.textContent = 'Context high-water (tokens)';
     } else if (backend === 'vllm') {
-      this.q('.llm-prompt-label').textContent = 'Prompt tokens/s (last 5 reqs)';
+      // W20a: vLLM's window is 5 SCRAPE WINDOWS, not 5 requests — one
+      // sample per scrape in which >=1 request completed
+      // (collectors/llm.py:1171-1191, deque(maxlen=5)), so on a busy
+      // engine ~5 s covering many completions. The wording differs from
+      // the llama and strata branches on purpose; "fixing" it to match
+      // them re-ships the merged-claim defect W19a removed.
+      this.q('.llm-prompt-label').textContent = 'Prompt tokens/s (last 5 windows)';
       busyEl.textContent = `${m.requests_processing ?? 0}/${m.requests_waiting ?? 0}`;
       busyLabelEl.textContent = 'Requests (active / waiting)';
       const kvPct = m.kv_cache_usage_pct;

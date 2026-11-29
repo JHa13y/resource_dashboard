@@ -9,9 +9,15 @@ A card shows **unreachable** when the URL is wrong, unroutable, or the server is
 scrape fails, the last data is held for up to **15 s** and shown as **stale**. `--no-llama`
 disables the section entirely (no scraping, card hidden); it is enabled by default.
 
-Every backend exposes generation and prompt tokens/s from counter deltas over a 0.5–15 s
-rate window: a rate older than the window is dropped, while the last good rate is held
-across longer gaps (e.g. right after an outage) so the value never flashes `–`.
+Two rules govern a rate and they are not the same kind of rule. **Continuity** decides
+*when* a rate is usable: a scrape gap outside **0.5–15 s** is not a usable window, a rate
+older than the hold is dropped, and the last good rate can be held across longer gaps
+(e.g. right after an outage) so the value never flashes `–`. **Basis** decides what the
+number divides and it is not shared: per completed request (llama.cpp, LiteLLM), per scrape
+window in which requests completed (vLLM), per prefill (strata), per Δt over a counter delta
+(saber). Even continuity is not applied identically — the gap gate guards the vLLM, LiteLLM,
+strata and saber deltas, while llama.cpp divides by whatever elapsed it gets. The per-backend
+bullets below are the authority for both rules.
 
 ## llama.cpp (`llama-server --metrics`)
 
@@ -20,9 +26,13 @@ across longer gaps (e.g. right after an outage) so the value never flashes `–`
 - Gen/prompt tokens/s from per-slot live decode counters in `GET /slots`.
 - **Prompt tokens/s gauge**: mean over the last 5 completed requests of **uncached** prompt
   tokens / prefill duration — the same speed llama-server logs as "prompt eval time". Cache
-  hits do no prefill work, so fully-cached requests don't skew it. Falls back to the
-  per-scrape live rate until the first request completes. The gauge label shows the last
-  prompt's size and cache-hit percentage.
+  hits do no prefill work, so fully-cached requests don't skew it. The fallback is
+  cached-inclusive and it is what the gauge shows before the first request completes: the
+  per-scrape live rate from `/slots` adds Δprocessed **and** Δcached
+  (collectors/llm.py:674-678), which reverses the rule above it. Not a startup-only caveat
+  — it is also the value after every counter reset, and it persists indefinitely for a
+  fully-cached workload or a prefill shorter than `_LLAMA_MIN_PREFILL_S`. The gauge label
+  shows the last prompt's size and cache-hit percentage.
 - Per-slot context usage bars, peak context, spec-decode accept rate.
 - Model name and slot count come from `GET /props` (cached 30 s).
 - Uptime is derived from a local per-target usage-state file — single-host, so it is immune
@@ -33,7 +43,12 @@ across longer gaps (e.g. right after an outage) so the value never flashes `–`
 Detected when `/metrics` responds with `vllm:*` metrics.
 
 - Gen/prompt tokens/s from Prometheus counter deltas; the prompt gauge is the mean over the
-  last 5 completed-request windows (Δuncached prompt tokens / ΣTTFT) rather than a raw delta.
+  last 5 completed-request windows (Δuncached prompt tokens / ΣTTFT) rather than a raw
+  delta. Before the first completion the gauge shows that raw delta and it is
+  cached-inclusive — Δ`prompt_tokens_total` / Δt with no cached subtraction
+  (collectors/llm.py:1113-1116), because the window mean overrides it only once a sample
+  exists (`:1188-1191`). That is the shipped value after every dashboard
+  start and after every counter reset.
 - KV cache % (per-engine max), Running/Waiting (N/M), E2E latency (lifetime mean).
 - TTFT / ITL (windowed means, omitted when idle), prefix-cache hit %, spec-decode accept.
 - Config line: KV cache tokens, num GPU blocks, block size, cache dtype, GPU memory utilization.

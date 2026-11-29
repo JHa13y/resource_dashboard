@@ -9246,6 +9246,90 @@ def test_saber_prefill_label_set_in_saber_branch():
         "not the shared default")
 
 
+def _prompt_label_chain(html: str) -> str:
+    """The backend if/else chain that assigns `.llm-prompt-label`, from
+    the llama branch head to the terminal default assignment — the same
+    slice `test_saber_prefill_label_set_in_saber_branch` uses, and the
+    same reason: the chain start is anchored on CODE (the llama
+    assignment), never on the prose comment inside the branch."""
+    label_at = html.index(
+        "this.q('.llm-prompt-label').textContent = m.prompt_last")
+    start = html.rindex("if (backend === 'llama') {", 0, label_at)
+    default_label = ("this.q('.llm-prompt-label').textContent = "
+                     "'Prompt tokens/s';")
+    end = html.index(default_label) + len(default_label)
+    return html[start:end]
+
+
+def _prompt_label_statement(chain: str, backend: str) -> str:
+    """One branch's `.llm-prompt-label` assignment, through its
+    terminating `;`.
+
+    Two narrowing steps, both learned as failures in this file:
+
+    - the branch slice starts at its `} else if (` BRANCH HEAD (W18b), so
+      comment prose upstream cannot widen it into a neighbouring branch
+      whose label text is byte-identical;
+    - the assertion target is the STATEMENT, not the branch body (the
+      W16 lesson, inverted): these branches carry explanatory comments
+      that describe the rate in prose, and a comment must not be able to
+      satisfy a pin on the shipped label — nor lose one when reworded.
+    """
+    head = ("if (backend === 'llama') {" if backend == "llama"
+            else "} else if (backend === '" + backend + "'")
+    start = chain.index(head)
+    branch = chain[start:chain.index("} else", start + len(head))]
+    assert branch.startswith(head), (
+        f"W20a: the {backend} slice must start at its branch head")
+    at = branch.index("this.q('.llm-prompt-label').textContent")
+    stmt = branch[at:branch.index(";", at) + 1]
+    assert "Prompt tokens/s" in stmt, (
+        f"W20a: the {backend} slice does not contain a prompt-label "
+        f"assignment — every assertion below would be vacuous")
+    return stmt
+
+
+def test_llm_prompt_label_sampling_unit_is_per_backend():
+    """W20a (structural): the `.llm-prompt-label` sampling unit is pinned
+    per BRANCH, and the three engine branches deliberately do NOT say the
+    same thing.
+
+    vLLM's window is 5 SCRAPE WINDOWS — one sample per scrape in which at
+    least one request completed (collectors/llm.py:1171-1191,
+    `deque(maxlen=5)`) — so on a busy engine its "last 5" spans ~5
+    seconds and many completions, not 5 requests. llama.cpp samples per
+    completed request (`:758-761`) and one strata ring entry IS one
+    request (`:2044-2055`), so those two keep `reqs` and are correct.
+
+    All three assignments were byte-identical, and that is the trap: a
+    whole-file assertion cannot distinguish "all three say reqs" from
+    "the one that is wrong says reqs", and making the wording consistent
+    would recreate the merged-claim defect W19a removed from the tooltip
+    and the docs. Hence per-branch slices, and a negative pin per branch
+    — the banned word is the OTHER branch's unit, so swapping two labels
+    fails on both of them."""
+    chain = _prompt_label_chain(_read_index_html())
+    # backend -> (unit that branch must state, unit it must NOT state)
+    expected = {
+        "llama": ("last 5 reqs", "windows"),
+        "vllm": ("last 5 windows", "reqs"),
+        "strata": ("last 5 reqs", "windows"),
+    }
+    for backend, (want, banned) in expected.items():
+        stmt = _prompt_label_statement(chain, backend)
+        assert want in stmt, (
+            f"W20a: the {backend} branch must label its prompt gauge "
+            f"'{want}'. The three branches are byte-identical by "
+            "accident, so this assertion only means anything because it "
+            f"runs inside the {backend} slice; found {stmt!r}")
+        assert banned not in stmt, (
+            f"W20a: the {backend} branch must not say '{banned}' — that "
+            "is another backend's sampling unit, and unifying the wording "
+            "is the merged-claim defect W19a deleted (vLLM samples per "
+            "scrape window, collectors/llm.py:1171-1191; llama and strata "
+            f"sample per completed request); found {stmt!r}")
+
+
 def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     """W14/R2 (structural): the W9 fleet prompt tile carries a title
     tooltip disclosing that the total mixes per-backend definitions —
@@ -9456,16 +9540,37 @@ def test_w9_prompt_tile_carries_mixed_definition_tooltip():
     # accuracy fix W16 shipped. RULE: the llama clause may mention cached
     # only inside an explicit fallback qualifier (`before the first …` or
     # `fallback`); naming cached+uncached as the definition stays banned.
-    llama_clause = found["llama"]
-    if "cached" in llama_clause.replace("uncached", ""):
-        assert ("before the first" in llama_clause
-                or "fallback" in llama_clause), (
-            "W16/W18b: the llama clause may mention cached+uncached only "
+    # W20a: the rule moves from PERMITTED to REQUIRED, and from one
+    # backend to two. W16/W18b allowed `cached` in the llama clause only
+    # inside an explicit fallback qualifier; W20a adds the disclosure as
+    # an obligation, because the fallback is not a startup curiosity —
+    # llama's per-slot Δprocessed + Δcached (collectors/llm.py:674-678)
+    # and vLLM's raw Δprompt_total/Δelapsed (:1113-1116, overridden only
+    # `if rates:` at :1188-1191) are both cached-INCLUSIVE, and both are
+    # what the operator reads after every dashboard start and after every
+    # counter reset. A tooltip naming only the uncached definition is a
+    # claim that is true after the first completion and false before it.
+    #
+    # Two assertions per clause so the two ways of losing the fact fail
+    # apart: delete the disclosure, or keep the word `cached` and drop
+    # its qualifier (the W18b rule, which must still bite — unqualified,
+    # `cached` reads as THE definition).
+    for backend in ("llama", "vllm"):
+        clause = found[backend]
+        assert "cached" in clause.replace("uncached", ""), (
+            f"W20a: the {backend} clause must disclose that the value "
+            "shown before the first completion is cached-INCLUSIVE — "
+            "llama's per-slot Δprocessed+Δcached (collectors/llm.py:674-"
+            "678) and vLLM's raw Δprompt_total/Δelapsed (:1113-1116, with "
+            "the window mean overriding it only `if rates:` at :1188-1191) "
+            "are what the gauge holds after every dashboard start and "
+            f"every counter reset; found {clause!r}")
+        assert ("before the first" in clause or "fallback" in clause), (
+            f"W16/W18b/W20a: the {backend} clause may mention cached only "
             "inside an explicit fallback qualifier — the words 'before the "
             "first' or 'fallback' must be present. Unqualified it reads as "
-            "THE definition, and the shipped value is the uncached last-5 "
-            "mean (collectors/llm.py:781-785); found "
-            f"{llama_clause!r}")
+            "THE definition, and the shipped steady-state value is uncached "
+            f"(llama :781-785, vLLM :1171-1191); found {clause!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -9623,6 +9728,118 @@ def test_tracked_docs_do_not_attribute_received_tokens_to_vllm():
         "tokens — that is the claim W18a deleted from the tooltip and W19a "
         "corrected in these docs. Say what it IS, or negate it explicitly "
         f"('not received'); found {offenders}")
+
+
+# A universal quantifier over the backend set, in either word order:
+# "every backend", "all backends", "each of the backends", "the backends
+# all". `[^.;]` keeps the span inside one sentence; the two word orders are
+# separate alternatives because the quantifier can trail its noun.
+_DOC_UNIVERSAL_BACKEND_RE = re.compile(
+    r"\b(?:every|all|each|any|both)\b[^.;]{0,40}?\bbackends?\b"
+    r"|\bbackends?\b[^.;]{0,24}?\b(?:every|all|each)\b", re.I)
+
+# Vocabulary that makes such a sentence a RATE-BASIS claim. Scope matters
+# more than the word list: a universal about something genuinely shared
+# ("every backend card shows a status dot") is not this defect and must
+# stay legal, so the check runs on the clause holding the quantifier, never
+# on the file.
+_DOC_RATE_BASIS_WORDS = ("window", "counter delta", "delta", "rate",
+                         "tokens/s", "tok/s", "per second")
+
+# A fallback disclosure needs both halves in ONE clause: the marker that
+# says "this is not the definition" and the word that says what it
+# actually counts. Split across clauses is the evasion — "Falls back to the
+# per-scrape live rate until the first request completes" (the text W20a
+# replaced) is a true sentence that hides the cached-inclusive half.
+_DOC_FALLBACK_MARKERS = ("fallback", "falls back", "before the first",
+                         "until the first")
+
+
+def _doc_section(doc: str, heading: str) -> str:
+    """One `## ` section of a doc, paragraph-joined. Boundaries are taken
+    from the RAW text (`_doc_prose` turns every newline into spaces, so
+    `\\n## ` no longer exists there)."""
+    start = doc.index(heading)
+    nxt = doc.find("\n## ", start + len(heading))
+    return _doc_prose(doc[start:nxt if nxt > 0 else len(doc)])
+
+
+def test_llm_backends_doc_makes_no_universal_rate_basis_claim():
+    """W20a (docs invariant): no clause of `llm-backends.md` may attach a
+    universal quantifier over the backend set to rate-basis vocabulary.
+
+    The deleted sentence — "Every backend exposes generation and prompt
+    tokens/s from counter deltas over a 0.5–15 s rate window" — was true
+    of saber alone. llama samples per completed request with no age
+    expiry, vLLM divides by ΣTTFT, LiteLLM holds 120 s and its own bullet
+    calls 0.5–15 s "only the continuity gate", strata divides by
+    `prompt_ms`. The shipped paragraph then had to be re-read against
+    five bullets to find out which part applied.
+
+    Same sentence-class rule as W19a item 4: ban a CLASS of sentence, not
+    today's wording. The rewrite states the shared part (continuity) and
+    sends the reader to the per-backend bullets for the basis, and this
+    test cannot tell which words it uses to do that — it only rejects a
+    quantifier over the backends inside a clause that talks about windows,
+    deltas and rates."""
+    doc = _read_doc("llm-backends.md")
+    assert doc.strip(), "W20a: documentation/llm-backends.md is empty"
+    prose = _doc_prose(doc)
+    offenders = []
+    for match in _DOC_UNIVERSAL_BACKEND_RE.finditer(prose):
+        clause = _doc_clause(prose, match.start(), match.end())
+        low = clause.lower()
+        hit = [w for w in _DOC_RATE_BASIS_WORDS if w in low]
+        if hit:
+            line = doc[:match.start()].count("\n") + 1
+            offenders.append(f"documentation/llm-backends.md:{line} "
+                             f"{clause.strip()!r} (rate-basis words {hit})")
+    assert not offenders, (
+        "W20a: a universal quantifier over the backends attached to "
+        "rate-basis vocabulary is banned in llm-backends.md. There is no "
+        "shared rate basis to be universal about — per completed request "
+        "(llama.cpp, LiteLLM), per scrape window (vLLM), per prefill "
+        "(strata), per Δt over a counter delta (saber). Write the shared "
+        "rule as a continuity rule and give the basis per backend; found "
+        f"{offenders}")
+
+
+def test_llm_backends_doc_discloses_the_cached_inclusive_fallbacks():
+    """W20a (docs invariant): the llama.cpp and vLLM sections must each
+    disclose, INSIDE ONE CLAUSE, that their pre-completion value is
+    cached-inclusive.
+
+    Both backends compute an uncached rate as their headline number and
+    both fall back to a cached-INCLUSIVE one: llama's per-slot live rate
+    adds Δprompt_processed + Δcached (collectors/llm.py:674-678) and vLLM
+    writes the raw Δprompt_total / Δelapsed (:1113-1116), which the window
+    mean overrides only `if rates:` (:1188-1191). The llama bullet named
+    its fallback two lines after insisting "cache hits do no prefill
+    work", without saying the fallback reverses that; the vLLM bullet
+    said "rather than a raw delta" and omitted that the raw delta is what
+    you see until the first completion. Both are live after every
+    dashboard start and every counter reset — and indefinitely for a
+    fully-cached or sub-`_LLAMA_MIN_PREFILL_S` workload.
+
+    The rule is the W18b tooltip rule in doc form: a fallback marker and
+    `cached` must land in the same clause, so a sentence can disclose the
+    fallback without naming its numerator (fails) or name cached tokens
+    without marking them as the fallback (also fails — that is the
+    polarity flip this item is about)."""
+    doc = _read_doc("llm-backends.md")
+    for heading in ("## llama.cpp", "## vLLM"):
+        section = _doc_section(doc, heading)
+        hits = [c.strip() for c in _DOC_CLAUSE_SPLIT_RE.split(section)
+                if any(w in c.lower() for w in _DOC_FALLBACK_MARKERS)
+                and "cached" in c.lower()]
+        assert hits, (
+            f"W20a: {heading} must disclose that its pre-completion "
+            "prompt rate is cached-inclusive, in one clause carrying both "
+            f"a fallback marker {_DOC_FALLBACK_MARKERS} and the word "
+            "`cached`. The fallback is the shipped value before the first "
+            "completion and after every counter reset, and it counts the "
+            "opposite of the headline definition; no clause of the section "
+            "says so")
 
 
 def test_w9_prompt_tile_label_is_paired_with_the_prompt_value():

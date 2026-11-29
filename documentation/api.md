@@ -119,8 +119,18 @@ Notes:
   the engine prefill census (`engine_prefill_live_rows_total`) is absent from
   both scrapes — a build predating that counter family; there is deliberately
   no fallback to the completion-accounted `prompt_tokens_total` — never
-  reported as `0`. A litellm `0.0` means specifically *idle past the
-  hold window*, not "no tokens this second". For **saber**, `gen_tokens_per_s` is the Δ
+  reported as `0`. A litellm `0.0` is *nothing flowing*, never *nothing yet*,
+  and it has two aggregate causes: the proxy has completed nothing for longer
+  than the 120 s hold window, or its request/token counters decreased (a proxy
+  restart or label churn, `collectors/llm.py:1588-1600`). The rate key carries
+  no flag saying which. A per-model `0.0` has a third cause of its own — that
+  model's own counter decreasing (`:1639-1647`) — and it is ambiguous too, since
+  a model that merely stopped producing also computes to `0.0` on the next
+  completion tick. The one distinction a reader CAN make is idle vs restarted,
+  and it comes from the lifetime totals in the same entry
+  (`prompt_tokens_total`, `requests_completed_total`, `spend_usd`): they move
+  backwards only on a restart. Neither cause means "no tokens this second".
+  For **saber**, `gen_tokens_per_s` is the Δ
   of the live `engine_committed_tokens_total` counter over Δt (not the completion-
   accounted `generation_tokens_total`); the lifetime `gen_tokens_total` stays
   completion-accounted and lags by up to one in-flight request's output while the rate

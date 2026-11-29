@@ -413,8 +413,14 @@ def collect_llama_metrics(
     ``prompt_tokens_per_s`` is the mean of the last LLM_REQ_RATE_WINDOW
     completed-request rates (UNCACHED prompt tokens / prefill duration,
     tracked per-slot — the speed llama-server itself logs) when any
-    exist; else the raw per-scrape delta, which spikes for one tick on a
-    large prefill and reads 0 afterwards.
+    exist. Before one exists the gauge does NOT show the ``/metrics``
+    counter delta described above: the per-slot live delta
+    (Δprompt_processed + Δcached) / Δt from ``/slots`` overwrites it on
+    every scrape that has a comparable previous ``/slots`` sample, so
+    that cached-inclusive live rate is the shipped fallback value. The
+    counter delta is only what remains when ``/slots`` is unavailable or
+    has no matching slot — it spikes for one tick on a large prefill and
+    reads 0 afterwards.
 
     On a failed scrape the last successful snapshot is returned with
     ``status: "stale"`` for up to ``_LLAMA_STALE_MAX_AGE_S`` seconds so a
@@ -2034,7 +2040,9 @@ def collect_strata_metrics(
     # spike at completion and freeze during the decode. Each request
     # contributes its FRESH (uncached) tokens over the read time - the
     # engine's own definition (prompt_per_second = (prompt_tokens -
-    # cache_n) / prompt_ms): a mostly-cached prompt's 20k tokens in 1 ms
+    # reused) / prompt_ms — the field is `reused`, verified against a live
+    # 192.168.5.220:8081/metrics scrape where `reused` appears 14 times and
+    # `cache_n` never appears): a mostly-cached prompt's 20k tokens in 1 ms
     # is a cache lookup, not a 20M tok/s prefill. The Σ/Σ weighting
     # (not a per-request mean) keeps such expert-cache / KV-cache spikes
     # from dominating: a 2459-token read in 0.2 ms sits next to the
