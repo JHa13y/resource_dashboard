@@ -425,7 +425,7 @@
         <div class="gauge-value" id="llm-summary-gen">–</div>
         <div class="gauge-label">Gen tokens/s</div>
       </div>
-      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (uncached live-rate fallback, which also holds after a counter reset and on an all-cache-hit workload), vLLM: uncached tokens per scrape window in which requests completed (uncached raw-delta fallback, omitted when the engine exports no prompt_tokens_cached_total), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
+      <div class="gauge" title="Fleet total of the per-engine prompt rates — the per-backend definitions differ (llama: uncached tokens per completed request (uncached live-rate fallback, which also holds after a counter reset and on an all-cache-hit workload), vLLM: uncached tokens per scrape window in which requests completed (uncached raw-delta fallback; the whole vLLM rate is omitted when the engine exports no prompt_tokens_cached_total), LiteLLM: received input tokens per completed request, strata: fresh tokens per prefill, saber: computed prefill rows per second), so this is a disclosure, not one quantity.">
         <div class="gauge-value" id="llm-summary-prompt">–</div>
         <div class="gauge-label">Prompt tokens/s</div>
       </div>
@@ -2053,7 +2053,9 @@ let llmCardsOwner = null;     // system the current cards belong to
    key it skips null/undefined; an all-null key is null (unknown, never
    a false zero) while a genuine all-zero set is 0. `contributing` is
    the count of entries that passed BOTH filters (drives the hide rule).
-   `excludedCount` is the count excluded by the flag (drives the badge). */
+   `excludedCount` is the count excluded by the flag (drives the badge).
+   `contributors.<key>` is how many of those live entries actually
+   contributed to THAT summed key (W24). */
 function engineTotals(entries) {
   const counted = entries.filter(e => e.count_in_fleet_total !== false);
   const excludedCount = entries.length - counted.length;
@@ -2062,12 +2064,26 @@ function engineTotals(entries) {
     const vals = live.map(e => e[key]).filter(v => v != null);
     return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
   };
+  // W24 (F2): `contributing` counts ENGINES, and an engine can be
+  // up/stale while carrying nothing for a key (an idle vLLM, or one whose
+  // build lacks prompt_tokens_cached_total, reports no
+  // prompt_tokens_per_s at all). The sum then covers fewer engines than
+  // the tile implies, and nothing said so. Count contributors per summed
+  // key, over the same counted + up/stale filter `sum` uses.
+  const contributors = (key) => live.filter(e => e[key] != null).length;
   return {
     gen: sum('gen_tokens_per_s'),
     prompt: sum('prompt_tokens_per_s'),
     active: sum('active_requests'),
     queued: sum('requests_waiting'),
     deferred: sum('requests_deferred'),
+    contributors: {
+      gen: contributors('gen_tokens_per_s'),
+      prompt: contributors('prompt_tokens_per_s'),
+      active: contributors('active_requests'),
+      queued: contributors('requests_waiting'),
+      deferred: contributors('requests_deferred'),
+    },
     excludedCount,
     contributing: live.length,
   };
@@ -2128,12 +2144,40 @@ function renderLlmSummary(sys, entries) {
   // the silent engines in the tooltip. Hidden when everything
   // reports. (No status dot on the card: a summary is not a host,
   // and a green dot on it would be a false health signal.)
+  //
+  // W24 (F2) adds the second way an engine is silent: up/stale but
+  // carrying NOTHING for the summed key. An idle vLLM — or one whose
+  // build has no prompt_tokens_cached_total (W20b/W24) — has no
+  // prompt_tokens_per_s at all, so the tile showed the other engine's
+  // number as the fleet total and named nobody: reportingStatus counts an
+  // engine missing only when its STATUS is not up/stale, so neither the
+  // excludes badge nor the W10 suffix fired and partialTotalTitle was
+  // never reached. Both reasons feed ONE suffix and ONE tooltip (the
+  // shared partialTotalTitle wording, not a second tooltip path) out of
+  // ONE condition — two writes to this element would let the later one
+  // overwrite the earlier, which is the bug W24 fixes in the collector.
   const rep = reportingStatus(entries);
+  // The per-key gap only counts while at least one engine contributes:
+  // with zero contributors the tile already reads `–` (unknown, honest),
+  // and that is also how a PEER system always looks, because the fleet
+  // projection carries no prompt rate at all.
+  const silent = totals.contributors.prompt > 0
+    && totals.contributors.prompt < rep.contributing
+    ? entries.filter(e => e.count_in_fleet_total !== false)
+             .filter(e => e.status === 'up' || e.status === 'stale')
+             .filter(e => e.prompt_tokens_per_s == null)
+             .map(e => e.name)
+    : [];
+  const missing = rep.missing.concat(silent);
   const suffix = document.getElementById('llm-summary-reporting');
-  if (rep.missing.length > 0) {
+  if (missing.length > 0) {
+    // The numerator is the per-key contributor count when an UP engine is
+    // among the silent ones (it is the honest count behind the number on
+    // show); otherwise the W10 live-engine count, unchanged.
     suffix.textContent =
-      ` · ${rep.contributing} of ${rep.shouldCount} reporting`;
-    suffix.title = `not reporting: ${rep.missing.join(', ')}`;
+      ` · ${silent.length > 0 ? totals.contributors.prompt : rep.contributing}` +
+      ` of ${rep.shouldCount} reporting`;
+    suffix.title = partialTotalTitle(missing);
     suffix.style.display = '';
   } else {
     suffix.style.display = 'none';

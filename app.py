@@ -14,7 +14,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
+import inspect
 import json
 import logging
 import os
@@ -22,10 +24,12 @@ import platform
 import queue
 import re
 import sys
+import textwrap
 import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import Any, Generator, NamedTuple
 
 import psutil
@@ -175,6 +179,17 @@ def _config_warning(msg: str) -> None:
     _LLM_CONFIG_WARNINGS.append(msg)
 
 
+def _config_warning_once(msg: str) -> None:
+    """``_config_warning`` for a warning a single validation pass can
+    produce more than once: ``/health`` shows the list to an operator, so
+    the same line twice is noise that hides the other warnings.
+
+    ``load_config`` clears the list per load, so this only dedupes
+    repeated ``_validate_llms`` calls over the same entries."""
+    if msg not in _LLM_CONFIG_WARNINGS:
+        _config_warning(msg)
+
+
 def _config_upstream_names(data: dict[str, Any]) -> set[str]:
     """The names declared by the config file's ``upstreams:`` block.
 
@@ -228,6 +243,58 @@ def _check_upstream_names(data: dict[str, Any]) -> None:
                 f"system); the two write that key every cycle, so this "
                 f"peer's errors would be erased (a false ok) and its "
                 f"fleet state merged - rename it")
+
+
+@lru_cache(maxsize=1)
+def _token_backends() -> frozenset[str]:
+    """The backends whose ``_collect_one`` branch hands ``target.token``
+    to its collector — the only ones a configured ``token:`` can mean
+    anything for.
+
+    Read off the dispatch instead of a hand-kept list (W24): a hand-kept
+    list is what let ``token:`` be accepted by validation, ignored by
+    ``collect_vllm_metrics`` (which takes no token parameter at all) and
+    never mentioned on a vLLM entry — the W5 defect class. Wiring a token
+    through another collector changes this set by itself; the drift guard
+    in ``tests/test_metrics.py`` pins the current answer, so the change
+    still surfaces as a failing test instead of a quietly stale warning.
+    """
+    # `inspect.getsource` of a method keeps the class-body indentation.
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(MetricsCollector._collect_one)))
+
+    def _branch_backend(test: ast.expr) -> str | None:
+        """The name in a ``target.backend == "<name>"`` dispatch test."""
+        if (isinstance(test, ast.Compare)
+                and isinstance(test.left, ast.Attribute)
+                and test.left.attr == "backend"
+                and isinstance(test.left.value, ast.Name)
+                and test.left.value.id == "target"
+                and len(test.ops) == 1
+                and isinstance(test.ops[0], ast.Eq)
+                and isinstance(test.comparators[0], ast.Constant)
+                and isinstance(test.comparators[0].value, str)):
+            return str(test.comparators[0].value)
+        return None
+
+    def _sends_token(body: list[ast.stmt]) -> bool:
+        """Whether that branch reads ``target.token`` anywhere."""
+        return any(isinstance(node, ast.Attribute)
+                   and node.attr == "token"
+                   and isinstance(node.value, ast.Name)
+                   and node.value.id == "target"
+                   for stmt in body
+                   for node in ast.walk(stmt))
+
+    # `ast.walk` covers the whole if/elif chain (each elif is an `If` in
+    # the previous branch's `orelse`), so no manual recursion here.
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If):
+            backend = _branch_backend(node.test)
+            if backend is not None and _sends_token(node.body):
+                found.add(backend)
+    return frozenset(found)
 
 
 def _validate_llms(entries: Any, fail,
@@ -297,9 +364,20 @@ def _validate_llms(entries: Any, fail,
         token = entry.get("token")
         if token is not None and not isinstance(token, str):
             fail(f"llms[{i}].token must be a string")
-        if token is not None and backend not in ("litellm", "strata"):
-            log.warning("llms[%d].token ignored (only litellm and strata "
-                        "use a Bearer token)", i)
+        if token is not None and backend not in _token_backends():
+            # W24 (the W5 class, one key narrower): `token` is a valid
+            # entry key, so validation ACCEPTED it on e.g. a vLLM entry
+            # and the scrape then went out without credentials —
+            # `collect_vllm_metrics` takes no token parameter at all, and
+            # a live vLLM ``/metrics`` answered HTTP 401 `missing or wrong
+            # API key`. Warn (non-fatal) and drop the value, naming the
+            # backend; key names only, never the token value.
+            _config_warning_once(
+                f"llms[{i}].token ignored: backend {backend!r} takes no "
+                f"Bearer token (only "
+                f"{' and '.join(sorted(_token_backends()))}), so this "
+                f"target is scraped without credentials — remove the key, "
+                f"or expect a 401 from an engine that requires one")
             token = None
         primary = entry.get("primary", False)
         if not isinstance(primary, bool):

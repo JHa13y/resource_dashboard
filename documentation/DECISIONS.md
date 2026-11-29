@@ -32,6 +32,40 @@ hides it in the other. **It forbids:** defaulting absent metrics to
 `null`/`0`, and reporting a missing rate as `0` (a litellm `0.0` means
 *idle past the hold window*, not "no tokens this second").
 
+## One cached operand, three missing-value policies
+
+`cached` (vLLM, llama) and `reused` (strata) are one operand — the
+KV-cache subset of the prompt counter — and when it is MISSING, the
+aggregate paths do three deliberately different things.
+
+- **Counter-delta fallbacks OMIT**: llama's live-rate fallback, vLLM's
+  raw delta and strata's counter delta emit no rate key when either
+  side of the delta lacks the operand. `–` means unknown (owner's
+  option B, W20b). **vLLM's completed-request ring follows the same
+  rule since W24** — it appends no sample at all. It used to subtract
+  `cached` only when it happened to be present, and the ring mean then
+  OVERWROTE the fallback's omission, so the rule held only while the
+  ring was empty (first tick, after a reset, or an engine that
+  completes nothing) — the idle case, where the rate is ~0 anyway.
+- **strata's request ring counts a missing per-entry `reused` as
+  ZERO**, which overstates fresh tokens. Verified against the live
+  scrape, where every ring entry carries `reused` (one of them
+  `reused: 0`): absence inside a ring entry is a different situation
+  from absence across a cross-scrape delta. That makes strata the odd
+  one out — vLLM's fallback and ring now agree.
+- **llama's per-request ring SKIPS THE SAMPLE** when
+  `n_prompt_tokens_processed` is 0: a fully-cached request did no
+  prefill work, so there is no rate to record. That gate is on the
+  numerator, not on a missing operand.
+
+**Why:** each path is verified against a different engine, and the one
+that could invent a flattering number on a busy cached-heavy engine
+(vLLM's ring) is the one that had to give up its extra sample. **It
+forbids:** unifying the three without an owner decision, and any path
+that emits a cached-inclusive prompt rate because the uncached one is
+unknown — including a ring that samples anyway and then overwrites the
+omission.
+
 ## Queued and Deferred are never summed
 
 `requests_waiting` (work queued behind a running slot) and

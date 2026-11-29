@@ -52,10 +52,14 @@ Detected when `/metrics` responds with `vllm:*` metrics.
   delta. That raw-delta fallback is uncached too since W20b —
   (Δ`prompt_tokens_total` − Δ`prompt_tokens_cached_total`) / Δt, because cached ⊂
   `prompt_tokens_total` (collectors/llm.py:1120-1136) — and the window mean overrides it
-  only once a sample exists (`if rates:` at `:1209-1212`). On a build that exports no
+  only once a sample exists (`if rates:` at `:1220-1222`). On a build that exports no
   `prompt_tokens_cached_total` the fallback is **omitted** (`–`) rather than emitted
   cached-inclusive: `–` means unknown here, and the alternative overstates prefill
-  throughput in the flattering direction. That fallback is not startup-only — it is the
+  throughput in the flattering direction. Since W24 the **window mean obeys the same
+  rule** — no cached operand, no ring sample — so on such a build the prompt rate is
+  omitted outright, not just its fallback; before that the ring appended the bare
+  Δprompt and `if rates:` overwrote the omission, which made the rule visible only
+  while the ring was empty. That fallback is not startup-only — it is the
   shipped value after every dashboard start and after every counter reset, and it persists
   indefinitely whenever no window sample can be produced: every completion fully cached
   (Δuncached = 0), ΔTTFT not advancing, or `request_success_total` / the TTFT histogram

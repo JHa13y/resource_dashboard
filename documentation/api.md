@@ -117,15 +117,27 @@ Notes:
   tokens per scrape window in which requests completed, LiteLLM counts
   received input tokens per completed request, strata counts fresh tokens
   per prefill, saber counts computed prefill rows per second) — the tile's
-  tooltip says so; it is a disclosure, not a fix.
+  tooltip says so; it is a disclosure, not a fix. The tile's
+  `· N of M reporting` suffix fires for **both** ways an engine can be
+  silent: not `up`/`stale` (W10), and `up` but carrying no value for the
+  summed key — an engine with no `prompt_tokens_per_s` contributes nothing
+  to the Prompt total while its status says it is reporting (W24).
 - **LLM rate keys** (`gen_tokens_per_s`, `prompt_tokens_per_s`) are omitted whenever the rate
   is unknown (in the top-level `llms[]`; in `systems[].metrics.llms[]` only
   `gen_tokens_per_s` is carried, and there it is present with `null` when unknown —
   the projection's `e.get(...)` always inserts the key) — the first scrape, a
   litellm proxy that is up but has completed nothing since process start or a
-  window reseed, and (for saber's `prompt_tokens_per_s`) a scrape pair where
+  window reseed, (for saber's `prompt_tokens_per_s`) a scrape pair where
   the engine prefill census (`engine_prefill_live_rows_total`) is absent from
-  both scrapes — a build predating that counter family; there is deliberately
+  both scrapes — a build predating that counter family, (for vLLM's
+  `prompt_tokens_per_s`) a scrape pair where either scrape reports no
+  `vllm:prompt_tokens_cached_total` — the uncached delta is unknown, so
+  **neither** the completed-request ring **nor** the raw fallback samples it
+  (W24: the ring appends no sample rather than a cached-inclusive one), and
+  (for strata's `prompt_tokens_per_s`) a scrape pair where either scrape
+  reports no `totals.reused` — the counter-delta fallback only; its request
+  ring treats a missing per-entry `reused` as zero, see
+  `DECISIONS.md`; there is deliberately
   no fallback to the completion-accounted `prompt_tokens_total` — never
   reported as `0`. A litellm `0.0` is *nothing flowing*, never *nothing yet*,
   and it has two aggregate causes: the proxy has completed nothing for longer

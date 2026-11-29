@@ -1188,10 +1188,23 @@ def collect_vllm_metrics(
     # Δprompt_tokens / ΣTTFT (TTFT ≈ prefill + queue time). The gauge
     # reports the mean of the last 5 samples, falling back to the raw
     # per-scrape delta until the first completed request is observed.
+    #
+    # W24: the ring obeys the SAME rule as that fallback — no cached
+    # operand, no sample. Subtracting cached only when it happened to be
+    # present appended the bare Δprompt on a build without
+    # `prompt_tokens_cached_total`, and the `if rates:` below then
+    # OVERWROTE the omission: the W20b rule was observable only while the
+    # ring was empty (first tick, after a reset, or on an engine that
+    # completes nothing) — the idle case, where the rate is ~0 anyway —
+    # while the busy cached-heavy case kept reporting the flattering
+    # number. Skipping the append is what makes `–` mean unknown there
+    # too (owner's option B, applied consistently).
     if (rate_ok and req_success is not None
             and prev.get("req_success") is not None
             and ttft_sum is not None and prev.get("ttft_sum") is not None
-            and prompt_total is not None and prev.get("prompt") is not None):
+            and prompt_total is not None and prev.get("prompt") is not None
+            and cached_total is not None
+            and prev.get("cached") is not None):
         d_req = req_success - prev["req_success"]
         if d_req > 0:
             d_ttft = max(0.0, ttft_sum - prev["ttft_sum"])
@@ -1199,11 +1212,9 @@ def collect_vllm_metrics(
                 # Uncached tokens only (cached is a SUBSET of prompt
                 # total): mirrors the llama per-request semantics.
                 d_prompt = max(0.0, prompt_total - prev["prompt"])
-                if (cached_total is not None
-                        and prev.get("cached") is not None):
-                    d_prompt = max(
-                        0.0, d_prompt - (cached_total - prev["cached"])
-                    )
+                d_prompt = max(
+                    0.0, d_prompt - (cached_total - prev["cached"])
+                )
                 if d_prompt > 0:
                     rates.append(d_prompt / d_ttft)
     if rates:
@@ -2030,7 +2041,7 @@ def collect_strata_metrics(
                 # without the stored previous value this branch never fires.
                 #
                 # ASYMMETRY, deliberate: the ring aggregate below
-                # (`fresh = pt - (reused or 0.0)`, :2097) treats a MISSING
+                # (`fresh = pt - (reused or 0.0)`, :2108) treats a MISSING
                 # per-entry `reused` as zero and so overstates fresh tokens,
                 # while this fallback omits. Do not unify them - the primary
                 # path is verified against the live 192.168.5.220:8081 scrape,
