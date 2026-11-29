@@ -1932,14 +1932,17 @@ def collect_strata_metrics(
     vLLM/LiteLLM collectors. Never raises.
 
     Counter semantics: TWO nesting claims, on two objects, each cited with
-    its own object's evidence. ``totals.reused`` ⊆ ``totals.prompt_tokens``
-    — OBSERVED on the ``totals`` object: a read-only scrape of
-    ``http://192.168.5.220:8081/metrics`` on 2026-11-29 reports
-    ``totals.prompt_tokens`` 53,794,067 against ``totals.reused``
-    49,101,324 (91.3% reuse). ``requests[].reused`` ⊆
-    ``requests[].prompt_tokens`` is the ``requests`` ring, a different
-    object, OBSERVED separately in 12 of 12 ring entries of that scrape
-    (``reused`` present 14 times, ``cache_n`` absent entirely). The objects
+    its own object's evidence. ``$.totals.reused`` ⊆ ``$.totals.prompt_tokens``
+    — OBSERVED on the ``totals`` object, unlike the ring pair: the tracked
+    read-only scrape ``documentation/evidence/strata_totals_20261129.json``
+    (2026-11-29) of ``http://192.168.5.220:8081/metrics`` reports
+    ``$.totals.prompt_tokens`` 53,794,067 against ``$.totals.reused``
+    49,101,324 (91.3% reuse). ``$.requests[].reused`` ⊆
+    ``$.requests[].prompt_tokens`` is the ``requests`` ring, a different
+    object, OBSERVED separately in that 2026-11-29 scrape: every
+    ``$.requests[].reused`` (12 of 12 entries, smallest 67,025, none of them
+    zero) sits under its ``prompt_tokens``, and ``cache_n`` is absent
+    entirely. The objects
     are not interchangeable — the
     ``totals`` pair drives ``prefix_cache_hit_pct``,
     ``usage.prompt_cached_pct`` and the counter-delta fallback, the ring
@@ -2101,11 +2104,15 @@ def collect_strata_metrics(
                 # (`fresh = pt - (reused or 0.0)`, :2108) treats a MISSING
                 # per-entry `reused` as zero and so overstates fresh tokens,
                 # while this fallback omits. Do not unify them - the primary
-                # path is verified against the live 192.168.5.220:8081 scrape,
-                # where every ring entry carries `reused` (one of them
-                # `reused: 0`), so absence there is a different situation from
-                # absence across a cross-scrape delta. Logged in
-                # docs/BACKLOG.md.
+                # path is verified against the tracked scrape
+                # documentation/evidence/strata_totals_20261129.json
+                # (2026-11-29), where every `$.requests[].` entry carries
+                # `reused` - 12 of 12, smallest 67,025, none of them zero -
+                # so absence there is a different situation from absence
+                # across a cross-scrape delta. The policy below is about the
+                # operand being ABSENT, never about a zero entry existing;
+                # an earlier revision of this comment asserted one and the
+                # artifact has none (W27). Logged in docs/BACKLOG.md.
                 prompt_rate = round(
                     max(0.0, (prompt_total - prev["prompt"])
                         - max(0.0, reused_total - prev["reused"])) / elapsed, 1)
@@ -2146,9 +2153,10 @@ def collect_strata_metrics(
     # spike at completion and freeze during the decode. Each request
     # contributes its FRESH (uncached) tokens over the read time - the
     # engine's own definition (prompt_per_second = (prompt_tokens -
-    # reused) / prompt_ms — the field is `reused`, verified against a live
-    # 192.168.5.220:8081/metrics scrape where `reused` appears 14 times and
-    # `cache_n` never appears): a mostly-cached prompt's 20k tokens in 1 ms
+    # reused) / prompt_ms — the field is `reused`, verified against the
+    # tracked scrape documentation/evidence/strata_totals_20261129.json
+    # (2026-11-29), where `reused` appears 14 times and `cache_n` never
+    # appears). A mostly-cached prompt's 20k tokens in 1 ms
     # is a cache lookup, not a 20M tok/s prefill. The Σ/Σ weighting
     # (not a per-request mean) keeps such expert-cache / KV-cache spikes
     # from dominating: a 2459-token read in 0.2 ms sits next to the
@@ -2229,12 +2237,13 @@ def collect_strata_metrics(
                 out["gen_tokens_per_s"] = decode
     req_watermark = max(seen_times) if seen_times else watermark
 
-    # --- Usage (derived; the `totals` nesting — totals.reused ⊆
-    #     totals.prompt_tokens — OBSERVED on that object: a 2026-11-29
-    #     scrape reports 49,101,324 reused of 53,794,067 prompt tokens.
-    #     The ring-level nesting is a separate observation on the
-    #     ``requests`` object (12 of 12 entries). One build, one date;
-    #     neither is an invariant) ---
+    # --- Usage (derived; the nesting `$.totals.reused` ⊆ `$.totals.prompt_tokens` is
+    #     OBSERVED on that object, unlike the ring pair: the tracked scrape
+    #     documentation/evidence/strata_totals_20261129.json (2026-11-29) reports
+    #     `$.totals.prompt_tokens` 53,794,067 against `$.totals.reused`
+    #     49,101,324. The ring-level nesting is a separate observation on the
+    #     `requests` object (12 of 12 entries, smallest 67,025). One build,
+    #     one date; neither is an invariant) ---
     if gen_total is not None or prompt_total is not None:
         usage: dict[str, Any] = {}
         total = 0

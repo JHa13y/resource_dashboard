@@ -177,6 +177,15 @@ class LLMTarget(NamedTuple):
         for a vllm target. Mask it: the field stays visible (its presence
         and shape are diagnostic), the value does not.
 
+        W27: the mask tests TRUTHINESS, the way every collector tests it
+        (``collectors/llm.py:1972``: ``{Authorization: …} if token else
+        {}``), because ``_validate_llms`` accepts ``token: ""``. The old
+        ``value is not None`` rendered an empty credential as ``<set>``, so
+        an operator debugging a 401 read a configured credential in the
+        debug line while the wire carried no ``Authorization`` header at
+        all. ``<set>`` now means "a header will be sent", which is the only
+        thing the line can usefully claim.
+
         The mask is defence in depth, not the guarantee. ``json.dumps``
         still serializes a NamedTuple as a plain list — no ``TypeError``,
         no signal — so the invariant lives in ``tests/test_metrics.py``:
@@ -186,8 +195,8 @@ class LLMTarget(NamedTuple):
         parts = []
         for key, value in self._asdict().items():
             if key == "token":
-                parts.append("token=<set>" if value is not None
-                             else "token=None")
+                parts.append("token=None" if value is None else
+                             "token=<set>" if value else "token=<empty>")
             else:
                 parts.append(f"{key}={value!r}")
         return f"{type(self).__name__}({', '.join(parts)})"

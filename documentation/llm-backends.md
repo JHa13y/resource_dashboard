@@ -156,17 +156,19 @@ Default port 8080. Strata's `/metrics` is **JSON, not Prometheus text**.
 - Per-slot context bars from `live.slots` (idle slots show the KV prefix they hold),
   free/total batch slots, spec-decode (MTP) accept rate from `totals.drafts_*`.
 - KV prefix reuse %. Two nesting claims, on two objects, each cited with **its own** object's
-  evidence: `totals.reused` ⊆ `totals.prompt_tokens` is **observed** on the `totals` object — a
-  read-only scrape of `http://192.168.5.220:8081/metrics` on 2026-11-29 reports
-  `totals.prompt_tokens` 53,794,067 against `totals.reused` 49,101,324, i.e. 91.3% reuse, so the
-  subset holds there. The ring-level nesting `requests[].reused` ⊆ `requests[].prompt_tokens` is a
-  different object and was **observed** separately in the `requests` ring: the subset held in
-  **12 of 12** entries of that scrape (`reused` present 14 times, `cache_n` absent entirely). The
-  objects are not interchangeable because the paths are not: the `totals` pair drives
-  `prefix_cache_hit_pct`, `usage.prompt_cached_pct` and the counter-delta fallback, while the ring
-  pair is the primary prompt rate. Both are evidence from one build on one date — neither is an
-  invariant, and neither is borrowed from vLLM, whose cached nesting is an unverified **premise**
-  (see the vLLM bullet above).
+  evidence: `$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** on the `totals` object,
+  unlike the ring pair — the tracked read-only scrape of `http://192.168.5.220:8081/metrics`,
+  `documentation/evidence/strata_totals_20261129.json` (2026-11-29), reports
+  `$.totals.prompt_tokens` 53,794,067 against `$.totals.reused` 49,101,324, i.e. 91.3% reuse, so
+  the subset holds there. The ring-level nesting `$.requests[].reused` ⊆
+  `$.requests[].prompt_tokens` is a different object and was **observed** separately in the
+  `requests` ring of the 2026-11-29 scrape: every `$.requests[].reused` (**12 of 12** entries,
+  smallest 67,025, none of them zero) sits under its `prompt_tokens`, and `cache_n` is absent
+  entirely. The objects are not interchangeable because the paths are not: the `totals` pair
+  drives `prefix_cache_hit_pct`, `usage.prompt_cached_pct` and the counter-delta fallback, while
+  the ring pair is the primary prompt rate. Both are evidence from one build on one date — neither
+  is an invariant, and neither is borrowed from vLLM, whose cached nesting is an unverified
+  **premise** (see the vLLM bullet above).
 - TTFT / E2E / ITL as windowed means over newly finished entries of the `requests` ring
   buffer (`prompt_ms` / `duration_s` / `decode_tok_s`).
 - Usage summary: total/gen tokens, prompt-cached %, uptime from `totals.since`.

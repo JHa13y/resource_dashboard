@@ -104,11 +104,16 @@ correct.
   llama's *live* slot rate honest: `n_prompt_tokens_processed` is already
   the uncached counter (`:679-691`), so that path needs no operand at all.
 - **strata's request ring counts a missing per-entry `reused` as
-  ZERO**, which overstates fresh tokens. Verified against the live
-  scrape, where every ring entry carries `reused` (one of them
-  `reused: 0`): absence inside a ring entry is a different situation
-  from absence across a cross-scrape delta. That makes strata the odd
-  one out — vLLM's fallback and ring now agree.
+  ZERO**, which overstates fresh tokens. Verified against the tracked
+  scrape (`documentation/evidence/strata_totals_20261129.json`,
+  2026-11-29): every `$.requests[].` entry carries `reused` — 12 of 12,
+  smallest 67,025, none of them zero. Absence inside a ring entry is a
+  different situation from absence across a cross-scrape delta. That
+  makes strata the odd one out — vLLM's fallback and ring now agree.
+  The policy is about `reused` being ABSENT, so it never depended on a
+  zero entry existing; an earlier revision of this bullet asserted that the
+  scrape showed one, and the tracked artifact has none. W27 removed that
+  assertion.
 - **llama's per-request ring SKIPS THE SAMPLE** when
   `n_prompt_tokens_processed` is 0: a fully-cached request did no
   prefill work, so there is no rate to record. That gate is on the

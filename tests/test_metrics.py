@@ -7688,9 +7688,13 @@ def test_configured_token_never_reaches_payload_health_or_log(tmp_path,
             assert sentinel not in repr(target), (
                 f"W26 (M3): repr() of the {target.name} target prints the "
                 "token")
-            assert "token=" in repr(target), (
-                "W26: mask the value, not the field — the shape is "
-                "diagnostic")
+            # W27: `"token=" in repr(...)` was satisfied by an unconditional
+            # `token=None`, so a mask that hides the field's PRESENCE — the
+            # diagnostic value the docstring claims — passed. Assert the
+            # mask's ANSWER, not just that the key is there.
+            assert "token=<set>" in repr(target), (
+                "W26/W27: a configured token must render as <set> — the "
+                f"shape is diagnostic, found {repr(target)!r}")
         with patch("collectors.llm.urllib.request.urlopen",
                    side_effect=lambda url, timeout=None: _http_response(b"{}")):
             collector._llm_latest = [
@@ -7704,6 +7708,52 @@ def test_configured_token_never_reaches_payload_health_or_log(tmp_path,
                         ("log", logged)):
         assert sentinel not in blob, (
             f"W26 (M4): the configured token reached the {where}")
+
+
+def test_repr_distinguishes_an_empty_token_from_a_set_one(reset_strata_state):
+    """W27 item 4 (M5): ``token: ""`` must not render as ``<set>``.
+
+    ``__repr__`` masked on ``value is not None``, but every collector gates
+    on TRUTHINESS (``collectors/llm.py:1972``:
+    ``{"Authorization": …} if token else {}``) and ``_validate_llms``
+    accepts an empty string (it only rejects a non-string). So an operator
+    debugging a 401 read ``token=<set>`` in a debug line, concluded the
+    credential was configured, and the wire was sending no ``Authorization``
+    header at all. The mask now says what the collector will do: ``<set>``
+    means a header goes out, ``<empty>`` means it does not, ``None`` means
+    the key was absent.
+
+    **M5:** restore ``value is not None`` → FAIL (the ``<empty>``
+    assertion). A mask that drops the field entirely also fails, here and
+    in test_configured_token_never_reaches_payload_health_or_log.
+    """
+    from app import LLMTarget
+    from collectors.llm import collect_strata_metrics
+
+    empty = LLMTarget(name="t", backend="strata", url="http://x:8081",
+                      token="")
+    assert "token=<empty>" in repr(empty), (
+        f"W27 (M5): an empty token renders as {repr(empty)!r}; the "
+        "collector sends no Authorization header for it, so <set> is a lie")
+    assert "token=<set>" not in repr(empty), (
+        f"W27 (M5): {repr(empty)!r} claims a credential is configured")
+    unset = LLMTarget(name="t", backend="strata", url="http://x:8081")
+    assert "token=None" in repr(unset), repr(unset)
+    set_one = LLMTarget(name="t", backend="strata", url="http://x:8081",
+                        token="sk-abc")
+    assert "token=<set>" in repr(set_one), repr(set_one)
+    assert "sk-abc" not in repr(set_one), "the mask stopped masking"
+
+    # The mask matches the wire, which is the whole point of the change.
+    body = json.dumps(_strata_doc()).encode()
+    calls: list = []
+    with patch("collectors.llm.urllib.request.urlopen",
+               side_effect=make_strata_server(body, calls=calls)):
+        collect_strata_metrics("http://127.0.0.1:9998", token="")
+    _, headers = calls[0]
+    assert all(k.lower() != "authorization" for k in headers), (
+        "W27: the collector now DOES send a header for an empty token — "
+        "then <empty> is the wrong mask; change both together")
 
 
 def test_llms_block_per_entry_token_reaches_wire_end_to_end(tmp_path):
@@ -10665,7 +10715,7 @@ def _doc_section(doc: str, heading: str) -> str:
 # `requests[].prompt_tokens` (the ring behind the primary prompt rate) —
 # and the object is the whole point of the citation.
 _DOC_NESTING_SYMBOL_RE = re.compile(
-    r"([A-Za-z0-9_.\[\]`]+)\s*[\u2282\u2286]")
+    r"([A-Za-z0-9_.\[\]`$]+)\s*[\u2282\u2286]")
 # The same claim in prose, for a doc that drops the symbol. Only read in a
 # paragraph that also names one of the two operands, so `an upstream's own
 # systems array is never nested` (api.md) stays out of scope.
@@ -10682,25 +10732,209 @@ _DOC_VLLM_ANALOGY_RE = re.compile(
 # must carry its marker in a sentence naming that object: the word
 # `observed` somewhere in the bullet proves nothing about WHICH pair was
 # observed, and the 12/12 ring count never read the `totals` pair.
-_DOC_NESTING_OBJECT_RE = re.compile(r"^([a-z][a-z0-9_]*)(?:\[\])?\.")
-# W26b: the measurement each strata object's own scrape reported, from the
-# 2026-11-29 read of http://192.168.5.220:8081/metrics
-# (docs/evidence/strata_totals_20261129.json). Naming the object is a SHAPE
-# check — `… is observed on the `totals` object — … reports 12 of 12 ring
-# entries` names `totals` and says nothing about the `totals` pair, so W26
-# passed a citation for the wrong object. Pinning the VALUES (and banning
-# the other object's vocabulary from the sentence) asserts the pairing, the
-# same rule this repo applies to labels, numerators and markers: a claim is
-# evidence only for what it actually measured.
-#   object -> (values that object's scrape reported, other object's words)
-_DOC_OBJECT_MEASUREMENT = {
-    "totals": (("53,794,067", "49,101,324"), ("ring",)),
-    "requests": (("12 of 12",), ("53,794,067", "49,101,324")),
-}
+_DOC_NESTING_OBJECT_RE = re.compile(r"^\$?\.?([a-z][a-z0-9_]*)(?:\[\])?\.")
+# W26b pinned the measurement each strata object's scrape reported as two
+# literals in this file. W27 moved the evidence into the repository and
+# reads it from there, because both halves of that pin were wrong:
+#
+#   * The provenance was not in the repository. The cited artifact lived
+#     under `docs/`, which `.gitignore` excludes, so a fresh clone got the
+#     numbers in six places and zero machine-readable source.
+#   * The pair is not unique. The same artifact reports
+#     `$.conversation_cache.prompt_tokens` 53,794,067 and
+#     `$.conversation_cache.reused_tokens` 49,101,324 — the identical
+#     pair — so "carry that object's measurement" cannot tell the
+#     `totals` pair from the `conversation_cache` pair. The citation is
+#     therefore keyed on the JSON PATH (`$.totals.prompt_tokens`,
+#     `$.requests[].reused`): a path token is unambiguous, a bare number
+#     is not.
+#
+# W27 also drops the vocabulary ban (the other object's WORDS). It reddened
+# the comparative sentence the rule most needs — "observed on the `totals`
+# object, unlike the ring pair" — and `ring` is a bare substring, so
+# `during`, `preferring`, `clustering` and `buffering` tripped it as well.
+# The other object's PATH TOKEN carries the same discriminating power with
+# no prose collateral.
+_EVIDENCE_RELPATH = "documentation/evidence/strata_totals_20261129.json"
+# Provenance, not measurement: the artifact's filename, the scrape date and
+# the scraped host. Excluded from the numeric check because they say WHERE
+# the numbers came from, not what the counters said.
+_EVIDENCE_PROVENANCE_RE = re.compile(
+    r"strata_totals_\d+\.json|\b\d{4}-\d{2}-\d{2}\b"
+    r"|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|:\d{4,5}")
+# A sentence NAMES the scrape by pointing at the artifact, the date it was
+# read, or the host it was read from. Item 1 of W27 is exactly this rule:
+# a citation must name the scrape it read.
+_EVIDENCE_CITE_RE = re.compile(
+    r"strata_totals_\d+\.json|\b\d{4}-\d{2}-\d{2}\b|192\.168\.5\.220")
+# A sentence that claims a `reused` measurement was verified/observed
+# without naming its scrape is an unverifiable citation.
+_DOC_VERIFICATION_WORD_RE = re.compile(r"verified|observed", re.I)
+# A number written in prose. The lookbehind keeps `W20b`, `:2108` and the
+# digits inside identifiers out of the check — those are references, not
+# measurements.
+_EVIDENCE_NUMBER_RE = re.compile(r"(?<![\w.:])\d[\d,]*(?:\.\d+)?")
 # A sentence ends at a period followed by whitespace, so the dots INSIDE
-# `totals.prompt_tokens`, inside an engine URL and inside `91.3%` do not
+# `$.totals.prompt_tokens`, inside an engine URL and inside `91.3%` do not
 # cut an identifier in half.
 _DOC_SENTENCE_SPLIT_RE = re.compile(r"(?<=\.)\s+")
+
+
+def _paths_named(node, key: str, path: str = "$"):
+    """Every JSON path in the artifact whose last segment is *key* — the
+    count behind "`reused` appears 14 times"."""
+    if isinstance(node, dict):
+        for name, value in node.items():
+            if name == key:
+                yield f"{path}.{name}"
+            yield from _paths_named(value, key, f"{path}.{name}")
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _paths_named(value, key, f"{path}[{i}]")
+
+
+def _read_evidence() -> dict:
+    """The tracked strata scrape. A missing file FAILS: every measurement
+    the doc rule asserts is read from here, so falling back to literals
+    would leave the citations unverifiable (M2)."""
+    path = Path(__file__).resolve().parent.parent / _EVIDENCE_RELPATH
+    assert path.is_file(), (
+        f"W27: {_EVIDENCE_RELPATH} is missing. Every strata measurement is "
+        "read from it; a scan that silently kept hardcoded numbers would "
+        "pass with no evidence in the repository at all")
+    return json.loads(path.read_text())
+
+
+def _evidence_at(artifact: dict, path: str):
+    """The value at a JSON path (`$.totals.prompt_tokens`); `$.requests`
+    returns the ring list."""
+    cur = artifact
+    for part in path.removeprefix("$.").split("."):
+        assert isinstance(cur, dict), f"W27: {path} walks through a non-object"
+        assert part in cur, f"W27: {path} — no key {part!r} in the artifact"
+        cur = cur[part]
+    return cur
+
+
+def _strata_measurements() -> dict:
+    """object -> the citation its own scrape supports, READ from the artifact.
+
+    `path` is the token the evidence sentence must carry, `other` the token
+    it must NOT carry (the other object's path), `values` the strings it
+    must carry, `numbers` every number the artifact supports in a sentence
+    that cites it.
+    """
+    artifact = _read_evidence()
+    prompt = _evidence_at(artifact, "$.totals.prompt_tokens")
+    reused = _evidence_at(artifact, "$.totals.reused")
+    ring = _evidence_at(artifact, "$.requests")
+    # The claims the prose makes, checked against the artifact rather than
+    # restated: every entry carries `reused`, the subset holds for all of
+    # them, and none of them is zero.
+    missing = [i for i, r in enumerate(ring) if r.get("reused") is None]
+    assert not missing, (
+        f"W27: $.requests[{missing[0]}] has no `reused`, so the prose claim "
+        "that every ring entry carries one is false — fix the prose, not "
+        "this assertion")
+    held = [r for r in ring if r["reused"] <= r["prompt_tokens"]]
+    assert len(held) == len(ring), (
+        f"W27: the subset holds in {len(held)} of {len(ring)} ring entries, "
+        "not the 12 of 12 the prose cites")
+    smallest = min(r["reused"] for r in ring)
+    assert smallest > 0, (
+        f"W27: a ring entry reports reused={smallest}; the prose says none "
+        "is zero")
+    # `reused` appears 14 times in the document (live, totals, 12 entries)
+    # and `cache_n` never — the field-name claim the prefill comment cites.
+    key_count = sum(1 for _ in _paths_named(artifact, "reused"))
+    assert "cache_n" not in json.dumps(artifact), (
+        "W27: the artifact carries `cache_n` after all; the prose that says "
+        "it is absent is wrong")
+    # Why the rule is keyed on paths: this artifact reports the SAME pair
+    # twice. If a future scrape stops duplicating it, say so here rather
+    # than leave the path keying unmotivated.
+    assert _evidence_at(artifact, "$.conversation_cache.prompt_tokens") == prompt, (
+        "W27: the duplicate-pair premise is gone — `$.conversation_cache` "
+        "no longer reports `$.totals.prompt_tokens`, so re-check whether "
+        "bare numbers can identify the object after all")
+    assert _evidence_at(artifact, "$.conversation_cache.reused_tokens") == reused, (
+        "W27: the duplicate-pair premise is gone — see the assertion above")
+    numbers = {str(prompt), str(reused), str(len(ring)), str(len(held)),
+               str(smallest), str(max(r["reused"] for r in ring)),
+               str(round(reused / prompt * 100, 1)), str(key_count)}
+    return {
+        "totals": {"path": "$.totals.", "other": "$.requests[].",
+                   "values": (f"{prompt:,}", f"{reused:,}"),
+                   "numbers": numbers},
+        "requests": {"path": "$.requests[].", "other": "$.totals.",
+                     "values": (f"{len(held)} of {len(ring)}",
+                                f"{smallest:,}"),
+                     "numbers": numbers},
+    }
+
+
+def _code_prose(text: str) -> str:
+    """A length-preserving view of a Python file that keeps ONLY its comments
+    and string literals (every other character becomes a space, so line
+    numbers still map). The numeric scan needs it: Python has no `. `
+    sentence terminator, so a citation in a comment would otherwise inherit
+    the numbers of every statement above it — `if v is not None and v > 0`
+    reading as an unsupported measurement of `reused`.
+    """
+    import io
+    import tokenize
+    view = [" "] * len(text)
+    line_starts = [0]
+    for line in text.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type not in (tokenize.COMMENT, tokenize.STRING):
+            continue
+        begin = line_starts[tok.start[0] - 1] + tok.start[1]
+        stop = line_starts[tok.end[0] - 1] + tok.end[1]
+        view[begin:stop] = list(text[begin:stop])
+    return "".join(view)
+
+
+def _scrape_claim_offenders(text: str, where: str, numbers: set) -> list:
+    """W27 item 1: a sentence about `reused` either names the scrape it read
+    or states only numbers that scrape supports.
+
+    Two directions, one defect each. An UNNAMED verification ("verified
+    against the live scrape") cannot be checked by anyone, which is how a
+    parenthetical that never happened survived as the justification for a
+    shipped policy. A NAMED scrape carrying an unsupported number is the
+    same claim wearing a citation — `(one of them reused: 0)` against an
+    artifact whose minimum is 67,025.
+    """
+    prose = _doc_prose(text)
+    offenders = []
+    for s_begin, s_end in _doc_sentence_spans(prose):
+        sentence = prose[s_begin:s_end]
+        if "reused" not in sentence.lower():
+            continue
+        line = text[:s_begin].count("\n") + 1
+        cited = _EVIDENCE_CITE_RE.search(sentence)
+        claimed = _DOC_VERIFICATION_WORD_RE.search(sentence)
+        if claimed and not cited:
+            offenders.append(
+                f"{where}:{line} says the `reused` measurement is "
+                f"{claimed.group(0)!r} without naming the scrape it read "
+                f"({_EVIDENCE_RELPATH}, a date, or the host): "
+                f"{sentence.strip()!r}")
+            continue
+        if not cited:
+            continue
+        bare = [m.group(0) for m in
+                _EVIDENCE_NUMBER_RE.finditer(
+                    _EVIDENCE_PROVENANCE_RE.sub(" ", sentence))
+                if m.group(0).replace(",", "") not in numbers]
+        if bare:
+            offenders.append(
+                f"{where}:{line} cites the scrape and states {bare}, which "
+                f"the tracked artifact does not support: "
+                f"{sentence.strip()!r}")
+    return offenders
 
 
 # Where a claim's own statement ends: a blank line, or the next
@@ -10715,7 +10949,7 @@ _DOC_BLOCK_BREAK_RE = re.compile(r"\n[ \t]*\n|(?<=\n)- ")
 # evidence sentence WITHOUT the claim in it: both operands name the object,
 # so a claim that cites itself would always pass an object check.
 _DOC_NESTED_PAIR_RE = re.compile(
-    r"[A-Za-z0-9_.\[\]`]*\s*[\u2282\u2286]\s*[A-Za-z0-9_.\[\]`]+")
+    r"[A-Za-z0-9_.\[\]`$]*\s*[\u2282\u2286]\s*[A-Za-z0-9_.\[\]`$]+")
 
 
 def _doc_paragraph_span(doc: str, start: int, end: int) -> tuple[int, int]:
@@ -10746,58 +10980,93 @@ def _doc_sentence_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _strata_evidence_offender(doc: str, operand: str,
-                              start: int, end: int) -> str | None:
+def _strata_evidence_offender(doc: str, operand: str, start: int, end: int,
+                             measurements: dict | None = None) -> str | None:
     """W26: why a strata symbol claim's evidence is not evidence for IT, or
     None when it is.
 
     The evidence is the first sentence at or after the claim that carries
-    the marker; the claim's own object (the qualifier left of the operand)
-    must be named in it, with the nested pair itself excluded. That is what
-    makes `totals.reused ⊆ totals.prompt_tokens … observed in 12 of 12 ring
-    entries` an offender: the sentence names `ring`, and the scrape that
-    counted ring entries never read the `totals` pair.
+    the marker, with the nested pair itself excluded — both operands name
+    the object, so a claim that cites itself would always pass.
 
-    W26b: naming the object is not citing it. The sentence must also carry
-    that object's measured values and none of the other object's vocabulary
-    (`_DOC_OBJECT_MEASUREMENT`), or a sentence that points at `totals` and
-    quotes the ring count still passes.
+    W26b pinned the object's measured values. W27 keys the whole check on
+    JSON PATHS read from the tracked artifact, for two reasons:
+
+      * the pinned pair is NOT unique — `$.conversation_cache` reports the
+        identical 53,794,067 / 49,101,324 — so "carry that object's
+        measurement" cannot tell `totals` from `conversation_cache`; and
+      * the vocabulary ban reddened the sentence the rule most needs. Any
+        comparative explanation went red, and `ring` is a bare substring, so
+        `during`, `preferring`, `clustering` and `buffering` went red with
+        it. The other object's PATH TOKEN discriminates exactly as well and
+        forbids nothing else:
+
+            `$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** on
+            the `totals` object, unlike the ring pair — …
+
+    So the sentence must carry this object's path token and its measured
+    values, must not carry the other object's path token, and may state no
+    number the artifact does not support.
+
+    WHAT THIS RULE CANNOT DO, stated plainly: a regex cannot see polarity.
+    "`$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** NOT to
+    hold — the scrape reports `$.totals.prompt_tokens` 53,794,067 against
+    `$.totals.reused` 49,101,324" carries the right path, the right values
+    and the wrong claim. It passes, and it reads as BETTER evidenced than
+    the truth. Only a reader catches that; it is recorded as a limit of the
+    rule, not solved by it.
+
+    One constraint to keep in mind when writing prose: the evidence is the
+    FIRST marker-bearing sentence at or after the claim, so an earlier
+    sentence in the same bullet that happens to use the word `observed` is
+    the sentence that gets checked.
     """
     match = _DOC_NESTING_OBJECT_RE.match(operand)
     if match is None:
         return (f"{operand!r} names no object — the strata nesting exists on "
-                "`totals.*` AND on `requests[]`, different paths read them, "
-                "so a claim must say which pair it is about")
+                "`$.totals.*` AND on `$.requests[]`, different paths read "
+                "them, so a claim must say which pair it is about")
     obj = match.group(1)
     begin, stop = _doc_paragraph_span(doc, start, end)
     para = doc[begin:stop].lower()
     claim_start = start - begin
     pair = _DOC_NESTED_PAIR_RE.search(doc, start, stop)
     claim_stop = (pair.end() if pair else end) - begin
-    pin = _DOC_OBJECT_MEASUREMENT.get(obj)
+    pin = (measurements or _strata_measurements()).get(obj)
     if pin is None:
-        return (f"{operand!r} names {obj!r}, a strata object with no entry "
-                "in _DOC_OBJECT_MEASUREMENT — add the values its own scrape "
+        return (f"{operand!r} names {obj!r}, an object with no entry read "
+                "from the tracked artifact — cite the path its own scrape "
                 "reported instead of letting the claim pass unpinned")
-    must, must_not = pin
     for s_begin, s_end in _doc_sentence_spans(para):
         if s_end <= claim_start:
             continue
         sentence = para[s_begin:claim_start] + para[claim_stop:s_end]
         if _DOC_EVIDENCE_MARKER not in sentence:
             continue
-        if obj not in sentence:
+        if pin["path"] not in sentence:
             return (f"the {operand!r} claim's evidence "
-                    f"({sentence.strip()!r}) never names {obj!r} — it is "
-                    "evidence for a different object")
-        missing = [v for v in must if v not in sentence]
-        borrowed = [v for v in must_not if v in sentence]
-        if missing or borrowed:
+                    f"({sentence.strip()!r}) does not carry the object path "
+                    f"token {pin['path']!r} — a bare number identifies "
+                    "nothing here, `$.conversation_cache` reports the same "
+                    "pair")
+        if pin["other"] in sentence:
+            return (f"the {operand!r} claim's evidence "
+                    f"({sentence.strip()!r}) carries the OTHER object's path "
+                    f"token {pin['other']!r} — it is evidence for a "
+                    "different object")
+        missing = [v for v in pin["values"] if v not in sentence]
+        if missing:
             return (f"the {operand!r} claim's evidence "
                     f"({sentence.strip()!r}) is not that object's "
-                    f"measurement: it must carry {list(must)} and none of "
-                    f"{list(must_not)}; missing {missing}, borrowed "
-                    f"{borrowed}")
+                    f"measurement: it must carry {list(pin['values'])}; "
+                    f"missing {missing}")
+        bare = [m.group(0) for m in _EVIDENCE_NUMBER_RE.finditer(
+            _EVIDENCE_PROVENANCE_RE.sub(" ", sentence))
+            if m.group(0).replace(",", "") not in pin["numbers"]]
+        if bare:
+            return (f"the {operand!r} claim's evidence "
+                    f"({sentence.strip()!r}) states {bare}, which the "
+                    "tracked artifact does not support")
         return None
     return (f"no sentence at or after the {operand!r} claim carries the "
             f"{_DOC_EVIDENCE_MARKER!r} marker")
@@ -10855,14 +11124,33 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
     on the `totals` object — a read-only scrape … reports **12 of 12 ring
     entries**, i.e. 91.3% reuse` — left the suite GREEN at 451, because
     "on the `totals` object" names the object no matter what the sentence
-    then cites. The rule now pins the measured values
-    (`_DOC_OBJECT_MEASUREMENT`) and bans the other object's vocabulary from
-    the sentence: assert the pairing, not the presence of a name. **M1:**
-    cite the ring evidence for the `totals` claim → FAIL (no
-    `53,794,067`/`49,101,324`, and `ring` is the other object's word).
-    **M2:** swap the numbers between the two sentences → FAIL (each loses
-    its own measurement and gains the other's). A strata claim may not
-    substitute the analogy for the observation.
+    then cites. W26b pinned the measured values and banned the other
+    object's vocabulary from the sentence.
+
+    W27 re-keys that pin. The values are READ from the tracked artifact
+    (`_strata_measurements`) and paired with the JSON PATH they were read
+    at, because the pinned pair is not unique: `$.conversation_cache`
+    reports the identical 53,794,067 / 49,101,324, so "carry that object's
+    measurement" could not tell the `totals` pair from the
+    `conversation_cache` pair. And the vocabulary ban is GONE — it reddened
+    the comparative sentence the rule most needs ("observed on the `totals`
+    object, unlike the ring pair") and, being a bare substring, `during`,
+    `preferring`, `clustering` and `buffering` with it. The other object's
+    PATH TOKEN replaces it.
+
+    **M1:** restore the `(one of them reused: 0)` parenthetical → FAIL
+    (test_strata_scrape_claims_name_their_scrape_and_state_supported_numbers).
+    **M2:** delete the tracked artifact → FAIL (`_read_evidence`). **M3:**
+    cite the ring measurement for the `totals` claim → FAIL (no
+    `$.totals.` path token, no `$.totals.` values, and the ring's path token
+    is present). **M4:** write the comparative sentence — "… on the
+    `totals` object, unlike the ring pair …" → PASS, in the docs and in
+    test_doc_object_rule_allows_the_comparative_sentence.
+
+    The limit that no amount of regex fixes: polarity. "is **observed** not
+    to hold", carrying the right path and both pinned numbers, passes and
+    reads as better evidenced than the truth. See
+    `_strata_evidence_offender`.
 
     Scope: this scan reads `documentation/*.md` only — the premise-marker
     and analogy rules of W25b read every paragraph that says `nested`, and
@@ -10870,6 +11158,7 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
     nesting. The object rule alone is applied to the two code sites in
     collectors/llm.py by
     test_strata_collector_claims_cite_their_own_object_numbers."""
+    measurements = _strata_measurements()
     offenders = []
     seen = []
     for name in _TRACKED_DOCS:
@@ -10910,22 +11199,23 @@ def test_tracked_docs_mark_each_nesting_claim_premise_or_evidence():
                         f"to vLLM ({analogy.group(0)!r}) instead of by the "
                         "scrape that observed it")
                 if is_symbol:
-                    bad = _strata_evidence_offender(doc, operand, start, end)
+                    bad = _strata_evidence_offender(doc, operand, start, end,
+                                                    measurements)
                     if bad:
                         offenders.append(f"{where} {bad}")
     assert len({s.split()[-1] for s in seen}) == 2, (
         "W25b: this scan is vacuous unless the tracked docs carry BOTH a "
         f"vLLM and a strata nesting claim; found {seen}")
     assert not offenders, (
-        "W25b/W26: a nesting claim must say what its evidence is, and the "
-        "evidence must belong to the object it is cited for. vLLM's "
+        "W25b/W26/W27: a nesting claim must say what its evidence is, and "
+        "the evidence must belong to the object it is cited for. vLLM's "
         "cached ⊂ prompt_tokens_total is an unverified PREMISE (never "
-        "scraped; 401). Strata's nesting is OBSERVED, on two objects with "
-        "two separate scrapes: `totals.reused ⊆ totals.prompt_tokens "
-        "`(2026-11-29: 49,101,324 of 53,794,067) and `requests[].reused ⊆ "
-        "requests[].prompt_tokens` (12 of 12 ring entries) — mark each claim "
-        "with the matching word, carry that object's own numbers next to "
-        "that evidence, and "
+        "scraped; 401). Strata's nesting is OBSERVED, on two objects read "
+        "by two paths of the tracked scrape "
+        f"{_EVIDENCE_RELPATH}: `$.totals.reused ⊆ $.totals.prompt_tokens` "
+        "and `$.requests[].reused ⊆ $.requests[].prompt_tokens` — mark "
+        "each claim with the matching word, carry that object's path token "
+        "and its own measured values next to that evidence, and "
         f"do not justify strata by vLLM; found "
         f"{list(dict.fromkeys(offenders))}")
 
@@ -10954,7 +11244,13 @@ def test_strata_collector_claims_cite_their_own_object_numbers():
     file (fixed here: it names the `requests` ring and carries 12 of 12).
     A rule that only guards `documentation/` is a rule about where the
     sentence lives, not about the claim.
+
+    W27: the values and the path tokens come from the tracked artifact, and
+    the other object's banned vocabulary is gone (see
+    `_strata_evidence_offender` for what the rule still cannot do —
+    polarity).
     """
+    measurements = _strata_measurements()
     doc = _read_code("collectors/llm.py")
     prose = _doc_prose(doc)
     offenders = []
@@ -10965,19 +11261,117 @@ def test_strata_collector_claims_cite_their_own_object_numbers():
             continue
         line = doc[:m.start()].count("\n") + 1
         checked.append(f"collectors/llm.py:{line} {operand}")
-        bad = _strata_evidence_offender(doc, operand, m.start(), m.end())
+        bad = _strata_evidence_offender(doc, operand, m.start(), m.end(),
+                                        measurements)
         if bad:
             offenders.append(f"collectors/llm.py:{line} {bad}")
     assert len(checked) >= 2, (
         "W26b: this scan is vacuous unless collectors/llm.py carries both "
-        f"strata object claims (`totals.reused`, `requests[].reused`); "
+        f"strata object claims (`$.totals.reused`, `$.requests[].reused`); "
         f"found {checked}")
     assert not offenders, (
-        "W26b: the strata nesting claims in collectors/llm.py must cite "
+        "W26b/W27: the strata nesting claims in collectors/llm.py must cite "
         "their own object's measurement, as documentation/llm-backends.md "
-        "does — the `totals` pair with 53,794,067 / 49,101,324 and no "
-        "mention of the ring, the `requests` ring with 12 of 12 and neither "
-        f"totals counter; found {offenders}")
+        f"does — the `$.totals.` pair with "
+        f"{measurements['totals']['values']} and no `$.requests[].` path, "
+        f"the `$.requests[].` ring with "
+        f"{measurements['requests']['values']} and no `$.totals.` path; "
+        f"found {offenders}")
+
+
+def test_strata_scrape_claims_name_their_scrape_and_state_supported_numbers():
+    """W27 item 1 (docs + code invariant): a sentence that measures `reused`
+    must name the scrape it read, and every number in a sentence that names
+    the scrape must be one that scrape reported.
+
+    Why this exists: DECISIONS.md and the collector comment both justified
+    strata's missing-operand policy with `every ring entry carries `reused``
+    plus the parenthetical `(one of them reused: 0)`. The artifact has no
+    zero entry — 12 entries, minimum 67,025 — so the verification never
+    happened, and it was the load-bearing half of the argument. The policy
+    itself is fine and stays: it is about `reused` being ABSENT, which has
+    nothing to do with an entry being zero. What had to go was the claim.
+
+    The rule is two-directional because the defect was:
+      * `reused` + `verified`/`observed` with NO scrape named → nothing for
+        a reader to check (the shipped form);
+      * a named scrape carrying a number it does not report → the same
+        claim wearing a citation. **M1:** restore `(one of them reused: 0)`
+        to the DECISIONS.md bullet or the collector comment → FAIL.
+
+    Provenance (the artifact's filename, the date, the host:port) is
+    stripped before the number scan: those say where the figures came from,
+    not what the counters said. `W20b` and `:2108` are excluded by the
+    number pattern — references, not measurements.
+
+    What it cannot do: it cannot tell a supported number from a supported
+    number said in the wrong direction, and it cannot see polarity. "the
+    scrape is **observed** not to nest, `$.totals.prompt_tokens`
+    53,794,067 against `$.totals.reused` 49,101,324" passes. A limit, not a
+    solved problem.
+    """
+    measurements = _strata_measurements()
+    numbers = (measurements["totals"]["numbers"]
+               | measurements["requests"]["numbers"])
+    offenders = []
+    for name in _TRACKED_DOCS:
+        offenders += _scrape_claim_offenders(
+            _read_doc(name), f"documentation/{name}", numbers)
+    offenders += _scrape_claim_offenders(_code_prose(_read_code(
+        "collectors/llm.py")), "collectors/llm.py", numbers)
+    assert not offenders, (
+        "W27: a strata `reused` claim either names the scrape it read "
+        f"({_EVIDENCE_RELPATH}, a date, or the host) or states numbers the "
+        "tracked artifact does not report; found "
+        f"{list(dict.fromkeys(offenders))}")
+
+
+def test_doc_object_rule_allows_the_comparative_sentence():
+    """W27 (rule self-check): the object rule must accept the comparative
+    sentence W26b's vocabulary ban reddened, and still reject the citation
+    for the wrong object.
+
+    The docs scan proves the shipped prose passes; it cannot prove the RULE
+    is capable of allowing a comparative sentence, which is what M4 is
+    about. So the rule is exercised directly here on sentences built from
+    the artifact's own values:
+
+      * **M4 (PASS):** "… is **observed** on the `totals` object, unlike the
+        ring pair …" — the word `ring` is not evidence of anything, and a
+        rule that reddens it reddens `during`, `preferring`, `clustering`.
+      * **M3 (FAIL):** the same claim citing the ring measurement —
+        `$.requests[].` path token present, `$.totals.` values missing.
+      * **M1 (FAIL):** the same claim carrying `(one of them reused: 0)`.
+    """
+    measurements = _strata_measurements()
+    pin = measurements["totals"]
+    prompt, reused = pin["values"]
+    claim = ("`$.totals.reused` ⊆ `$.totals.prompt_tokens` is **observed** "
+             "on the `totals` object, unlike the ring pair — the tracked "
+             f"scrape {_EVIDENCE_RELPATH} (2026-11-29) reports "
+             f"`$.totals.prompt_tokens` {prompt} against "
+             f"`$.totals.reused` {reused}.")
+
+    def offender(sentence: str) -> str | None:
+        m = _DOC_NESTING_SYMBOL_RE.search(sentence)
+        assert m, "the fixture lost its subset symbol"
+        return _strata_evidence_offender(sentence,
+                                        m.group(1).strip("`").lower(),
+                                        m.start(), m.end(), measurements)
+
+    assert offender(claim) is None, (
+        f"W27 (M4): the rule reddens the comparative sentence — {offender(claim)}")
+    ring_cited = claim.replace(
+        f"`$.totals.prompt_tokens` {prompt} against "
+        f"`$.totals.reused` {reused}",
+        "12 of 12 `$.requests[].` entries")
+    assert offender(ring_cited), (
+        "W27 (M3): citing the ring measurement for the `totals` claim "
+        "passes — the rule cannot tell the objects apart")
+    zero = claim[:-1] + " (one of them reused: 0)."
+    assert _scrape_claim_offenders(zero, "fixture", pin["numbers"]), (
+        "W27 (M1): a `reused: 0` claim the artifact does not support passes "
+        "a sentence that cites the scrape")
 
 
 def test_llm_backends_doc_makes_no_universal_rate_basis_claim():
