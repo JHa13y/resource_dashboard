@@ -1446,14 +1446,27 @@ const chartDefaults = {
   responsive: true,
   maintainAspectRatio: false,
   animation: { duration: 0 },
-  /* W31: a TEMPLATE, never a live option object. Chart.js v4.5.1 stores what
-     you hand it and exposes `chart.options` as a resolver proxy over it, so
-     `chart.options.plugins.X = …` writes through to the object you passed —
-     measured in the W31 node check (untracked working notes), not assumed.
-     Two sites assign into `chart.options.plugins.legend` — syncFleetChart,
-     and LLMCard.setSeries on every card every tick — so a chart built on this
-     literal directly grew the fleet legend and inherited the last card's
-     tooltip. Every construction site therefore spreads its OWN `plugins`. */
+  /* W31: a TEMPLATE, never a live option object. W32 measured what that means
+     in a REAL browser against this vendored Chart.js 4.5.1 —
+     documentation/evidence/w32_chartjs_options_probe.mjs prints the table;
+     read that, not this summary. Three findings, in the order the probe takes
+     them: (1) `chart.options` is not the object you passed and neither is
+     `chart.options.plugins`, so ANY `===` probe through `chart.options` reads
+     false whatever Chart.js does internally — that is why the W31 probe,
+     which compared two things through it, proved nothing. (2) Writes are the
+     opposite: a key written through `chart.options.plugins.<key>` lands in
+     the object handed to the constructor, and a chart built with
+     `plugins: chartDefaults.plugins` resolves it too. (3) The shallow spread
+     below therefore separates the `plugins` objects — a REPLACEMENT of
+     `plugins.legend` (the only thing the two writers in this file do,
+     syncFleetChart and LLMCard.setSeries) stays local — but it copies the
+     REFERENCE to `plugins.legend`, so a write BELOW that key lands in the one
+     legend object every chart built off this literal reads; the probe saw a
+     `legend.display` write through one chart come back off two others, while a
+     control chart that never touched this literal kept its own value.
+     **The rule that makes the shallow form correct: no site may assign below
+     `chart.options.plugins.<key>`. Replace the sub-object, never mutate it**
+     (DECISIONS.md; pinned by the writer scan in tests/test_metrics.py). */
   plugins: { legend: { display: false } },
   scales: {
     x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: 'rgba(255,255,255,.06)' } },
@@ -1641,13 +1654,27 @@ const gpuCharts = {};
    id space collision-free by construction, and it is what stops the collision
    becoming real the day the fleet view grows a GPU grid (see DECISIONS.md).
 
-   The `index` fallback is the gap that IS reachable today: a payload with two
-   GPUs missing `index` would put both at `${sysKey}-undefined`, overwrite
-   `gpuCharts[scope]` and leak the first chart. Every collector sets `index`
-   now; the card title already defended itself with `gpu.name || …` where the
-   id did not. */
+   The `index` fallback is the gap that IS reachable today, though not the way
+   W31 described it: a payload of `[{index: 1}, {no index}]` puts BOTH GPUs at
+   `${sysKey}-1`, and the second one does not overwrite `gpuCharts[scope]` —
+   the assignment sits inside `updateGPUs`' `if (!card)`, so the second GPU
+   finds the card the loop just made and writes its gauges into the FIRST
+   GPU's card. Mislabelling, not a chart leak (W32 checked this before writing
+   a `destroy()` guard for a path that does not exist).
+
+   The bigger hazard is `index` itself: `collectors/gpu.py` renumbers the
+   merged list every scrape, so `index` is POSITIONAL — the physical card
+   behind `gpu-nas-0` changes whenever the merged list changes shape. That is
+   why `updateGPUs` rewrites the card title every tick. The title used to read
+   `GPU ${gpu.index}` with no fallback at all, so on exactly the payload the
+   fallback exists for it rendered "GPU undefined · …"; it now reads the same
+   resolved index the id does. */
+function gpuIndex(gpu, position) {
+  return gpu && gpu.index != null ? gpu.index : position;
+}
+
 function gpuScope(sysKey, gpu, position) {
-  const index = gpu && gpu.index != null ? gpu.index : position;
+  const index = gpuIndex(gpu, position);
   return `${sysKey}-${index}`;
 }
 
@@ -1771,6 +1798,11 @@ function updateGPUs(sysKey, gpus) {
     /* One scope per (system, index): see gpuScope(). Every id below is
        built from it and every lookup reads it back. */
     const scope = gpuScope(sysKey, gpu, position);
+    const index = gpuIndex(gpu, position);
+    /* The title is built from the SAME resolved index as the id, so the
+       payload the positional fallback exists for cannot render "GPU
+       undefined · …" (W32). */
+    const title = `GPU ${index} · ${gpu.name || 'name not reported'}`;
     let card = document.getElementById(`gpu-${scope}`);
 
     /* Create card on first sight */
@@ -1782,11 +1814,9 @@ function updateGPUs(sysKey, gpus) {
       // The name carries the chip vendor + board/package vendor (e.g.
       // "NVIDIA GeForce RTX 3090 (Gigabyte)", "AMD Radeon AI PRO R9700
       // (ASRock)"), so the title is just the name — no redundant vendor.
-      const title = `GPU ${gpu.index} · ${gpu.name || `GPU ${gpu.index}`}`;
-
       card.innerHTML = `
         <div class="gpu-header">
-          <h3>${title}</h3>
+          <h3 id="gpu-title-${scope}">${title}</h3>
           <div class="badges">
             <span id="badge-hw-${scope}" class="badge ok">HW Thermal</span>
             <span id="badge-sw-${scope}" class="badge ok">SW Thermal</span>
@@ -1822,6 +1852,16 @@ function updateGPUs(sysKey, gpus) {
       /* Per-GPU combined chart */
       gpuCharts[scope] = makeGpuChart(`gpu-util-chart-${scope}`);
     }
+
+    /* W32: the header is rewritten on EVERY tick, not only when the card is
+       created. `index` is positional (see gpuScope), so the physical GPU
+       behind this scope changes whenever the merged list changes shape — the
+       NVIDIA chain answers nothing on one tick, the AMD negative cache flips
+       a mixed box, the BDF-collision guard drops a card. A title written only
+       at creation kept naming the old card while every gauge below it read
+       the new one: the label-says-X-value-is-Y class DECISIONS names. The
+       write sits OUTSIDE the `if (!card)` block on purpose. */
+    document.getElementById(`gpu-title-${scope}`).textContent = title;
 
     /* Update gauges */
     const utilEl  = document.getElementById(`gpu-util-${scope}`);

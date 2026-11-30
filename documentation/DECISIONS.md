@@ -215,12 +215,56 @@ mitigation: a `token`-free projection type — a `NamedTuple` of the fields
 that may travel, built by one helper — handed to the serializer instead of
 the target itself.
 
-## Every GPU element id is scoped by system
+## Chart options are a template: replace the sub-object, never mutate it
+
+`chartDefaults` (`templates/index.html`) is a **template**. Every chart built
+off it owns its `plugins` object — a spread or a deep clone, either is fine —
+and **no site may assign below `chart.options.plugins.<key>`: replace the
+sub-object, never mutate it.** **Why:** measured in a real browser against the
+vendored Chart.js 4.5.1, with the shipped `chartDefaults` and `makeLineChart`
+extracted out of the template (`documentation/evidence/w32_chartjs_options_probe.mjs`
+— run it, that script is the evidence this entry rests on, and its header says
+why the W31 probe it replaces could not have measured anything; the table it
+printed on the run this entry cites is captured beside it at
+`documentation/evidence/w32_chartjs_options_probe_20261129.txt`): `chart.options`
+is not the object you passed and neither is `chart.options.plugins`, at any
+depth, so an identity probe through `chart.options` answers "not shared"
+whatever Chart.js does internally. Writes are the opposite of identity: a key
+written through `chart.options.plugins.<key>` lands in the object that was
+handed to the constructor, and a chart whose options share that `plugins`
+object resolves it. A per-chart spread therefore contains a *replacement* of
+`plugins.legend` — which is all two writers in this file have ever done — but
+the spread copies the **reference** to `plugins.legend`, so a write *below* it
+lands in the one legend object every chart reads. The probe measured a
+`legend.display` write through one chart come back off two others, while a
+control chart that never touched the literal kept its own value: the write went
+to the shared user object, not to `Chart.defaults`. **It forbids:** handing
+`chartDefaults` or `chartDefaults.plugins` to a chart directly; assigning to
+`chart.options.plugins` wholesale; any assignment below `plugins.<key>`; and
+reading an identity probe through `chart.options` as evidence about sharing.
+It also forbids citing a measurement that was never taken: the W31 note claimed
+a probe of an options sub-object compared against a `Chart` instance — an
+expression that reads false regardless of Chart.js internals — and inferred a
+resolver proxy from it. The proxy-shaped half of that sentence happens to be
+right and is now measured; the inference that produced it was void.
+
+**Known false claim, deleted rather than qualified (W32):** W31 also claimed
+that the last `LLMCard.setSeries` of a tick retargeted the **tooltip** on every
+card. Both writers in the template replace `plugins.legend` and nothing has
+ever written `plugins.tooltip`; the probe read a sibling chart's resolved
+tooltip unchanged across such a replacement. A shared `legend` object cannot
+change a tooltip, so the sentence described an effect the shipped code cannot
+produce, and it is gone from the comment, the test docstring and this file.
+
+## Every GPU element id is scoped by system, and its header is rewritten every tick
 
 `gpuScope(sysKey, gpu, position)` builds one scope string per
 (system, index), and every id a GPU card builds or looks up — the card's own
-id, its gauge and badge lookups, its chart canvas, and the `gpuCharts`
-registry key — interpolates it. **Why:** `gpu.index` is unique *within* a
+id, its header, its gauge and badge lookups, its chart canvas, and the
+`gpuCharts` registry key — interpolates it. The index behind that scope is
+resolved by one helper, `gpuIndex(gpu, position)`, which is also what the
+card's title prints, so the id and the label can never disagree about which
+index a GPU is at. **Why:** `gpu.index` is unique *within* a
 host, not within a fleet, so two boxes both reporting index 0 produce the same
 `gpu-…` string. This is construction hygiene, not a repaired defect:
 `#gpu-container` lives inside `#detail-sections`, `updateGPUs` is called only
@@ -236,6 +280,28 @@ in a changelog, review note or commit message, and letting a second GPU surface
 two boxes' cards in one document — reuse an unscoped id, because that is the
 day the scoping becomes load-bearing rather than merely correct. It also
 forbids deriving an id from `gpu.index` at a call site: the positional fallback
-lives inside `gpuScope`, so a payload carrying two GPUs with no `index` cannot
-put both cards at `${sys}-undefined` and overwrite `gpuCharts[scope]`, leaking
-the first chart.
+lives inside `gpuIndex`, so a payload carrying two GPUs with no `index` cannot
+put both cards at `${sys}-undefined`.
+
+**What the fallback does not fix, and what `index` really is (W32).**
+`collectors/gpu.py` renumbers the merged GPU list on every scrape
+(`for i, gpu in enumerate(kept): gpu["index"] = i`), so `index` is **positional,
+not physical**: it shifts whenever the merged list changes shape — one vendor's
+chain answers nothing on a tick, the AMD negative cache flips a mixed box,
+the BDF-collision guard drops a card. Two consequences, both real today:
+
+- **The header must be rewritten on the update path, not only at creation.**
+  A card is reused by id, so when the physical GPU behind `gpu-nas-0` changes,
+  a title written once keeps naming the old card while every gauge below it
+  reads the new one. `updateGPUs` therefore writes the `<h3>` on every tick,
+  outside the create block.
+- **The mixed `[{index: 1}, {no index}]` payload is a mislabelling defect, not
+  a chart leak.** Both GPUs resolve to the same scope; the second finds the
+  card the same loop just created, skips construction, and writes its gauges
+  into the first GPU's card. W32 checked this before writing a `destroy()`
+  guard: `gpuCharts[scope] =` sits inside `if (!card)`, and `resetDetailCharts()`
+  — the only thing that empties the container — destroys and deletes every
+  handle, so no reachable path assigns over a live one. The real fix is
+  identity keyed on the physical card the server already computes
+  (`_normalize_bdf(pci_bus_id)`, the dedupe key in `collectors/gpu.py`) and
+  removing stale cards; both are logged, neither is implemented.

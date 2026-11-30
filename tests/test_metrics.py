@@ -16257,30 +16257,45 @@ def test_w31_gpu_scope_falls_back_to_position_when_index_is_missing():
     """W31 item 3 (STRUCTURAL): a GPU with no ``index`` still gets its own id.
 
     ``gpuScope`` interpolated ``gpu.index`` with no fallback, so a payload
-    carrying two GPUs without ``index`` produced ``gpu-A-undefined`` twice:
-    the second card overwrote ``gpuCharts[scope]`` and the first chart leaked
-    (Chart.js still holds it — the same registry FV item 2 is about). Every
-    collector sets ``index`` today, which is exactly why this is a fallback
-    rather than a fix: the card title already defended itself with
-    ``gpu.name || …`` where the id did not.
+    carrying two GPUs without ``index`` produced ``gpu-A-undefined`` twice.
+    **W32 correction:** W31 said the second card overwrote
+    ``gpuCharts[scope]`` and leaked the first chart. It cannot — that
+    assignment sits inside ``updateGPUs``' ``if (!card)``, so the second GPU
+    finds the card the loop just created, skips construction, and writes its
+    gauges into the FIRST GPU's card. A mislabelling defect, not a leak (the
+    same one the positional-renumbering path produces; see
+    ``test_w32_gpu_card_header_names_the_gpu_whose_numbers_it_shows``).
+    Every collector sets ``index`` today, which is exactly why this is a
+    fallback rather than a fix — and the title, unlike the id, had no fallback
+    at all until W32, so this payload rendered "GPU undefined · …".
 
-    Pinned: the fallback lives INSIDE ``gpuScope`` so no call site can forget
-    it, it distinguishes a missing index from index ``0``, and ``updateGPUs``
-    passes the position it enumerates.
+    Pinned: the fallback lives in ONE named helper so no call site can forget
+    it, it distinguishes a missing index from index ``0``, ``gpuScope`` derives
+    its id through that helper, and ``updateGPUs`` passes the position it
+    enumerates.
 
     **M3:** ``const index = gpu.index;`` (drop the fallback) → FAIL: two GPUs
     with no index collide at one id again.
     **M3 (variant):** ``gpu.index || position`` → FAIL, because GPU 0 is a
-    real index and would fall through to its position."""
+    real index and would fall through to its position.
+
+    W32 moved the expression out of ``gpuScope`` into ``gpuIndex``, because the
+    card TITLE needs the same resolved value and a second spelling of the
+    fallback is how the two drift apart. The pin follows the rule to its new
+    home rather than loosening: the ``!= null`` test and the ``position``
+    fallback are asserted on ``gpuIndex``, and ``gpuScope`` must delegate."""
     code = _js_code(_read_index_html())
+    index = _js_block(code, "function gpuIndex(")
+    assert re.search(r"gpu && gpu\.index != null \? gpu\.index : position", index), (
+        f"W31: gpuIndex has no fallback that keeps index 0; got {index.strip()}")
+
     scope = _js_block(code, "function gpuScope(")
     assert "${sysKey}" in scope and "${index}" in scope, (
         f"W31: gpuScope must still interpolate both parts; got {scope.strip()}")
-    assert re.search(r"gpu\.index != null", scope), (
-        f"W31: gpuScope has no index fallback that keeps index 0: {scope.strip()}")
-    assert "position" in scope, (
-        "W31: the fallback is not positional, so two GPUs with no index "
-        "still land on the same id")
+    assert re.search(r"gpuIndex\(gpu, position\)", scope), (
+        "W31: gpuScope no longer derives its index from the one fallback "
+        "helper, so a call site can disagree with the id about which index "
+        "a GPU is at")
 
     body = _js_block(code, "function updateGPUs(")
     assert re.search(r"gpuScope\(sysKey, gpu, position\)", body), (
@@ -16333,33 +16348,91 @@ def test_w31_no_chart_is_handed_the_shared_chart_defaults_plugins():
     """W31 item 5 (STRUCTURAL): ``chartDefaults`` is a template, never a live
     options object.
 
-    Measured against the vendored ``static/chart.umd.min.js`` (Chart.js
-    4.5.1) in the W31 node check (untracked working notes): the literal
-    probe ``a.options.plugins === b.options.plugins`` answers **false**, and
-    that answer is a trap — ``chart.options`` is a resolver PROXY over the
-    object you passed, so even ``chart.options === theObjectYouPassed`` reads
-    false while the object is stored. The honest probe is a write read back
-    through the other chart, and it says the sharing was live: with
-    ``makeLineChart`` passing ``chartDefaults`` itself and the fleet/engine
-    charts passing a shallow spread (whose ``plugins`` IS the same object),
-    ``syncFleetChart``'s ``chart.options.plugins.legend = {…}`` made the
-    Memory Trend card resolve ``legend.display === true``, and the last
-    ``LLMCard.setSeries`` of a tick set every card's tooltip.
+    **W32 correction — what was actually measured.** The W31 docstring recorded
+    a probe that compared an options SUB-object against a ``Chart`` INSTANCE,
+    and built a story on the answer. It answers false whatever Chart.js does
+    internally, so nothing derived from it was a measurement. The tracked
+    re-measurement is
+    ``documentation/evidence/w32_chartjs_options_probe.mjs`` — real headless
+    Chrome, the real vendored Chart.js 4.5.1, the shipped ``chartDefaults`` and
+    ``makeLineChart`` extracted out of this template at run time, a sentinel key
+    written THROUGH ``chart.options.plugins.<key>`` and read back off the object
+    that was handed to the constructor (never off ``chart.options``). It found:
+    ``chart.options`` is not the object you passed and neither is
+    ``chart.options.plugins``, at any depth; a write through ``chart.options``
+    DOES land in the object you passed; a chart whose options share that
+    ``plugins`` object resolves the write — which is the pre-fix shape, because
+    ``{...chartDefaults}`` copies the ``plugins`` REFERENCE — and a chart with
+    its own ``plugins`` object does not.
 
-    Pinned: every chart construction that reaches ``chartDefaults`` declares
-    its own ``plugins`` object, ``makeLineChart`` no longer hands out the
-    defaults object itself, and the writers that motivated the rule are still
-    there (anti-vacuity — a scan of an empty page proves nothing).
+    It also refuted the W31 sentence claiming the last ``LLMCard.setSeries`` of
+    a tick retargeted the tooltip on every card: both writers in this file
+    REPLACE ``plugins.legend``, and the probe measured a sibling chart's
+    resolved ``plugins.tooltip`` unchanged across such a replacement. A shared
+    ``legend`` object cannot change a tooltip, and there is no writer of
+    ``plugins.tooltip`` anywhere in the template.
+
+    **The invariant (DECISIONS.md), and why the pin is shaped like this.** The
+    shallow spread separates the ``plugins`` objects, so a REPLACEMENT of
+    ``plugins.legend`` stays local; it copies the REFERENCE to
+    ``plugins.legend``, so a write BELOW that key lands in the one legend object
+    every chart reads — the probe measured a ``legend.display`` write through
+    one chart come back off two others, while a control chart that never
+    touched the literal kept its own value (so the write went to the shared user
+    object, not to ``Chart.defaults``). Hence: replace the sub-object, never
+    mutate it. A deep clone is equally correct and is now ACCEPTED — the W31 pin
+    demanded the literal shallow-spread shape and therefore forbade the deeper
+    fix, which is the defect W32 fixes here.
+
+    Pinned: every construction site that reaches ``chartDefaults`` owns its
+    ``plugins`` object (spread or deep clone), nothing hands ``plugins`` over by
+    reference, no site assigns below ``chart.options.plugins.<key>``, and the two
+    replacement writers that motivated the rule are still there (anti-vacuity —
+    a scan of an empty page proves nothing).
 
     **M5:** revert ``makeLineChart`` to ``options: chartDefaults`` → FAIL.
-    **M5 (variant):** drop ``plugins: { ...chartDefaults.plugins }`` from
-    ``ensureFleetChart`` → FAIL."""
+    **M5 (variant):** drop the ``plugins`` line from ``ensureFleetChart`` → FAIL.
+    **M2 (W32):** ``plugins: structuredClone(chartDefaults.plugins)`` → GREEN.
+    **M3 (W32):** add ``chart.options.plugins.legend.labels.padding = 4`` → FAIL.
+    **M3 (W32 variant):** ``chart.options.plugins = chartDefaults.plugins``
+    → FAIL."""
     code = _js_code(_read_index_html())
 
-    writers = re.findall(r"chart\.options\.plugins\.(\w+) =", code)
-    assert len(writers) >= 2, (
-        f"W31: {len(writers)} writer(s) assign into chart.options.plugins; "
+    # An assignment operator that is not a comparison: bare `=`, the compound
+    # forms, and the logical-assignment forms.
+    assign = r"\s*(?:[+\-*/&|^]|\|\||&&|\?\?)?=(?!=)"
+
+    replacers = re.findall(rf"chart\.options\.plugins\.(\w+){assign}", code)
+    assert len(replacers) >= 2, (
+        f"W31: {len(replacers)} writer(s) assign into chart.options.plugins; "
         "this pin exists because syncFleetChart and LLMCard.setSeries do")
+
+    # W32: the write the invariant forbids — anything BELOW a key, which lands
+    # in the sub-object the shallow spread copied by reference. The W31 scan
+    # could not see it, so the writer count stayed 2 with a level-3 writer in
+    # the tree.
+    deep = re.findall(rf"chart\.options\.plugins\.\w+(?:\.\w+)+{assign}", code)
+    assert not deep, (
+        f"W32: {len(deep)} assignment(s) BELOW chart.options.plugins.<key>: "
+        f"{deep}. Every chart built off chartDefaults aliases the same "
+        "plugins.legend object, so a mutation there is a mutation everywhere; "
+        "replace the sub-object instead (DECISIONS.md)")
+
+    # …and the whole-object handoff, which re-shares everything at once: an
+    # assignment to `plugins` itself, or a construction site that names the
+    # shared object instead of copying it.
+    handoff = re.findall(rf"chart\.options\.plugins{assign}", code)
+    assert not handoff, (
+        f"W32: {len(handoff)} whole-object handoff(s) into "
+        f"chart.options.plugins: {handoff}")
+
+    own_plugins = re.compile(
+        r"plugins:\s*(?:\{\s*\.\.\.chartDefaults\.plugins\s*\}"
+        r"|structuredClone\(\s*chartDefaults\.plugins\s*\))")
+    shared = re.findall(r"plugins:\s*chartDefaults\.plugins\b", code)
+    assert not shared, (
+        f"W32: {len(shared)} construction site(s) hand chartDefaults.plugins "
+        "over by reference instead of copying it")
 
     sites = {
         "makeLineChart": _js_block(code, "function makeLineChart("),
@@ -16367,13 +16440,13 @@ def test_w31_no_chart_is_handed_the_shared_chart_defaults_plugins():
         "LLMCard constructor": _js_block(code, "constructor(container, sysLabel)"),
     }
     for name, body in sites.items():
-        assert re.search(r"plugins:\s*\{\s*\.\.\.chartDefaults\.plugins\s*\}",
-                         body), (
+        assert own_plugins.search(body), (
             f"W31: {name} builds a chart off chartDefaults without its own "
-            "plugins object, so a write through chart.options.plugins lands "
-            "in the shared literal every other chart reads")
-    assert "options: chartDefaults," not in sites["makeLineChart"], (
-        "W31: makeLineChart hands out the defaults object itself; that chart "
+            "plugins object (a spread or a deep clone both qualify), so a "
+            "write through chart.options.plugins lands in the shared literal "
+            "every other chart reads")
+    assert "options: chartDefaults," not in code, (
+        "W31: a site hands out the defaults object itself; that chart "
         "IS the shared literal, and the Memory card inherits whoever writes "
         "into it first")
 
@@ -16382,3 +16455,137 @@ def test_w31_no_chart_is_handed_the_shared_chart_defaults_plugins():
         body = _js_block(code, f"function {name}(")
         assert re.search(r"plugins:\s*\{", body), (
             f"W31: {name} no longer declares its own plugins object")
+
+
+def test_w32_gpu_card_header_names_the_gpu_whose_numbers_it_shows():
+    """W32 item 3 (STRUCTURAL): a GPU card's ``<h3>`` is rewritten every tick.
+
+    ``collectors/gpu.py:1133-1134`` renumbers the merged GPU list on every
+    scrape (``for i, gpu in enumerate(kept): gpu["index"] = i``), so ``index``
+    is POSITIONAL, not physical: it shifts whenever the merged list changes
+    shape — the NVIDIA chain answers nothing on one tick, the 30 s AMD negative
+    cache flips a mixed box between "both vendors" and "NVIDIA only", the
+    BDF-collision guard drops a card on one tick and not the next. The card was
+    reused by id and its title written ONLY inside ``if (!card)``, with no other
+    h3 write anywhere in the file, so when the physical card behind
+    ``gpu-nas-0`` changed the header kept naming the old GPU while every gauge
+    below it read the new one. Label says X, value is Y — the class
+    DECISIONS.md names.
+
+    The same renumbering is what makes the mixed ``[{index: 1}, {no index}]``
+    collision bite: both GPUs resolve to ``${sys}-1``, and the second one does
+    NOT overwrite ``gpuCharts[scope]`` (that assignment is inside ``if (!card)``,
+    and ``resetDetailCharts()`` is the only thing that empties the container —
+    it destroys and deletes every handle, so no reachable path assigns over a
+    live one). The second GPU finds the card the loop just made and writes its
+    gauges into the FIRST GPU's card. W32 checked that before writing a
+    ``destroy()`` guard for a path that does not exist.
+
+    Pinned: the title is one named value built from the SAME resolved index the
+    id uses (so the payload the positional fallback exists for cannot render
+    "GPU undefined · …"), it is written into an id-scoped ``<h3>``, and the
+    write sits OUTSIDE the create block.
+
+    **M4:** delete the update-path write → FAIL (header never refreshes).
+    **M5:** move it inside ``if (!card)`` → FAIL (refresh is back to
+    creation-only, which is the defect).
+    **M5 (variant):** ``GPU ${gpu.index}`` in the title → FAIL, the raw index
+    the fallback was added for renders "undefined"."""
+    code = _js_code(_read_index_html())
+    body, _, _ = _js_block_span(code, "function updateGPUs(")
+
+    # The title is one value, built from the resolved index, used by both paths.
+    assert re.search(r"const index = gpuIndex\(gpu, position\);", body), (
+        "W32: updateGPUs does not resolve the index through gpuIndex(), so "
+        "the title and the id can disagree about which index a GPU is at")
+    assert re.search(r"const title = `GPU \$\{index\} · \$\{gpu\.name \|\|", body), (
+        "W32: the card title is not built from the resolved index with a "
+        "name fallback")
+    assert "GPU ${gpu.index}" not in body, (
+        "W32: the title still interpolates the raw gpu.index; on the payload "
+        "the positional fallback exists for it renders 'GPU undefined · …'")
+
+    # The h3 is addressable, and the create path seeds it.
+    assert 'id="gpu-title-${scope}"' in body, (
+        "W32: the <h3> has no scoped id, so the update path cannot find it")
+    assert re.search(r"<h3 id=\"gpu-title-\$\{scope\}\">\$\{title\}</h3>", body), (
+        "W32: the create path no longer seeds the header with the title")
+
+    # The refresh itself, and WHICH block it sits in.
+    refresh = re.search(r"document\.getElementById\(`gpu-title-\$\{scope\}`\)"
+                        r"\.textContent = title;", body)
+    assert refresh, (
+        "W32: nothing refreshes the GPU card header on the update path, so a "
+        "card reused under a new physical GPU keeps the old GPU's name while "
+        "its gauges read the new one")
+    _, create_start, create_end = _js_block_span(body, "if (!card)")
+    assert not create_start < refresh.start() < create_end, (
+        "W32: the header refresh is inside the create block — it runs once, "
+        "which is exactly the defect this pin exists for")
+
+
+# The two W31 claims W32 deleted (item 1). A correction that lives only in
+# prose is a correction that comes back on the next docs pass, so the shapes
+# themselves are pinned out of every tracked file that could carry them. The
+# patterns are built by concatenation so this file's own source cannot match
+# them.
+_W32_FORBIDDEN_CLAIMS = {
+    # An options sub-object compared against a Chart instance: answers false
+    # whatever Chart.js does internally, so it measures nothing.
+    "identity probe through chart.options":
+        re.compile("===\\s*Chart" + r"\.getChart\("),
+    # The effect the shipped code cannot produce: both writers replace
+    # plugins.legend, and a shared legend object cannot change a tooltip.
+    "a shared legend changing a tooltip":
+        re.compile("every card" + r".{0,3}tooltip", re.S),
+}
+
+
+def test_w32_no_tracked_note_resurrects_the_deleted_w31_claims():
+    """W32 item 1 (STRUCTURAL): the void probe and the tooltip sentence stay
+    deleted, in every tracked file that could carry them.
+
+    W31 recorded a comparison of an options sub-object against a Chart
+    instance, drew a conclusion about Chart.js internals from it, and shipped a
+    second sentence claiming a tick's last ``setSeries`` retargeted the tooltip
+    on every card. The first expression cannot measure what it was used to
+    measure; the second describes an effect no writer in the template can
+    produce. Both were corrected in W32 — the code comment, this module's
+    docstring and DECISIONS.md — and the re-measurement is tracked at
+    ``documentation/evidence/w32_chartjs_options_probe.mjs``.
+
+    Pinned: neither shape appears in the template, the tracked docs, the
+    evidence script or this file, and the evidence script the corrected claims
+    cite actually exists (the W27 rule: a claim in a tracked doc points at
+    tracked evidence).
+
+    **M1:** restore the malformed comparison, or the tooltip effect sentence,
+    in any tracked note → FAIL. The gitignored working-notes backlog this all
+    came out of is corrected in place but is not scanned: a test that read a
+    gitignored file would fail on a fresh clone."""
+    root = Path(__file__).resolve().parent.parent
+    files = ["templates/index.html", "tests/test_metrics.py",
+             "documentation/evidence/w32_chartjs_options_probe.mjs"]
+    files += [f"documentation/{p.name}"
+              for p in sorted((root / "documentation").glob("*.md"))]
+    assert len(files) >= 8, f"W32: only {len(files)} file(s) in scope to scan"
+
+    texts = {}
+    for rel in files:
+        path = root / rel
+        assert path.exists(), f"W32: {rel} is missing; the scan is not vacuous"
+        texts[rel] = path.read_text()
+
+    # Anti-vacuity: the scan reads real content, not empty strings.
+    assert sum("chartDefaults" in t for t in texts.values()) >= 2, (
+        "W32: fewer than two scanned files mention chartDefaults; the scan "
+        "is reading the wrong files")
+
+    for rel, text in texts.items():
+        for label, pattern in _W32_FORBIDDEN_CLAIMS.items():
+            hit = pattern.search(text)
+            if hit:
+                snippet = text[max(0, hit.start() - 60):hit.end() + 60]
+                raise AssertionError(
+                    f"W32: {rel} carries the deleted W31 claim ({label}): "
+                    f"…{snippet}…")
