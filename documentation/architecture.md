@@ -123,6 +123,45 @@ To keep the payload small, `systems[].metrics` is a **slim projection** — just
 strip needs — and the local entry's data is not re-embedded (the local detail tab reads the
 top-level keys).
 
+### Fleet engine cards
+
+The Fleet view is not only the strip and the tokens/s chart. Below them it renders **one
+engine card per configured engine of every box** — `renderFleetLlmCards` builds them into
+`fleet-llm-cards-container` with the same `LLMCard` class a box's own tab uses, keyed
+`${box}/${target}` and ordered by box name so the grid does not reshuffle when a reconnect
+reorders the system map. A box down past the stale-hold gets no card (its strip row keeps
+the red dot and the *System unreachable* tooltip); a box scraped with `--no-llama`
+contributes none at all (`fleetLlmEntries` reads its `llm_enabled` flag).
+
+Two boxes can run the same model, so the card is told which box it belongs to
+(`LLMCard`'s `sysLabel`): the box name goes in the header chip and `chartLabel` prefixes it
+onto **every** dataset label (`nas · Gen tokens/s`, `nas · llama-3.1-8b`), because the
+legend and tooltip text *is* the dataset label. The header is the click-through — it calls
+`selectSystem` for that box's tab — and the target-name rule is the detail view's, so one
+card reads the same in both views. The local box's own card is labelled `local`.
+
+**No additional scraping.** Every value on a fleet card comes out of state the page's one
+`EventSource('/events')` already filled: the gauges via `detailMetrics()` (the local box's
+full entries are the top-level payload, a peer's are its own `systems[].metrics`
+projection) and the chart from the same per-target history buffers the detail card plots.
+The fleet render path issues no request of its own — a fleet view that fetched per box
+would multiply scrape load against N boxes.
+
+**The scaling limit, stated before you hit it.** Cards and Chart.js instances grow with
+**boxes × engines**: eight boxes with two engines each is sixteen cards, each holding a
+live chart that updates on every tick. The density control changes their **size**, never
+their **count** — `tile-density:fleet` is its own `localStorage` key, so the fleet view can
+sit on Dense while each box's tab stays Comfortable, and the fleet cards' canvases are
+re-measured on a level change like every other chart. Nothing windows, virtualises or
+paginates the set, so how many boxes are worth peering is bounded by the browser rendering
+this page, not by the collector.
+
+**What the fleet view does not show.** No GPU cards — `updateGPUs` runs on the per-system
+path only — and **no engine-total summary tile**: `renderLlmSummary` is called from
+`renderLLMCards`, so the per-**system** totals and the disclosures attached to them stay on
+a box's own tab. What that means when the same engine reads differently in the two views is
+in [troubleshooting.md](troubleshooting.md#symptoms).
+
 ## Tile density
 
 Both views share one **tile density** control — **Comfortable · Compact · Dense** — in the

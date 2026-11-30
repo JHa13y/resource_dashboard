@@ -399,3 +399,28 @@ the mitigation, not the redesign.
   `gpuCharts[scope] =` sits inside `if (!card)`, and `resetDetailCharts()` — the
   only thing that empties the container — destroys and deletes every handle, so
   no reachable path assigns over a live one.
+
+## The fleet view reuses the engine card renderer
+
+The Fleet view's engine cards are built by `renderFleetLlmCards` constructing the **same
+`LLMCard` class** a box's own tab uses, with one extra constructor argument — the box name
+(`sysLabel`) — which feeds the header chip and `chartLabel`. **Why:** a forked card is how
+a disclosure ends up present in one view and missing in the other. Every disclosure this
+build carries on an engine card — the `not in fleet total` badge, the slot-saturation
+tooltip, the backend label, the stalled badge — was fixed once, inside `LLMCard`, and each
+fix landed after someone found a view that lied by omission. A second implementation would
+have to re-learn all of them, and it would fail silently: the label-says-X-value-is-Y class
+with a longer fuse, on exactly the view where the reader is comparing boxes rather than
+inspecting one. **It forbids:** a second card implementation — card markup outside
+`llm-card-template` / `LLMCard`, including a "simplified" fleet card — and any request
+issued from the fleet render path. The page owns exactly one `EventSource('/events')`; a
+fleet view that scraped per box multiplies load against N boxes and turns one curious
+browser into a load generator. **It costs:** the per-**system** tile is not on the fleet
+view. `renderLlmSummary` runs on the per-system path only, so the engine totals, their
+exclusion badge, the `N of M reporting` suffix and the composed per-key titles exist on a
+box's own tab and nowhere on the fleet view; a fleet card carries only the per-card
+disclosures. That is a known gap, not an oversight — closing it means deciding what a
+per-system total even means with several systems side by side, not lifting a full-width
+tile into a grid it does not belong to. The same reuse is why the local box's fleet card
+has no per-model chart lines: the card is not the thing that dropped them, the local
+`systems[]` projection (`_fleet_llm_entry`) never carried them.
