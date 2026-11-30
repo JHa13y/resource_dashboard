@@ -15315,6 +15315,8 @@ def test_n8_a_density_change_resizes_every_chart_holder():
     ``fleetChart``, ``cpuChart`` and ``memChart`` (assigned with
     ``new Chart(`` / returned by ``makeLineChart``), the ``gpuCharts`` map,
     and one per ``LLMCard`` reached through ``llmCards`` as ``this.chart``.
+    FV adds a second card registry: the fleet view's cards live in
+    ``fleetLlmCards``, and a tab switch re-measures them too.
 
     A tab switch is included: the level is per view, so switching tabs can
     move the grid floors as well as which section is visible.
@@ -15331,7 +15333,7 @@ def test_n8_a_density_change_resizes_every_chart_holder():
 
     resize = _js_block(code, "function resizeAllCharts()")
     for holder in ("fleetChart", "memChart", "cpuChart", "gpuCharts",
-                   "llmCards"):
+                   "llmCards", "fleetLlmCards"):
         assert holder in resize, (
             f"N8: resizeAllCharts does not enumerate {holder}; a holder "
             "left out keeps the pixel width it measured at construction")
@@ -15758,3 +15760,334 @@ def test_w30_a_storage_failure_falls_back_instead_of_killing_the_page():
     setter = _js_block(code, "function setTileDensity(")
     assert "writeStoredDensity(DENSITY_STORE_PREFIX" in setter, (
         "W30: setTileDensity must write through the guarded helper")
+
+
+# ---------------------------------------------------------------------------
+# FV — engine cards for every box on the fleet view (templates/index.html)
+# ---------------------------------------------------------------------------
+# Three claims, each with a failure mode that a substring search cannot see.
+#
+#   1. `gpu.index` is unique WITHIN a host. Two boxes reporting index 0
+#      built the same DOM ids, and `getElementById` returns the FIRST match —
+#      so one box's card was written with another box's numbers. The pin reads
+#      every id SITE (markup attribute, lookup argument, registry key) and
+#      asks whether it is scoped, because "the string `gpu-` appears" is true
+#      of the broken version too.
+#   2. `resetDetailCharts()` emptied `gpuCharts` — which is exactly what the
+#      fix also does, so a pin on the map being empty is green before and
+#      after. The pin is on the `destroy()` CALL and on its ORDER relative to
+#      the delete, inside the loop that deletes.
+#   3. The fleet view reuses `LLMCard` rather than forking a card, names the
+#      box on every label, and renders from `sysState` alone. A forked card
+#      is how the W9/W10/W11 disclosures end up present in one view and
+#      missing in the other; a fleet view that scrapes per box multiplies load
+#      against N boxes.
+#
+# The behavioural half runs locally in node against a DOM stub whose
+# getElementById resolves in document order (untracked, same harness shape as
+# the W25/W26 checks): it reproduces the first-match rule, so the mispairing
+# is observed rather than argued. These pins are the half that has to hold in
+# CI.
+
+_GPU_ID_MARKUP = re.compile(r'id="([^"]+)"')
+_GPU_ID_LOOKUP = re.compile(r"getElementById\(\s*`([^`]*)`")
+
+
+def test_fv_every_gpu_element_id_is_scoped_by_system():
+    """FV item 1 (STRUCTURAL): every id a GPU card builds or looks up carries
+    the system key.
+
+    ``gpu-${gpu.index}`` is unique per host, not per fleet. With two boxes'
+    cards in one document, ``getElementById('gpu-0')`` returns box A's card
+    whichever box the tick belongs to: box B's numbers land on box A's card
+    and box B never gets one. The executed check reads each card's OWN gauge
+    element back and compares it with the box that card belongs to
+    (label↔value pairing — a count of matching strings is what let the W6
+    llama mislabel ship); this pin holds the same line in CI by enumerating
+    the id sites rather than the id string.
+
+    **M1:** ``const scope = gpu.index`` (revert to the unscoped id) → FAIL.
+    **M1 (variant):** scope the card id but leave one gauge lookup unscoped
+    → FAIL, which is the point of enumerating sites instead of names."""
+    code = _js_code(_read_index_html())
+    body = _js_block(code, "function updateGPUs(")
+
+    # The scope is one named function, not an expression re-typed per site.
+    scope = _js_block(code, "function gpuScope(")
+    assert "${sysKey}" in scope and "${index}" in scope, (
+        f"FV: gpuScope must interpolate BOTH the system key and the index; "
+        f"got {scope.strip()}")
+    assert "gpuScope(sysKey, gpu.index)" in body, (
+        "FV: updateGPUs does not derive its scope from gpuScope()")
+
+    markup = _GPU_ID_MARKUP.findall(body)
+    lookups = _GPU_ID_LOOKUP.findall(body)
+    # Anti-vacuity: a GPU card carries ten id-bearing sites plus the card
+    # itself, and five lookups before the badges. A scan that found nothing
+    # would pass every assertion below.
+    assert len(markup) >= 10, (
+        f"FV: only {len(markup)} id(s) built in updateGPUs; the card markup "
+        "is the subject of this pin, so an empty scan is not a pass")
+    assert len(lookups) >= 5, (
+        f"FV: only {len(lookups)} getElementById lookup(s) in updateGPUs")
+
+    unscoped = [s for s in markup + lookups if "scope" not in s]
+    assert not unscoped, (
+        f"FV: these GPU ids are built or looked up WITHOUT the system key: "
+        f"{unscoped}. Two boxes both reporting GPU index 0 then share a DOM "
+        "id, getElementById returns the first match, and one box's card is "
+        "written with the other box's numbers")
+    assert "${gpu.index}" not in " ".join(markup + lookups), (
+        "FV: a bare ${gpu.index} survives in an id site; scope it")
+
+    # The registry key and the chart canvas are id sites too: a chart keyed
+    # by index alone is the same collision one object further out.
+    assert "gpuCharts[scope]" in body and "gpuCharts[gpu.index]" not in body, (
+        "FV: the GPU chart registry is keyed by index, not by (system, index)")
+    assert "card.id = `gpu-${scope}`" in body, (
+        "FV: the card's own id is not scoped")
+
+    # Call sites: the scope has to come from the selected system, and a
+    # one-argument call would silently pass `gpus` as the system key.
+    calls = re.findall(r"updateGPUs\(([^)]*)\)", code)
+    two_arg = [c for c in calls if len(c.split(",")) == 2]
+    assert len(two_arg) >= 2, (
+        f"FV: updateGPUs call sites must pass (system, gpus); found {calls}")
+    assert any("sysState.selected" in c for c in two_arg) and any(
+        re.search(r"\bname\b", c) for c in two_arg), (
+        f"FV: neither call site passes the selected system: {two_arg}")
+
+
+def test_fv_a_view_switch_destroys_the_chart_before_it_forgets_it():
+    """FV item 2 (STRUCTURAL): ``destroy()`` runs before the handle is dropped.
+
+    Clearing ``gpuCharts`` is what the broken version already did — a pin on
+    the map being empty is green before the fix and green after it. Chart.js
+    keeps every live instance in its own registry, so the instance and its
+    canvas survive the forgotten handle for the life of the page. Pre-existing
+    and tolerable while one box owned a handful of charts; with engine cards
+    for every box on the landing view, tab switching is the common path and
+    the leak scales with boxes × engines.
+
+    Pinned: a ``destroy()`` call INSIDE the loop that deletes each
+    ``gpuCharts`` key, ordered before the delete, and one per ``llmCards``
+    value ordered before the ``clear()``.
+
+    **M2:** delete the ``destroy()`` calls (empty the maps only) → FAIL.
+    **M2 (variant):** move ``destroy()`` after the delete → FAIL."""
+    code = _js_code(_read_index_html())
+    body = _js_block(code, "function resetDetailCharts(")
+
+    assert "gpu-container').innerHTML = ''" in body, (
+        "FV: the card container is no longer cleared; the next tick would "
+        "find last system's cards in it")
+
+    loop = _js_block(body, "for (const key of Object.keys(gpuCharts))")
+    assert ".destroy()" in loop, (
+        "FV: the gpuCharts loop deletes the handle without destroying the "
+        "instance — the map is emptied and Chart.js still holds the chart")
+    assert "delete gpuCharts[" in loop, (
+        "FV: the gpuCharts loop destroys but never drops the key")
+    assert loop.index(".destroy()") < loop.index("delete gpuCharts["), (
+        "FV: destroy() runs after the delete, so it is unreachable for any "
+        "key the loop drops")
+
+    assert re.search(r"for \(const card of llmCards\.values\(\)\) "
+                     r"card\.destroy\(\);", body), (
+        "FV: llmCards is cleared without destroying the cards; "
+        "LLMCard.destroy() is also what releases the chart before the DOM "
+        "node goes away")
+    assert body.index("card.destroy()") < body.index("llmCards.clear()"), (
+        "FV: llmCards.clear() runs before the cards are destroyed")
+    assert "llmCardsOwner = null" in body, (
+        "FV: the owner stamp survives the cards it named, so the next "
+        "render thinks a rebuilt set is already there")
+
+
+# The functions the fleet landing view runs. Anything that reaches the
+# network from this set is a request PER BOX per tick.
+_FLEET_RENDER_PATH = ("renderFleetLlmCards", "fleetLlmEntries",
+                      "updateFleetStrip", "syncFleetChart", "ensureFleetChart",
+                      "normalizeLlms", "fleetSum", "systemSumSeries")
+_NETWORK_CALLS = ("fetch(", "XMLHttpRequest", "EventSource", "sendBeacon",
+                  ".ajax(", "axios")
+
+
+def test_fv_the_fleet_render_path_issues_no_request_of_its_own():
+    """FV item 3 (STRUCTURAL): the fleet view renders from ``sysState``.
+
+    Every value on the landing view already arrives on the one ``/events``
+    feed. A fleet view that fetched per box would multiply scrape load
+    against N boxes — a bug against the fleet, not a feature — and the
+    multiplication is invisible in a two-box demo.
+
+    Pinned: no request construct anywhere in the fleet render path, exactly
+    one ``EventSource`` in the whole script (the page's own feed), and the
+    fleet card renderer reading its data from ``sysState`` /
+    ``detailMetrics()`` rather than from a response.
+
+    **M4:** add ``fetch('/api/metrics?sys=all')`` to ``renderFleetLlmCards``
+    → FAIL. **M4 (variant):** add it to ``LLMCard.update`` → FAIL."""
+    html = _read_index_html()
+    code = _js_code(html)
+
+    for name in _FLEET_RENDER_PATH:
+        body = _js_block(code, f"function {name}(")
+        for call in _NETWORK_CALLS:
+            assert call not in body, (
+                f"FV: {name} issues {call}; the fleet view must render from "
+                "the payload the existing feed already delivered")
+
+    # The LLMCard class is the fleet card renderer too (next pin), so its
+    # update path is part of the fleet render path.
+    card = _js_block(code, "class LLMCard {")
+    for call in _NETWORK_CALLS:
+        assert call not in card, (
+            f"FV: LLMCard issues {call}; it renders on the fleet view for "
+            "every box at once")
+
+    # Anti-vacuity plus the ceiling: the page has ONE feed and nothing else.
+    feeds = re.findall(r"new EventSource\(", code)
+    assert len(feeds) == 1, (
+        f"FV: {len(feeds)} EventSource constructions; the page owns exactly "
+        "one feed, and a second one is a second scrape path")
+    assert "new EventSource('/events')" in code, (
+        "FV: the one feed must stay the single source the fleet renders from")
+
+    # Where the fleet cards actually read from.
+    render = _js_block(code, "function renderFleetLlmCards(")
+    assert "sysState.systems" in render, (
+        "FV: renderFleetLlmCards no longer enumerates sysState, so it is "
+        "getting its fleet from somewhere else")
+    assert "fleetLlmEntries(sys)" in render, (
+        "FV: the fleet cards must take their entries through "
+        "fleetLlmEntries(), the one path that picks the local payload vs a "
+        "peer projection")
+    entries = _js_block(code, "function fleetLlmEntries(")
+    assert "detailMetrics(sys)" in entries, (
+        "FV: fleetLlmEntries must reuse detailMetrics() — the same data path "
+        "the box's own tab uses — instead of a second one")
+    assert "llm_enabled === false" in entries, (
+        "FV: a box running --no-llama must contribute no cards")
+
+
+def test_fv_the_fleet_reuses_the_engine_card_renderer_and_names_its_box():
+    """FV item 3 (STRUCTURAL): one card class, and a fleet card says which
+    box it is.
+
+    The reuse rule is the one that keeps the W9 exclusion badge, the W10
+    reporting suffix, the W11 saturation tooltip, the W26 composed title and
+    the W25 per-key note honest: they are rendered by ``LLMCard``, so a fleet
+    view that builds its own card is a fleet view that silently lacks them.
+    Pinned: the fleet container is filled by ``new LLMCard``, and
+    ``renderFleetLlmCards`` contains no card markup of its own.
+
+    The box name is pinned at each place a reader can see it — the header
+    chip, the total chart line, and the per-model lines (a Chart.js tooltip
+    prints the dataset label, so an unnamed line is an unnamed tooltip). Two
+    boxes running the same model have to be tellable apart without clicking.
+
+    **M3:** construct the fleet card without the box name → FAIL.
+    **M3 (variant):** drop the ``chartLabel()`` prefix on the per-model lines
+    → FAIL. **M3 (fork):** build the fleet card from an innerHTML template
+    → FAIL."""
+    code = _js_code(_read_index_html())
+    render = _js_block(code, "function renderFleetLlmCards(")
+
+    assert re.search(r"new LLMCard\(container,\s*\w+\.sys\)", render), (
+        "FV: the fleet card is not constructed with its box name; every "
+        "label on it would then read like the box's own tab")
+    for fork in ("innerHTML", "createElement", "insertAdjacentHTML"):
+        assert fork not in render, (
+            f"FV: renderFleetLlmCards builds markup with {fork} — a second "
+            "card implementation is how a disclosure ends up present in one "
+            "view and missing in the other")
+    assert "fleet-llm-cards-container" in render, (
+        "FV: the fleet cards have no container of their own")
+    # The reconcile order the detail view already pins: exit (chart FIRST).
+    assert render.index("card.destroy()") < render.index(
+        "fleetLlmCards.delete("), (
+        "FV: a fleet card is removed from the map before its chart is "
+        "destroyed, which is the leak item 2 closes")
+
+    card = _js_block(code, "class LLMCard {")
+    assert "constructor(container, sysLabel)" in card, (
+        "FV: LLMCard takes no box name, so the fleet view has nothing to "
+        "label with")
+    assert "this.sysLabel = sysLabel || null" in card, (
+        "FV: the box name must default to none — a detail card belongs to "
+        "one box and saying so is noise")
+    assert "sysEl.textContent = this.sysLabel" in card, (
+        "FV: the header never shows the box name")
+    assert "sysEl.style.display = ''" in card, (
+        "FV: the box-name chip stays hidden, so the header carries no box")
+    assert "selectSystem(this.sysLabel)" in card, (
+        "FV: the card header does not click through to that box's tab")
+
+    # One place where a label gains the box name, used by BOTH line kinds.
+    label_fn = _js_block(card, "chartLabel(text)")
+    assert "${this.sysLabel}" in label_fn, (
+        f"FV: chartLabel does not interpolate the box name: {label_fn.strip()}")
+    prefixed = re.findall(r"label:\s*this\.chartLabel\(", card)
+    assert len(prefixed) >= 2, (
+        f"FV: {len(prefixed)} chart label(s) go through chartLabel(); the "
+        "total line and the per-model lines are both visible in a tooltip, "
+        "so both have to name the box")
+    bypassed = [m for m in re.findall(r"label:\s*([^,\n]+)", card)
+                if "chartLabel" not in m]
+    assert not bypassed, (
+        f"FV: these chart labels bypass chartLabel(): {bypassed}")
+
+    # The chip exists in the shipped markup, not only in JS.
+    assert 'class="llm-sys"' in _read_index_html(), (
+        "FV: the template has no box-name element, so the JS has nothing "
+        "to write into")
+
+
+def test_fv_the_fleet_engine_grid_is_a_density_grid_that_hides_nothing():
+    """FV item 3 + N8 (STRUCTURAL): the fleet card grid obeys the density
+    rules the per-system grid already obeys.
+
+    Full-size engine cards for every box is exactly the tile N8 exists for,
+    and the fleet is its own view key (``tile-density:fleet``), so its level
+    is independent of any box's. Two things are pinned: the fleet grid takes
+    its floor from ``--tile-min-engine`` and stays a block stack at
+    Comfortable like its per-system twin, and no density rule reaches for a
+    disclosure — including the new box-name chip, which is the only thing
+    distinguishing two boxes on the same model and so is the most tempting
+    thing to hide.
+
+    **M3 (density variant):** add ``body.tile-dense .llm-sys { display:none }``
+    → FAIL. **M1 (variant):** give the bare ``#fleet-llm-cards-container``
+    rule ``display: grid`` → FAIL."""
+    css = _index_css()
+    fleet = "#fleet-llm-cards-container"
+    grid_rules = [sel for sel, body in _css_rules(css, re.escape(fleet))
+                  if re.search(r"display\s*:\s*grid", body)]
+    assert grid_rules, (
+        "FV: nothing ever makes the FLEET engine-card container a grid, so "
+        "the density control cannot reflow the densest tile on the page")
+    for selector in grid_rules:
+        assert "tile-comfortable" not in selector, (
+            f"FV: {selector} puts the fleet cards in a grid at Comfortable, "
+            "which is not today's layout")
+        assert "tile-compact" in selector and "tile-dense" in selector, (
+            f"FV: {selector} must cover both Compact and Dense")
+    floors = [floor for _, body in _css_rules(css, re.escape(fleet))
+              for floor in _minmax_floors(body)]
+    assert floors and all("--tile-min-engine" in f for f in floors), (
+        f"FV: the fleet engine grid must read --tile-min-engine; found {floors}")
+
+    # The fleet is a VIEW key, so its level is remembered independently.
+    code = _js_code(_read_index_html())
+    assert "DENSITY_STORE_PREFIX + sysState.selected" in code, (
+        "FV: the density store must stay keyed by the selected view, of "
+        "which 'fleet' is one")
+
+    # No level hides the box name or any other disclosure.
+    for element in ("llm-sys", "llm-fleet-excluded", "llm-summary-reporting",
+                    "gauge-value"):
+        assert not _css_rules(
+            css, rf"\.tile-(comfortable|compact|dense)\b[^{{}}]*{element}"), (
+            f"FV: a density rule selects {element}; every disclosure and "
+            "every value renders the same at every level")

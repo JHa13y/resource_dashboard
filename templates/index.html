@@ -160,11 +160,18 @@
        grid item, so it can never be squeezed into a column beside an engine
        card; its own density comes from the gauge type scale. */
     body.tile-compact #llm-cards-container,
-    body.tile-dense #llm-cards-container {
+    body.tile-dense #llm-cards-container,
+    body.tile-compact #fleet-llm-cards-container,
+    body.tile-dense #fleet-llm-cards-container {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-min-engine)), 1fr));
       gap: 16px;
     }
+
+    /* FV: the fleet view's engine grid. Same floor, same levels, same
+       Comfortable-is-a-block-stack rule as the per-system grid — the fleet
+       is its own view key for the density control, so its level is
+       independent of any box's. */
 
     .gpu-card {
       background: var(--card-bg);
@@ -252,6 +259,21 @@
     }
 
     .llama-header h2 { margin-bottom: 0; }
+
+    /* FV: the box name on a fleet engine card. It is the only thing that
+       tells two boxes running the same model apart without clicking, so it
+       leads the header and no density level hides it. It is also the
+       click-through affordance (the header selects that box's tab). */
+    .llm-sys {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--bg);
+      background: var(--accent);
+      border-radius: 999px;
+      padding: 2px 10px;
+    }
+
+    .llm-card[data-sys] .llama-header { cursor: pointer; }
 
     .llama-model {
       font-size: 0.85rem;
@@ -519,6 +541,15 @@
       <div id="fleet-strip"></div>
       <div class="chart-wrap" style="margin-top:16px;"><canvas id="fleetChart"></canvas></div>
     </div>
+
+    <!-- FV: the engine cards of EVERY box, full size, built by the same
+         LLMCard class a system tab uses (one renderer, so the W9/W10/W11
+         disclosures cannot exist in one view and be missing in the other).
+         Every label carries the box name and the header clicks through to
+         that box's tab. Rendered from `sysState` alone: this view issues no
+         request of its own, so adding a box costs one scrape on that box
+         rather than one more scrape per view. -->
+    <div class="gpu-section" id="fleet-llm-cards-container" style="margin-top:16px;"></div>
   </div>
 
   <!-- Per-system detail sections (hidden while the Fleet tab is selected) -->
@@ -576,7 +607,7 @@
   <template id="llm-card-template">
     <div class="card llm-card">
       <div class="llama-header">
-        <h2>Local LLM <span class="llm-name" style="display:none;font-weight:normal;font-size:0.9rem;color:#cbd5e1;"></span><span class="llm-backend" style="font-weight:normal;font-size:0.8rem;color:#94a3b8;"></span><span class="llm-fleet-excluded" style="display:none;font-weight:normal;font-size:0.75rem;color:#94a3b8;">· not in fleet total</span></h2>
+        <h2><span class="llm-sys" style="display:none;"></span>Local LLM <span class="llm-name" style="display:none;font-weight:normal;font-size:0.9rem;color:#cbd5e1;"></span><span class="llm-backend" style="font-weight:normal;font-size:0.8rem;color:#94a3b8;"></span><span class="llm-fleet-excluded" style="display:none;font-weight:normal;font-size:0.75rem;color:#94a3b8;">· not in fleet total</span></h2>
         <span class="llama-model llm-model">–</span>
         <span class="llm-status badge down">unreachable</span>
         <span class="llm-stalled badge down" style="display:none;">stalled</span>
@@ -757,6 +788,7 @@ function resizeAllCharts() {
   const charts = [fleetChart, memChart, cpuChart];
   for (const key of Object.keys(gpuCharts)) charts.push(gpuCharts[key]);
   for (const card of llmCards.values()) charts.push(card.chart);
+  for (const card of fleetLlmCards.values()) charts.push(card.chart);
   for (const chart of charts) {
     if (chart) chart.resize();
   }
@@ -1253,7 +1285,22 @@ function resetDetailCharts() {
   memChart.data.datasets[0].data = [];
   memChart.update('none');
   document.getElementById('gpu-container').innerHTML = '';
-  for (const k of Object.keys(gpuCharts)) delete gpuCharts[k];
+  /* destroy() BEFORE the reference is dropped. Emptying the map is the
+     shape the bug already had: Chart.js keeps every live instance in its
+     own registry, so forgetting the handle leaks the instance and its canvas
+     for the life of the page. Pre-existing and tolerable while one box owned
+     a handful of charts; with engine cards for every box on the landing view
+     tab switching is the common path, so the leak scales with boxes ×
+     engines. The same applies to the engine cards — `LLMCard.destroy()` is
+     the chart-first order the class documents (constructing a Chart on a
+     canvas that still owns one throws). */
+  for (const key of Object.keys(gpuCharts)) {
+    gpuCharts[key].destroy();
+    delete gpuCharts[key];
+  }
+  for (const card of llmCards.values()) card.destroy();
+  llmCards.clear();
+  llmCardsOwner = null;
 }
 
 /* Apply the selected view to the layout. Idempotent: run at load (the
@@ -1304,6 +1351,7 @@ function selectSystem(name) {
     updateTabs(systems);
     updateFleetStrip(systems);
     syncFleetChart();
+    renderFleetLlmCards();
     return;
   }
   const s = sysState.systems.get(name);
@@ -1315,7 +1363,7 @@ function selectSystem(name) {
     const sm = detailMetrics(name);
     if (sm) {
       updateSystem(sm);
-      updateGPUs(sm.gpus || []);
+      updateGPUs(name, sm.gpus || []);
       renderLLMCards();
       updateSwap(sm);
       updateHostHealth(sm);
@@ -1509,8 +1557,18 @@ function makeGpuChart(canvasId) {
   });
 }
 
-/* GPU chart registry – keyed by GPU index */
+/* GPU chart registry – keyed by the same per-system scope as the cards. */
 const gpuCharts = {};
+
+/* Every element id inside a GPU card is built here and looked up here.
+   `gpu.index` is unique WITHIN a host, so box A's GPU 0 and box B's GPU 0
+   produced the same ids; `getElementById` returns the FIRST match, so on the
+   fleet view (where every box's cards share the document) one box's card was
+   written with another box's numbers, or never rendered at all. Scoping the
+   id by system is what makes the two cards addressable separately. */
+function gpuScope(sysKey, index) {
+  return `${sysKey}-${index}`;
+}
 
 /* ------------------------------------------------------------------ */
 /* SSE connection                                                      */
@@ -1542,6 +1600,7 @@ source.onmessage = (e) => {
   if (sysState.selected === 'fleet') {
     updateFleetStrip(systems);
     syncFleetChart();
+    renderFleetLlmCards();
   } else {
     const s = sysState.systems.get(sysState.selected);
     if (s && s.metrics) {
@@ -1551,7 +1610,7 @@ source.onmessage = (e) => {
       const sm = detailMetrics(sysState.selected);
       if (sm) {
         updateSystem(sm);
-        updateGPUs(sm.gpus || []);
+        updateGPUs(sysState.selected, sm.gpus || []);
         // Card reconcile + gauge/chart refresh from the per-target buffers
         // (backend-switch resets are visible in the buffers already —
         // updateSystemEntry applied them before this call).
@@ -1564,6 +1623,7 @@ source.onmessage = (e) => {
     // rendered state; the tab's red dot carries the down signal.
   }
 };
+
 
 /* ------------------------------------------------------------------ */
 /* System gauges + charts                                              */
@@ -1623,16 +1683,19 @@ function updateSystem(m) {
 /* ------------------------------------------------------------------ */
 /* GPU cards (dynamic creation)                                        */
 /* ------------------------------------------------------------------ */
-function updateGPUs(gpus) {
+function updateGPUs(sysKey, gpus) {
   const container = document.getElementById('gpu-container');
 
   for (const gpu of gpus) {
-    let card = document.getElementById(`gpu-${gpu.index}`);
+    /* One scope per (system, index): see gpuScope(). Every id below is
+       built from it and every lookup reads it back. */
+    const scope = gpuScope(sysKey, gpu.index);
+    let card = document.getElementById(`gpu-${scope}`);
 
     /* Create card on first sight */
     if (!card) {
       card = document.createElement('div');
-      card.id = `gpu-${gpu.index}`;
+      card.id = `gpu-${scope}`;
       card.className = 'gpu-card';
 
       // The name carries the chip vendor + board/package vendor (e.g.
@@ -1644,46 +1707,46 @@ function updateGPUs(gpus) {
         <div class="gpu-header">
           <h3>${title}</h3>
           <div class="badges">
-            <span id="badge-hw-${gpu.index}" class="badge ok">HW Thermal</span>
-            <span id="badge-sw-${gpu.index}" class="badge ok">SW Thermal</span>
+            <span id="badge-hw-${scope}" class="badge ok">HW Thermal</span>
+            <span id="badge-sw-${scope}" class="badge ok">SW Thermal</span>
           </div>
         </div>
         <div class="gauges" style="margin-bottom:12px;">
           <div class="gauge">
-            <div class="gauge-value" id="gpu-util-${gpu.index}">–</div>
+            <div class="gauge-value" id="gpu-util-${scope}">–</div>
             <div class="gauge-label">Util %</div>
           </div>
           <div class="gauge">
-            <div class="gauge-value" id="gpu-mem-${gpu.index}">–</div>
-            <div class="gauge-label" id="gpu-mem-label-${gpu.index}">Mem %</div>
+            <div class="gauge-value" id="gpu-mem-${scope}">–</div>
+            <div class="gauge-label" id="gpu-mem-label-${scope}">Mem %</div>
           </div>
           <div class="gauge">
-            <div class="gauge-value" id="gpu-temp-${gpu.index}">–</div>
+            <div class="gauge-value" id="gpu-temp-${scope}">–</div>
             <div class="gauge-label">Temp °C</div>
           </div>
           <div class="gauge">
-            <div class="gauge-value" id="gpu-clock-${gpu.index}">–</div>
+            <div class="gauge-value" id="gpu-clock-${scope}">–</div>
             <div class="gauge-label">Clock MHz</div>
           </div>
           <div class="gauge">
-            <div class="gauge-value" id="gpu-power-${gpu.index}">–</div>
-            <div class="gauge-label" id="gpu-power-label-${gpu.index}">Power W</div>
+            <div class="gauge-value" id="gpu-power-${scope}">–</div>
+            <div class="gauge-label" id="gpu-power-label-${scope}">Power W</div>
           </div>
         </div>
         <div class="gpu-charts-grid">
-          <div class="chart-wrap"><canvas id="gpu-util-chart-${gpu.index}"></canvas></div>
+          <div class="chart-wrap"><canvas id="gpu-util-chart-${scope}"></canvas></div>
         </div>`;
       container.appendChild(card);
 
       /* Per-GPU combined chart */
-      gpuCharts[gpu.index] = makeGpuChart(`gpu-util-chart-${gpu.index}`);
+      gpuCharts[scope] = makeGpuChart(`gpu-util-chart-${scope}`);
     }
 
     /* Update gauges */
-    const utilEl  = document.getElementById(`gpu-util-${gpu.index}`);
-    const memEl   = document.getElementById(`gpu-mem-${gpu.index}`);
-    const tempEl  = document.getElementById(`gpu-temp-${gpu.index}`);
-    const clockEl = document.getElementById(`gpu-clock-${gpu.index}`);
+    const utilEl  = document.getElementById(`gpu-util-${scope}`);
+    const memEl   = document.getElementById(`gpu-mem-${scope}`);
+    const tempEl  = document.getElementById(`gpu-temp-${scope}`);
+    const clockEl = document.getElementById(`gpu-clock-${scope}`);
 
     /* Gauges: JetPack omits fields it cannot source (late boot, no sensor,
        N/A from nvidia-smi) — render '–' instead of 'undefined'. */
@@ -1701,7 +1764,7 @@ function updateGPUs(gpus) {
     clockEl.textContent = gpu.graphics_clock_mhz != null ? `${gpu.graphics_clock_mhz}` : '–';
 
     /* JetPack: the memory gauge shows the unified CPU/OS/GPU pool */
-    const memLabelEl = document.getElementById(`gpu-mem-label-${gpu.index}`);
+    const memLabelEl = document.getElementById(`gpu-mem-label-${scope}`);
     if (gpu.memory_unified === true) {
       memLabelEl.textContent = 'Unified mem %';
       memLabelEl.title = 'Shared system memory (CPU+OS+GPU)';
@@ -1710,8 +1773,8 @@ function updateGPUs(gpus) {
       memLabelEl.title = '';
     }
 
-    const powerEl = document.getElementById(`gpu-power-${gpu.index}`);
-    const powerLabelEl = document.getElementById(`gpu-power-label-${gpu.index}`);
+    const powerEl = document.getElementById(`gpu-power-${scope}`);
+    const powerLabelEl = document.getElementById(`gpu-power-label-${scope}`);
     if (gpu.power_w != null) {
       powerEl.textContent = `${gpu.power_w} W`;
       if (gpu.power_limit_w) {
@@ -1728,14 +1791,14 @@ function updateGPUs(gpus) {
     }
 
     /* Throttle badges */
-    const hwBadge = document.getElementById(`badge-hw-${gpu.index}`);
-    const swBadge = document.getElementById(`badge-sw-${gpu.index}`);
+    const hwBadge = document.getElementById(`badge-hw-${scope}`);
+    const swBadge = document.getElementById(`badge-sw-${scope}`);
     hwBadge.className = `badge ${gpu.throttle?.hw_thermal_slowdown ? 'active' : 'ok'}`;
     swBadge.className = `badge ${gpu.throttle?.sw_thermal_slowdown ? 'active' : 'ok'}`;
 
     /* Per-GPU combined chart */
     const label = nowLabel();
-    const gpuChart = gpuCharts[gpu.index];
+    const gpuChart = gpuCharts[scope];
     gpuChart.data.labels.push(label);
     gpuChart.data.datasets[0].data.push(gpu.utilization_pct);
     gpuChart.data.datasets[1].data.push(gpu.temperature_c);
@@ -1767,18 +1830,35 @@ const MODEL_LINE_COLORS = ['#a78bfa', '#f472b6', '#fbbf24', '#34d399',
    still owns one throws, and a throw inside the SSE tick would kill the
    whole handler) when their target or system goes away. */
 class LLMCard {
-  constructor(container) {
+  /* sysLabel: the BOX this card belongs to, shown in the header and
+     prefixed to every chart label. The detail view passes nothing (one box
+     owns the page); the fleet view passes the system name, because two boxes
+     running the same model have to be tellable apart without clicking, and
+     the chart tooltip/legend text IS the dataset label. */
+  constructor(container, sysLabel) {
+    this.sysLabel = sysLabel || null;
     this.root = document.getElementById('llm-card-template')
       .content.firstElementChild.cloneNode(true);
     this.q = sel => this.root.querySelector(sel);
     this.slotEls = new Map();
+    if (this.sysLabel) {
+      const sysEl = this.q('.llm-sys');
+      sysEl.textContent = this.sysLabel;
+      sysEl.style.display = '';
+      /* Click-through: the header selects that box's tab. The card is what
+         the reader is looking at; the tab row is at the top of the page. */
+      this.root.dataset.sys = this.sysLabel;
+      const header = this.q('.llama-header');
+      header.title = `Open the ${this.sysLabel} tab`;
+      header.addEventListener('click', () => selectSystem(this.sysLabel));
+    }
     container.appendChild(this.root); // in the DOM BEFORE chart construction
     this.chart = new Chart(this.q('.llm-chart'), {
       type: 'line',
       data: {
         labels: [],
         datasets: [{
-          label: 'Gen tokens/s',
+          label: this.chartLabel('Gen tokens/s'),
           data: [],
           borderColor: '#22d3ee',
           borderWidth: 2,
@@ -1801,6 +1881,12 @@ class LLMCard {
     });
   }
 
+  /* One place where a label gains the box name, so a fleet card cannot
+     have a named total line and an unnamed per-model line. */
+  chartLabel(text) {
+    return this.sysLabel ? `${this.sysLabel} · ${text}` : text;
+  }
+
   destroy() {
     this.chart.destroy();
     this.root.remove();
@@ -1821,7 +1907,7 @@ class LLMCard {
       const arr = h.perModel[model].slice(-nLabels);
       const pad = nLabels - arr.length;
       chart.data.datasets.push({
-        label: model,
+        label: this.chartLabel(model),
         data: (pad > 0 ? new Array(pad).fill(null) : []).concat(arr),
         borderColor: MODEL_LINE_COLORS[mi % MODEL_LINE_COLORS.length],
         borderWidth: 1.5,
@@ -2489,6 +2575,73 @@ function renderLLMCards() {
     // multi-target setups show each target's name.
     const showName = wanted.size > 1 || name !== 'primary';
     card.update(entry, showName ? name : null, s.llms.get(name));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Fleet engine cards (FV)                                             */
+/* ------------------------------------------------------------------ */
+/* The engine cards of EVERY box on the landing view, built by the same
+   LLMCard class a system tab uses. A second card implementation is how the
+   W9 exclusion badge, the W10 reporting suffix, the W11 saturation tooltip,
+   the W26 composed title and the W25 per-key note end up present in one view
+   and missing in the other, so there is exactly one renderer here and the
+   only thing the fleet does differently is name the box (LLMCard sysLabel).
+
+   NO SCRAPING. Every value comes out of `sysState`, which the one
+   `/events` feed already filled: `detailMetrics()` for the gauges (the
+   local box's full entries are the top-level payload, a peer's are its own
+   projection) and the per-target history buffers for the chart. A fleet view
+   that fetched per box would multiply scrape load against N boxes, which is
+   a bug against the fleet rather than a feature. */
+const fleetLlmCards = new Map();   // `${sys}/${target}` -> LLMCard
+
+/* The same entries the box's own tab renders, or [] when the box does not
+   scrape engines (--no-llama). */
+function fleetLlmEntries(sys) {
+  const dm = detailMetrics(sys);
+  if (!dm || dm.llm_enabled === false) return [];
+  return normalizeLlms(dm, sys);
+}
+
+function renderFleetLlmCards() {
+  const container = document.getElementById('fleet-llm-cards-container');
+  if (!container) return;
+  /* Sorted by box name so the grid order is stable across ticks and does
+     not depend on Map insertion order (which a reconnect can change).
+     Generic over N boxes: nothing here knows there are two. */
+  const wanted = new Map();
+  for (const sys of [...sysState.systems.keys()].sort()) {
+    const s = sysState.systems.get(sys);
+    /* Down past the hold: no card. The strip row keeps the box visible with
+       its red dot and the 'System unreachable' tooltip; inventing a card
+       here would have to invent a target name with it. */
+    if (!s || !s.metrics) continue;
+    const entries = fleetLlmEntries(sys);
+    // The header rule the detail view uses, so one card reads the same in
+    // both views: a single unnamed target keeps the plain header.
+    for (const entry of entries) {
+      const showName = entries.length > 1 || entry.name !== 'primary';
+      wanted.set(`${sys}/${entry.name}`, {
+        sys, entry, showName, tstate: s.llms.get(entry.name),
+      });
+    }
+  }
+  // Exit (chart FIRST), then enter, then update in place — same reconcile
+  // shape as renderLLMCards().
+  for (const [key, card] of [...fleetLlmCards]) {
+    if (!wanted.has(key)) {
+      card.destroy();
+      fleetLlmCards.delete(key);
+    }
+  }
+  for (const [key, w] of wanted) {
+    let card = fleetLlmCards.get(key);
+    if (!card) {
+      card = new LLMCard(container, w.sys);
+      fleetLlmCards.set(key, card);
+    }
+    card.update(w.entry, w.showName ? w.entry.name : null, w.tstate);
   }
 }
 
