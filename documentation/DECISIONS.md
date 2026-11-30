@@ -364,6 +364,26 @@ of them filed under a payload oddity until W33 read it back:
   the flapping half of that — `gpuIdentityFor` keeps the previous identity when
   a card that has already carried a real BDF reports none — but it does not
   make an unread BDF into a positive identification.
+- **The positional SCOPE was the defect (W36 item 1).** Keying the scope on
+  `index` meant the scope that stopped being answered was always the previous
+  tick's **last** entry, whoever it was, while the device that actually went
+  quiet was answered by its neighbour's entry. The per-scope hold therefore
+  discarded the dropped device instead of holding it, the surviving card kept the
+  departed device's trend series, and one device could appear on screen twice —
+  once live, once stale — under two titles. `gpuScope` is now
+  `` `${sysKey}-${gpuIdentity(gpu, index)}` ``: what this file logged as "the
+  real redesign" is the code, and a renumber can no longer move a card. **It
+  forbids** a positional scope key for a card that reports a BDF — and it
+  forbids trusting the fallback: for a card with no readable BDF the identity IS
+  the position, so the renumber hazard genuinely remains there, which is why
+  `gpuIsPositional` and `gpuIdentityFor` stay. A failed BDF read is resolved by
+  `gpuResolveIdentities`, which adopts the orphaned identity only when there is
+  exactly one unreadable entry, exactly one orphaned identity, and the two
+  entries carry the **same `name`**: one-and-one is also the signature of a
+  flapping read beside a genuine removal, and adopting on position alone would
+  hand a surviving card the identity — and the trend line — of a device that is
+  physically gone. No name is no evidence, and the entry then falls back to its
+  position with its own correct title.
 - **A tick that answers nothing about the GPUs is not a measurement (W34).**
   W33's reconcile read the raw tick, and the raw tick lies: both call sites
   collapse the payload with `sm.gpus || []`, so `[]`, `undefined` and a missing
@@ -384,9 +404,43 @@ of them filed under a payload oddity until W33 read it back:
 
 **It forbids:** continuing a trend line across a physical-identity change,
 re-introducing a create/update-only path into `updateGPUs`, and reconciling the
-GPU container against a tick that reported nothing. Keying GPU scope on
-the BDF outright is the real redesign and stays logged; the identity stamp is
-the mitigation, not the redesign.
+GPU container against a tick that reported nothing. W36 shipped the BDF-keyed
+scope this entry used to log as the redesign that had not happened, so the
+identity stamp is now the guard for the no-BDF fallback rather than the
+mechanism that caught a renumber.
+
+## A degraded GPU surface has one clock, and that clock is DOM-scoped
+
+**One clock per scope (W36).** The detail surface carried two staleness
+counters: a per-LIST one advanced by the ticks that answered nothing, and a
+per-scope one advanced by the ticks that answered a shorter list. For a scope
+already held on its own, a whole-surface gap therefore **lowered** its reported
+age — `answer(omit arc) → gap → answer(omit arc)` rendered `2 of 3` → `1 of 3`
+→ `2 of 3` — and because each counter only counted the other's ticks, an
+alternating answer/gap sequence kept a silent device on screen for about twice
+the bound its own tooltip advertised. A badge that runs backwards is worse than
+no badge: the operator reads the number as the measurement. There is one hold
+now, `gpuScopeHeld`, and one age site per surface (`held.ticks += 1`, twice in
+the file: the detail cards and the fleet strip), both bounded by the same
+`GPU_HOLD_TICKS`, so the bound the tooltip advertises is the bound the removal
+obeys. **It forbids:** a second staleness counter under any name, a bound that
+differs between the two surfaces, and ageing on a RENDER — `updateFleetStrip` is
+also called from `selectSystem('fleet')` with retained metrics, so a clock there
+degrades the GPU column in response to mouse clicks. `advanceFleetGpu` is driven
+by `onmessage` and nothing else.
+
+**The hold is DOM-scoped, so a tab switch discards real data (W36, stated
+plainly).** `resetGpuHold()` exists because holding the pre-switch list into the
+first tick back rebuilt N cards with correct titles, every gauge seeded `–`, an
+empty chart box and a stale badge — the held-tick skip refusing to write to
+elements that had never been written. That is the defect it closes. It is NOT a
+preservation mechanism: the held values live beside the container they were
+rendered into, so tabbing away during a 1–2 tick gap and back really does discard
+the held cards, and the create path re-seeds `–`. Defensible — a held card whose
+gauges were never written is a third rendering of "degraded" that neither
+troubleshooting.md nor this file describes — but the cost is data loss on a
+mouse click, and it should be read that way rather than as a reset that fixed
+something.
 
 - **The mixed `[{index: 1}, {no index}]` payload is a mislabelling defect, not
   a chart leak — and it is not reachable on this code (W33 corrects the W32

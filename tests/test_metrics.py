@@ -16820,6 +16820,13 @@ def test_w34_a_degraded_gpu_tick_holds_the_cards_instead_of_dropping_them():
     bounded and keyed on the system; a held tick marks the card and skips the
     gauges and the series; and an empty container says so out loud.
 
+    W36 item 2 re-spells two of these pins. The hold used to be TWO holds — a
+    per-list one with its own ``staleTicks`` beside the per-scope one — and the
+    list one is what made a held card's age run backwards across a whole-surface
+    gap. There is one clock now, so the bound, the system key and the reset all
+    live on ``gpuScopeHeld``; what each pin protects is unchanged, and
+    ``staleTicks`` is asserted ABSENT, because a second counter is the defect.
+
     **W34 M1:** reconcile against the raw tick → FAIL (the ``report.gpus`` pin
     in the W33 test, and the harness's hold scenarios).
     **W34 M2:** remove the hold (``if (false)``, or drop the branch) → FAIL
@@ -16845,19 +16852,31 @@ def test_w34_a_degraded_gpu_tick_holds_the_cards_instead_of_dropping_them():
         "W34: gpuTickUsable accepts a list a producer left half-built, so "
         "`gpus: [null]` is back to reconciling against a partial answer")
 
-    # The hold: bounded, per system, and reset by a real answer.
+    # The hold: bounded, per system, and reset by a real answer. W36 item 2
+    # collapsed the per-list hold into the per-scope one, so all three
+    # properties now live on the single clock.
     report = _js_block(code, "function gpuReport(")
-    assert re.search(r"gpuHeld\.staleTicks < GPU_HOLD_TICKS", report), (
+    assert re.search(r"if \(held\.ticks > GPU_HOLD_TICKS\) continue;", report), (
         "W34: the hold is unbounded, so a GPU that is genuinely gone never "
         "comes off the page")
-    assert re.search(r"if \(sysKey !== gpuHeld\.sysKey\)", report), (
+    assert re.search(r"if \(sysKey !== gpuScopeHeld\.sysKey\)", report), (
         "W34: the hold is not keyed on the system, so one box's cards can be "
         "held into another box's first tick")
-    assert re.search(r"gpuHeld = \{ sysKey, gpus: \w+, staleTicks: 0 \};", report), (
+    assert re.search(r"gpuScopeHeld = \{ sysKey, byScope: new Map\(\) \};", report), (
         "W34: a real answer does not reset the hold, so the bound counts "
         "degraded ticks since the page loaded rather than since the last one. "
         "W35 stores the MERGED answer (this tick's entries plus whatever is "
         "held per scope), so the property is the reset, not the identifier")
+    # ONE clock (W36 item 2). The second counter used to age the whole surface
+    # while the per-scope one aged one device, so a scope already held on its
+    # own saw its reported age DROP across a gap (`2 of 3` → `1 of 3` → `2 of
+    # 3`), and each counter only counted the other's ticks.
+    assert "staleTicks" not in code, (
+        "W36: a second staleness counter is back; a held card's age has to come "
+        "from the one per-scope clock, or the badge can run backwards")
+    assert code.count("held.ticks += 1") == 2, (
+        "W36: expected exactly two age sites — the detail surface and the fleet "
+        f"strip's, which are the two surfaces — found {code.count('held.ticks += 1')}")
 
     # A held card is a MARKED card: the LLM cards' badge language, not a new
     # one, and the gauges and the series are left alone (values held, not
@@ -16942,13 +16961,14 @@ def test_w34_a_failed_bdf_read_keeps_the_identity():
     assert re.search(r"const reported = gpuIdentity\(gpu, index\);", ident), (
         "W34: gpuIdentityFor no longer derives from gpuIdentity(), so the "
         "canonical BDF form the server dedupes on is no longer the key")
-    assert re.search(r"return unread && !gpuIsPositional\(previous\) "
-                     r"\? previous : reported;", ident), (
+    assert re.search(r"return gpuIsUnreadable\(reported\) && !gpuIsPositional\(previous\)",
+                     ident), (
         "W34: a card that has already reported a real BDF no longer keeps it "
         "when this tick reads none — one failed sysfs read is back to "
         "clearing the trend line twice")
-    assert "gpuIsPositional(reported)" in ident and "'unknown'" in ident, (
-        "W34: the unread test covers only one of the two ways a producer "
+    unread = _js_block(code, "function gpuIsUnreadable(")
+    assert "gpuIsPositional(identity)" in unread and "'unknown'" in unread, (
+        "W34/W36: the unread test covers only one of the two ways a producer "
         "reports no BDF (the AMD paths omit the key, pynvml writes "
         "'unknown'), so the other one still wipes the series")
 
@@ -16979,8 +16999,8 @@ def test_w35_the_gpu_hold_is_per_scope_not_per_list():
     answer (which is what keeps the reconcile off it) and reported through
     `staleFor`, the per-scope age the render loop reads for its marker; the
     bound is spent per scope, so a GPU that has genuinely gone still comes down
-    once; and the two compose — `gpuHeld` stores the MERGED list, so a
-    whole-surface gap holds whatever is held per scope instead of removing it.
+    once; and the two failure shapes compose — W36 item 2 made them ONE hold, so
+    a whole-surface gap ages whatever is held per scope instead of removing it.
 
     The behavioural half is executed by the tracked harness: three GPUs then two
     → the missing card is held with a stale badge; missing past the bound →
@@ -16988,10 +17008,15 @@ def test_w35_the_gpu_hold_is_per_scope_not_per_list():
     not reset (same physical device, same BDF).
 
     **W35 M1:** reconcile per LIST again (never consult the per-scope map) →
-    FAIL (`mutate=no-scope-hold`: the three-then-two scenario, the
-    return-from-gap scenario, and the re-timed W33 departed-GPU scenario).
-    **W35 M2:** never spend a per-scope hold → FAIL (`mutate=never-expire`: a
-    genuinely removed GPU stays on the page for the life of the tab).
+    FAIL. **Re-measured after W36 item 1** (`mutate=no-scope-hold`): 20 of the
+    harness's 34 scenarios, where the W35 docstring claimed 3. The list grew
+    because the scenarios did — W36 added nine — and because the per-scope map is
+    now the ONLY hold, so removing it also reddens every whole-surface hold
+    scenario the list-level hold used to cover. The three W35 named are still in
+    it, plus the middle-drop and first-drop scenarios, the strip scenario, and
+    every scenario that asserts a held card's identity.
+    **W35 M2:** never spend a per-scope hold → FAIL (`mutate=never-expire`: 6
+    scenarios, re-measured after W36 — the same composition reason).
     **Control:** any other positive `GPU_HOLD_TICKS` → GREEN; the bound is a
     tuning choice, only its existence and its per-scope keying are pinned."""
     code = _js_code(_read_index_html())
@@ -17023,14 +17048,21 @@ def test_w35_the_gpu_hold_is_per_scope_not_per_list():
         "its card and chart are still destroyed by the tick that stopped "
         "reporting it")
 
-    # The two holds compose: the list-level one holds the MERGED answer, so a
-    # whole-surface gap does not remove a scope that is inside its own hold.
-    assert re.search(r"gpuHeld = \{ sysKey, gpus: answer, staleTicks: 0 \};", report), (
-        "W35: the list-level hold no longer stores the merged answer, so a "
-        "degraded tick drops the scopes that were being held per scope")
-    assert re.search(r"return \{ gpus: gpuHeld\.gpus, staleFor: new Map\(", report), (
-        "W35: a whole-surface gap no longer marks every held scope stale, so "
-        "the W34 behaviour this composes with is gone")
+    # The two holds compose: W36 item 2 made them ONE, so the composition is
+    # structural now — a gap is an answer about NOTHING (an empty `answered`),
+    # which ages every held scope by one and appends all of them to the list the
+    # reconcile works from. Neither half can drop a per-scope-held device.
+    assert re.search(r"const answer = usable \? gpuResolveIdentities\(sysKey, gpus, "
+                     r"known\) : \[\];", report), (
+        "W36: a tick that answers nothing is no longer an empty answer, so the "
+        "reconcile is back to reading a gap as a measurement of the box")
+    assert re.search(r"const answered = new Map\(answer\.map\(", report), (
+        "W36: the answered set is no longer derived from the resolved answer, so "
+        "the reconcile and the render loop can disagree about which scopes exist")
+    assert re.search(r"return \{ gpus: answer, staleFor \};", report), (
+        "W36: the report no longer carries the merged list with the per-scope "
+        "ages, which is the only shape where one card can read stale while its "
+        "neighbour reads live")
 
     # The render loop reads the marker per scope, not per list.
     body = _js_block(code, "function updateGPUs(")
@@ -17161,11 +17193,12 @@ def test_w35_the_degraded_state_is_reachable_from_the_ticks_that_skip_update_gpu
     assert reset.index("innerHTML = ''") < reset.index("resetGpuHold();"), (
         "W35: the hold is dropped before the container is emptied")
     hold = _js_block(code, "function resetGpuHold(")
-    assert re.search(r"gpuHeld = \{ sysKey: null, gpus: \[\], staleTicks: 0 \};", hold), (
-        "W35: the list-level hold survives the reset")
     assert re.search(r"gpuScopeHeld = \{ sysKey: null, byScope: new Map\(\) \};", hold), (
-        "W35: the per-scope hold survives the reset, which is the half that "
-        "re-creates a card for a device nobody reported")
+        "W35: the hold survives the reset, which is the half that re-creates a "
+        "card for a device nobody reported")
+    assert re.search(r"gpuLastIdentity = \{ sysKey: null, byPosition: \[\] \};", hold), (
+        "W36: the resolved-identity memory survives the reset, so a card in box "
+        "B can adopt an identity box A orphaned")
 
 
 def test_w35_the_fleet_gpu_column_is_guarded_and_holds_like_the_detail_cards():
@@ -17183,15 +17216,29 @@ def test_w35_the_fleet_gpu_column_is_guarded_and_holds_like_the_detail_cards():
 
     Pinned: the column text is built in one helper that treats a non-object
     entry as a gap rather than a throw; the column is produced by
-    `fleetGpuColumn`, which holds the last answer per SYSTEM on the same
-    `gpuTickUsable` predicate and the same `GPU_HOLD_TICKS` bound as the detail
-    surface, and marks the held cell through the `title` attribute — the strip's
-    existing language for a partial total, because the grid columns are too
-    narrow for a badge.
+    `fleetGpuColumn`, which reads a hold keyed per system AND per SCOPE on the
+    same `gpuTickUsable` predicate, the same `gpuScope` key and the same
+    `GPU_HOLD_TICKS` bound as the detail surface, and marks the held cell
+    through the `title` attribute — the strip's existing language for a partial
+    total, because the grid columns are too narrow for a badge.
+
+    W36 item 3 re-spells most of these pins, because per-SYSTEM was one layer
+    too coarse for the case the hold exists for: a device-level dropout is a
+    usable tick, so the strip rendered a clean-looking `42%,11%` with no title
+    at all while the detail view held three cards, one stale. The clock also
+    moved out of the render into `advanceFleetGpu`, which only `onmessage`
+    drives — `selectSystem('fleet')` renders from RETAINED metrics, so ageing
+    where the row is drawn let mouse clicks burn the hold.
 
     **W35 M6:** render the raw tick with no hold and no guard → FAIL
     (`mutate=strip-raw`: the `gpus: [null]` scenario throws with
     `Cannot read properties of null`, which is the freeze).
+    **W36 M4:** the strip's bound diverges from the detail bound → FAIL
+    (`mutate=strip-bound`: the dropout scenario, on the tick the column blanks
+    while the card is still held).
+    **W36 M5:** age the clock where the row is rendered → FAIL
+    (`mutate=strip-clock-render`: the re-render scenario, and the two strip
+    scenarios that count ages).
     """
     code = _js_code(_read_index_html())
 
@@ -17203,27 +17250,206 @@ def test_w35_the_fleet_gpu_column_is_guarded_and_holds_like_the_detail_cards():
     assert "gpus.map(g => g.utilization_pct" not in code, (
         "W35: an unguarded GPU map is back in the template")
 
-    col = _js_block(code, "function fleetGpuColumn(")
-    assert re.search(r"if \(gpuTickUsable\(gpus\)\) \{", col), (
+    # The TICK half. W36: per scope, on the detail surface's own key, so one
+    # dropout is the same event on both surfaces.
+    tick = _js_block(code, "function advanceFleetGpu(")
+    assert re.search(r"gpuTickUsable\(gpus\) \? gpuResolveIdentities\(s\.name, "
+                     r"gpus, known\) : \[\]", tick), (
         "W35: the strip decides for itself what an answer is, so the two views "
         "can disagree about a degraded tick")
-    assert re.search(r"held\.ticks >= GPU_HOLD_TICKS", col), (
-        "W35: the strip's held column never expires, so a box that really lost "
-        "its GPUs keeps showing GPU numbers")
-    assert re.search(r"fleetGpuHeld\.set\(name,", col), (
+    assert re.search(r"gpuScope\(s\.name, gpu, position\)", tick), (
+        "W36: the strip is holding per system again, so a device-level dropout "
+        "is a usable tick to it and the row renders clean beside a stale card")
+    assert re.search(r"if \(held\.ticks > GPU_HOLD_TICKS\) continue;", tick), (
+        "W36: the strip's held column never expires, or it spends its bound on "
+        "a different tick than the detail cards — which is the disagreement "
+        "this item exists to remove")
+    assert re.search(r"fleetGpuHeld\.set\(s\.name, next\)", tick), (
         "W35: the held column is not keyed per system, so one box's GPUs can be "
         "shown against another box's row")
-    assert "GPU column not reported for" in col and "GPU_HOLD_TICKS} ticks" in col, (
+
+    # The RENDER half: it reads the clock and never ages it.
+    col = _js_block(code, "function fleetGpuColumn(")
+    assert "held.ticks += 1" not in col and "gpuTickUsable" not in col, (
+        "W36: the render ages the hold again, so clicking Fleet → a box → Fleet "
+        "burns it on data no tick touched")
+    assert "GPU not reported for" in col and "GPU_HOLD_TICKS} ticks" in col, (
         "W35: the held column carries no marker, so a held value and a live one "
         "render identically in the strip")
+    assert "h.gpu.name" in col, (
+        "W36: the marker does not name the devices that went quiet, so a reader "
+        "comparing the cell with the box's cards cannot tell which GPU the strip "
+        "thinks is missing")
 
     strip = _js_block(code, "function updateFleetStrip(")
-    assert re.search(r"const gpuCol = fleetGpuColumn\(s\.name, mm\.gpus \|\| \[\]\);",
-                     strip), (
-        "W35: the strip is back to reading the tick's `gpus` directly")
+    assert re.search(r"const gpuCol = fleetGpuColumn\(s\.name\);", strip), (
+        "W36: the strip is back to reading the tick's `gpus` directly")
+    assert "mm.gpus" not in strip, (
+        "W36: the render still reads the payload's GPUs, which is the half that "
+        "lets a render disagree with the clock")
     assert 'title="${gpuCol.title}"' in strip, (
         "W35: the GPU cell does not render its marker, so the strip holds "
         "silently and the detail cards do not")
+
+    # Where the clock is driven: the tick, not the view.
+    handler = _js_block(code, "source.onmessage = (e) => {")
+    assert re.search(r"advanceFleetGpu\(systems\);", handler), (
+        "W36: nothing advances the strip's clock on a payload, so the column's "
+        "age is a function of when the operator last looked at the fleet view")
+    assert "advanceFleetGpu" not in _js_block(code, "function selectSystem("), (
+        "W36: `selectSystem` advances the strip's clock again — it renders from "
+        "retained metrics, and a render is not a tick")
+
+
+def test_w36_the_gpu_scope_is_the_physical_card_not_its_position():
+    """W36 item 1 (STRUCTURAL): the scope is the card, so a renumber cannot move it.
+
+    W35's hold is per scope, and W35's scope was ```${sysKey}-${index}`` — the
+    position in a list that ``_merge_gpu_lists`` renumbers ``0..n-1`` on every
+    scrape. So the scope that stopped being answered was always the previous
+    tick's LAST entry, whoever it was, and the device that actually went quiet
+    was answered by its neighbour's entry: ``if (answered.has(scope)) continue;``
+    discarded the dropped device's held entry instead of holding it. On
+    ``[nv0, amd1, arc2]`` with the AMD chain failing the operator saw the RTX
+    live, "GPU 1 · Intel Arc B580" live and "GPU 2 · Intel Arc B580" STALE — the
+    R9700 gone with no marker, the Arc twice, and the R9700's trend cleared
+    twice inside one one-tick hiccup. Every W35 scenario dropped the LAST device,
+    which is the one position a positional key gets right by accident; six green
+    mutations and 24 green scenarios never asked the question.
+
+    DECISIONS logged "key GPU scope on the BDF outright is the real redesign".
+    This is that redesign, and `gpuIdentity` — the faithful `_normalize_bdf`
+    port that already existed and was unused for keying — is its key.
+
+    Pinned: `gpuScope` resolves through `gpuIdentity`, and takes the index
+    fallback ONLY for an identity that fails to identify (`gpuIsUnreadable`: the
+    `idx-` fallback, or pynvml's literal `unknown`, which would otherwise collide
+    two failed reads onto one scope); a failed BDF read does not move a card,
+    because `gpuResolveIdentities` adopts the orphaned identity — but only on
+    evidence (exactly one unreadable entry, exactly one orphaned identity, and
+    the SAME `name`), because one-and-one is also the signature of a flapping
+    read beside a genuine removal; the memory that makes the adoption sticky is
+    keyed on `sysKey` and reset with the hold; and `gpuIdentityFor` /
+    `gpuIsPositional` stay, as the guard for the fallback the adoption declines
+    to resolve — for a card with no readable BDF the identity IS the position
+    and the old hazard genuinely remains.
+
+    **W36 M1:** revert `gpuScope` to the index → FAIL (`mutate=index-scope`).
+    **W36 M2:** remove the adoption → FAIL (`mutate=no-adopt`: the two W34 flap
+    scenarios, which is the point — the naive one-liner re-opens them).
+    **W36 M3:** drop the name match → FAIL (`mutate=no-name-guard`).
+    """
+    code = _js_code(_read_index_html())
+
+    scope = _js_block(code, "function gpuScope(")
+    assert re.search(r"const identity = gpuIdentity\(gpu, index\);", scope), (
+        "W36: the scope is not derived from the physical identity, so a renumber "
+        "still moves a card and the dropped device is answered by its neighbour")
+    assert re.search(r"gpuIsUnreadable\(identity\) \? `idx-\$\{index\}` : identity",
+                     scope), (
+        "W36: gpuScope does not fall back to the index for an identity that "
+        "identifies nothing — `unknown` as a scope key collides every card whose "
+        "BDF read failed onto one card")
+    assert "${sysKey}-${index}" not in scope, (
+        "W36: the positional scope is back")
+
+    unread = _js_block(code, "function gpuIsUnreadable(")
+    assert "gpuIsPositional(identity)" in unread and "'unknown'" in unread, (
+        "W36: only one of the two ways a producer reports no BDF is treated as "
+        "unreadable")
+
+    # The guard against the guard: a failed read must not move a card, and must
+    # not borrow the identity of a card that is gone.
+    adopt = _js_block(code, "function gpuResolveIdentities(")
+    assert re.search(r"if \(unreadable\.length !== 1 \|\| orphaned\.length !== 1\) "
+                     r"return gpus\.slice\(\);", adopt), (
+        "W36: the adoption runs on an ambiguous tick, which is the double fault — "
+        "a flapping read beside a real removal")
+    assert re.search(r"if \(!name \|\| !orphaned\[0\]\.name \|\| name !== "
+                     r"orphaned\[0\]\.name\)", adopt), (
+        "W36: the adoption does not require the names to match, so a surviving "
+        "card can inherit the identity — and the trend line — of a device that "
+        "is physically gone. Position alone is not evidence")
+    assert re.search(r"!gpuIsUnreadable\(entry\.identity\) && "
+                     r"!reported\.includes\(entry\.identity\)", adopt), (
+        "W36: the orphaned set is not derived from the identities this tick still "
+        "answers for, so an adoption can target a card that is being reported")
+    assert re.search(r"pci_bus_id: orphaned\[0\]\.identity", adopt), (
+        "W36: the adopted identity is not written into the entry the scope, the "
+        "held record and the stamp are all resolved from, so the three can "
+        "disagree about which card this is")
+    # Both surfaces resolve a flapping read through the SAME function, or they
+    # disagree about a telemetry blip: the strip holds its own per-system record
+    # and passes it in, rather than running a second, looser rule.
+    strip = _js_block(code, "function advanceFleetGpu(")
+    assert re.search(r"gpuResolveIdentities\(s\.name, gpus, known\)", strip), (
+        "W36: the fleet strip resolves GPU identity by its own rule again, so one "
+        "failed BDF read shows as two values in the cell and one live card in the "
+        "detail view")
+
+    # The memory: per system, reset with the surface it belongs to.
+    assert re.search(r"let gpuLastIdentity = \{ sysKey: null, byPosition: \[\] \};",
+                     code), (
+        "W36: there is no per-system record of the last resolved identity, so a "
+        "failed BDF read has nothing to adopt and the card duplicates itself")
+    report = _js_block(code, "function gpuReport(")
+    assert "gpuLastIdentity = { sysKey, byPosition: answer.map(" in report, (
+        "W36: the identity memory is not refreshed from the merged answer, so a "
+        "read that fails twice in a row loses the identity it needs to adopt")
+    assert report.index("gpuResolveIdentities(sysKey, gpus, known)") < \
+        report.index("gpuLastIdentity = { sysKey, byPosition: answer.map("), (
+        "W36: the memory is overwritten before the adoption reads it")
+
+
+def test_w36_a_held_scope_has_one_clock_and_ages_on_ticks_not_renders():
+    """W36 item 2 (STRUCTURAL): one clock, for both failure shapes.
+
+    The detail surface had two staleness counters: `gpuHeld.staleTicks`, advanced
+    by the ticks that answered NOTHING, and `held.ticks`, advanced by the ticks
+    that answered a shorter list. For a scope already held on its own, a
+    whole-surface gap therefore LOWERED its reported age —
+    ``answer(omit arc) → gap → answer(omit arc)`` rendered ``2 of 3`` →
+    ``1 of 3`` → ``2 of 3`` — and because each counter only counted the other's
+    ticks, ``A G A G A G A`` kept a device that had stopped reporting on screen
+    for about 6 ticks while its own tooltip advertised a 3-tick bound. A badge
+    that runs backwards is worse than no badge: the operator reads the number as
+    the measurement.
+
+    Pinned here (the behavioural half is the harness's `W36 M3` scenario): the
+    second counter is GONE — `staleTicks` appears nowhere in the template — and
+    the one age site per surface is `held.ticks += 1`, twice in the file: the
+    detail surface and the fleet strip. Both read the same `GPU_HOLD_TICKS`, so
+    the bound the tooltip advertises is the bound the removal obeys.
+
+    **W36 M3 (control):** re-add a second counter under any name → the
+    `staleTicks`-absent pin or the two-age-sites pin FAILs.
+    """
+    code = _js_code(_read_index_html())
+    report = _js_block(code, "function gpuReport(")
+
+    # One loop ages both failure shapes: on a gap nothing is in `answered`, so
+    # every held scope ages; on a short answer only the dropped one does.
+    assert re.search(r"for \(const \[scope, held\] of gpuScopeHeld\.byScope\)",
+                     report), (
+        "W36: nothing walks the held scopes, so there is no single place the age "
+        "can advance once per tick")
+    aging = _js_block(report, "for (const [scope, held] of gpuScopeHeld.byScope)")
+    assert re.search(r"if \(answered\.has\(scope\)\) continue;", aging) \
+        and re.search(r"held\.ticks \+= 1;", aging) \
+        and aging.index("answered.has(scope)") < aging.index("held.ticks += 1"), (
+        "W36: the per-scope age is no longer advanced by the single reconcile "
+        "loop, which is where the second clock came from")
+    assert code.count("held.ticks += 1") == 2, (
+        "W36: expected exactly two age sites (detail surface + fleet strip), "
+        f"found {code.count('held.ticks += 1')}")
+    assert "staleTicks" not in code, (
+        "W36: a second staleness counter is back")
+    # The badge reads the same number the removal test obeys.
+    body = _js_block(code, "function updateGPUs(")
+    assert re.search(r"const heldTicks = report\.staleFor\.get\(scope\);", body) \
+        and re.search(r"if \(heldTicks\) continue;", body), (
+        "W36: the render no longer reads the per-scope age, so a held card can "
+        "extend its series or lose its marker")
 
 
 # The tracked harness (W34 item 4). `docs/` is gitignored, so the W33 harness
@@ -17232,38 +17458,68 @@ def test_w35_the_fleet_gpu_column_is_guarded_and_holds_like_the_detail_cards():
 # spellings. This one has no host dependency, so pytest can simply run it.
 _GPU_HARNESS = "documentation/evidence/w34_gpu_reconcile_harness.mjs"
 
-# The shapes W34 reasoned about and had never run, plus every shape W35 added
-# or re-timed. Each is a scenario name in the harness output, so a scenario
-# quietly deleted reddens this pin too — W34 logged that the list named 11 of 14
-# scenarios while the count was printed and never asserted, which is how the
-# departed-GPU case, the pynvml `"unknown"` case and the partial-answer case
-# could each have been deleted with the suite green.
+# EVERY scenario the harness runs, in the harness's own order. W34 logged that
+# the list named 11 of 14 scenarios while the count was printed and never
+# asserted, which is how the departed-GPU case, the pynvml `"unknown"` case and
+# the partial-answer case could each have been deleted with the suite green; the
+# test below now asserts the printed total against this list's length, so the
+# list cannot drift behind the scenarios again without a red test.
 _GPU_HARNESS_SHAPES = [
+    "departed GPU: held first, then down; chart destroyed, no spliced series",
     "gpus: [] on a box that has GPUs holds the cards, marked stale",
     "gpus missing from the payload holds the cards too",
     "gpus: undefined holds the cards too",
     "a GPU gone for longer than the hold is removed, once",
     "a card with no BDF at all (JetPack SoC) is stable, not a change",
     "BDF present → absent → present does not clear the series (W34)",
+    "pynvml's literal \"unknown\" BDF does not clear the series either",
     "one card at two domain widths is one card",
     "an uppercase BDF is the same card as a lowercase one",
     "function digits are kept: .1 twice is one card, .7 is another",
     "two entries resolving to one scope: one card, one chart, no leak",
     "gpus: [null] neither throws nor takes the cards down",
-    "departed GPU: held first, then down; chart destroyed, no spliced series",
     "one malformed entry among good ones holds the whole surface",
     # W35: the PARTIAL version of each failure — one device out of three, one
     # scope past its own bound, one card held while its siblings answer.
     "one of three GPUs missing from the next tick is held, not removed (W35)",
+    # W36 item 1: WHICH position the fixture drops. Every W35 scenario dropped
+    # the last device, the one position a positional key handled by accident.
+    "the MIDDLE GPU of three dropping out is the card that is held (W36)",
+    "the FIRST GPU of three dropping out is the card that is held (W36)",
     "a GPU missing past the per-scope hold is removed once (W35)",
     "a held scope that reports again keeps its card and its series (W35)",
+    "a device that returns after a gap gets one card and an unbroken series (W36)",
+    # W36 item 1's guard: a failed BDF read must not move a card, and must not
+    # borrow the identity of one that is gone.
+    "a flapping read beside a real removal names no card after a gone device (W36)",
+    "an unreadable entry does not adopt a DIFFERENT device's identity (W36)",
+    "two unreadable BDF reads in one tick do not collide on one scope (W36)",
     "a held throttle alarm is static, not pulsing (W35 M3)",
     "a held badge carries its age in its title (W35 M4)",
+    # W36 item 2: one clock, so the age never decreases and removal happens at
+    # the bound the badge advertises.
+    "a held scope ages once per tick, whichever kind of tick it was (W36 M3)",
     "a tick that never reaches updateGPUs marks the cards stale (W35)",
     "a container emptied mid-run renders the note, not shells (W35 M5)",
     "the first tick back from Fleet renders values, not dashes (W35)",
     "gpus: [null] does not freeze the fleet strip (W35 M6)",
     "a box that never reported GPUs shows a gap, not a held column (W35)",
+    # W36 item 3: the strip reads the same per-scope clock the cards do, and
+    # only a TICK ages it.
+    "a device dropout marks the fleet strip and the detail cards alike (W36 M4)",
+    "a flapping BDF read does not split the fleet column either (W36)",
+    "re-rendering the fleet strip does not burn the hold (W36 M5)",
+]
+
+# Every `mutate=` mode the harness implements. A mode that silently stopped
+# existing would print a PASS for a regression that was never re-applied, so the
+# list is asserted against the harness's own mode table below.
+_GPU_HARNESS_MUTATIONS = [
+    "raw-tick", "no-hold", "always-fallback", "no-scope-hold", "never-expire",
+    "pulse-held", "no-age", "hold-across-reset", "strip-raw",
+    # W36: the defect itself, its guard, and the two strip halves.
+    "index-scope", "no-adopt", "no-name-guard", "strip-bound",
+    "strip-clock-render",
 ]
 
 
@@ -17288,6 +17544,23 @@ def test_w34_evidence_harness_executes_the_gpu_surface():
 
     **W34 M6:** re-introduce the item 1 regression (reconcile against the raw
     tick) → FAIL, both here and in CI, from the tracked file alone.
+
+    **W36 M1:** `gpuScope` back to the positional index → FAIL (28 of 34
+    scenarios — the scope name is in every id, and the middle-drop, first-drop
+    and double-fault scenarios fail on BEHAVIOUR, not spelling).
+    **W36 M2:** remove the scope guard that keeps a failed BDF read on its own
+    card (`mutate=no-adopt`) → FAIL (3 scenarios: the two W34 flap scenarios —
+    the card duplicates itself and its series splits — and the fleet column,
+    which resolves the same read through the same function).
+    **W36 M3:** drop the name-match requirement (`mutate=no-name-guard`) → FAIL
+    (the unreadable entry rides a departed card's scope and trend line).
+    **W36 M4:** the strip's bound diverges from the detail bound
+    (`mutate=strip-bound`) → FAIL. **W36 M5:** age the strip's clock on the
+    render (`mutate=strip-clock-render`) → FAIL.
+
+    The red lists above were RE-MEASURED on this commit, not copied forward: the
+    W35 docstrings' counts were written against the positional scope and
+    `no-scope-hold` in particular is entangled with the defect item 1 removes.
     """
     root = Path(__file__).resolve().parent.parent
     harness = root / _GPU_HARNESS
@@ -17315,10 +17588,21 @@ def test_w34_evidence_harness_executes_the_gpu_surface():
     for shape in _GPU_HARNESS_SHAPES:
         assert shape in output, (
             f"W34: the harness no longer runs the {shape!r} shape")
+    # W36: the count is asserted, not printed-and-hoped. A scenario deleted from
+    # the harness used to be able to leave this list satisfied by the survivors.
+    total = re.search(r"(\d+)/(\d+) scenarios pass", output)
+    assert total and int(total.group(2)) == len(_GPU_HARNESS_SHAPES), (
+        f"W36: the harness runs {total and total.group(2)} scenarios and "
+        f"_GPU_HARNESS_SHAPES names {len(_GPU_HARNESS_SHAPES)}; one of the two "
+        "is lying about the evidence")
+    harness_src = harness.read_text(encoding="utf-8")
+    for mode in _GPU_HARNESS_MUTATIONS:
+        assert f"mode === '{mode}'" in harness_src, (
+            f"W36: {mode} is asserted as a mutation but the harness no longer "
+            "implements it — a mode that silently disappeared prints a PASS for "
+            "a regression that was never re-applied")
 
-    for mode in ("raw-tick", "no-hold", "always-fallback", "no-scope-hold",
-                 "never-expire", "pulse-held", "no-age", "hold-across-reset",
-                 "strip-raw"):
+    for mode in _GPU_HARNESS_MUTATIONS:
         bad_code, bad_out = run(f"mutate={mode}")
         assert bad_code != 0, (
             f"W34: mutate={mode} re-applies a known regression and the "

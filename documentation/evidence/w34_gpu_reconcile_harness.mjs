@@ -25,12 +25,14 @@
  * the reason the scenarios below are worth the bytes they cost:
  *   raw-tick         reconcile against the raw tick instead of the held list
  *                    (the W34 item 1 regression) → the hold scenarios FAIL.
- *   no-hold          delete the list-level hold: a degraded tick reconciles
- *                    against `[]`.
+ *   no-hold          held scopes are never carried into the render: a degraded
+ *                    tick reconciles against `[]`.
  *   always-fallback  restore the unconditional `idx-${index}` fallback (W34
- *                    item 2) → the BDF-flap scenarios FAIL.
- *   no-scope-hold    W35 M1: reconcile per LIST again — a scope missing from an
- *                    otherwise normal answer is removed on the spot.
+ *                    item 2), both halves — the stamp guard AND the W36 scope
+ *                    guard, since either one alone now covers the flap → the
+ *                    BDF-flap scenarios FAIL.
+ *   no-scope-hold    W35 M1: never consult the per-scope map → a device missing
+ *                    from an otherwise normal answer is removed on the spot.
  *   never-expire     W35 M2: never spend a per-scope hold → a GPU that really
  *                    has left stays on the page forever.
  *   pulse-held       W35 M3: drop the `held` modifier → a held card keeps
@@ -38,8 +40,22 @@
  *   no-age           W35 M4: no age on the held badge's title.
  *   hold-across-reset W35 M5: the reset forgets to drop the hold → returning
  *                    from Fleet renders `–`-with-badge shells.
- *   strip-raw        W35 M6: the fleet strip renders the raw tick with no hold
- *                    and no guard → `gpus: [null]` throws inside the render. */
+ *   strip-raw        W35 M6: the fleet strip takes the raw tick as an answer and
+ *                    the formatter loses its guard → `gpus: [null]` throws.
+ *   index-scope      W36 M1: `gpuScope` back to the positional index → the
+ *                    middle-drop and first-drop scenarios FAIL (the dropped
+ *                    device's neighbour is held in its place, under the
+ *                    neighbour's name).
+ *   no-adopt         W36 item 1's guard removed: a failed BDF read is left at
+ *                    its fallback identity → the W34 flap scenarios FAIL (the
+ *                    card duplicates itself and its series splits).
+ *   no-name-guard    W36: adoption stops requiring the name to match → an
+ *                    unreadable entry rides a departed card's scope and trend
+ *                    when the names disagree.
+ *   strip-bound      W36 M4: the strip's bound diverges from the detail bound →
+ *                    the column blanks a tick before the card comes down.
+ *   strip-clock-render W36 M5: the strip's clock advances on the RENDER instead
+ *                    of the tick → tab clicks burn the hold on unchanged data. */
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -76,10 +92,12 @@ let source = [
   declOf(html, 'function gpuIndex('),
   declOf(html, 'function gpuIdentity('),
   declOf(html, 'function gpuIsPositional('),
+  declOf(html, 'function gpuIsUnreadable('),
   declOf(html, 'function gpuIdentityFor('),
+  stmtOf(html, 'let gpuLastIdentity'),
+  declOf(html, 'function gpuResolveIdentities('),
   declOf(html, 'function gpuScope('),
   stmtOf(html, 'const GPU_HOLD_TICKS'),
-  stmtOf(html, 'let gpuHeld'),
   stmtOf(html, 'let gpuScopeHeld'),
   declOf(html, 'function gpuTickUsable('),
   declOf(html, 'function gpuReport('),
@@ -109,6 +127,7 @@ let source = [
   declOf(html, 'function partialKeyTitle('),
   stmtOf(html, 'const fleetGpuHeld'),
   declOf(html, 'function gpuColumnText('),
+  declOf(html, 'function advanceFleetGpu('),
   declOf(html, 'function fleetGpuColumn('),
   declOf(html, 'function updateFleetStrip('),
 ].join('\n');
@@ -130,13 +149,23 @@ if (mode === 'raw-tick') {
   mutate('report.gpus.map((gpu, position) => gpuScope(sysKey, gpu, position))',
     'gpus.map((gpu, position) => gpuScope(sysKey, gpu, position))');
 } else if (mode === 'no-hold') {
-  // The hold exists but never holds: a degraded tick answers "no GPUs".
-  mutate('if (gpuHeld.gpus.length && gpuHeld.staleTicks < GPU_HOLD_TICKS) {',
-    'if (false) {');
+  /* W36 re-shapes this mutation: item 2 collapsed the per-LIST hold into the
+     per-scope one, so "the hold exists but never holds" is now "a held scope is
+     never carried into the render" — the degraded tick reconciles against `[]`,
+     which is the W34 M2 regression in the unified shape. */
+  mutate('if (!answered.has(scope)) answer.push(held.gpu);',
+    'if (false) answer.push(held.gpu);');
 } else if (mode === 'always-fallback') {
-  // The W33 shape: whatever this tick reported IS the identity.
+  /* The W33 shape: whatever this tick reported IS the identity. W36 moved that
+     guard from the stamp to the SCOPE (`gpuResolveIdentities`), so removing the
+     stamp guard alone is now a no-op — the entry that reaches the render loop
+     already carries the resolved identity. This mode therefore removes both
+     halves of the guard, which is what "the fallback is unconditional" means in
+     the unified shape; `no-adopt` below isolates the scope half. */
   mutate('const identity = gpuIdentityFor(card, gpu, index);',
     'const identity = gpuIdentity(gpu, index);');
+  mutate('  const name = gpus[unreadable[0]].name;',
+    '  return gpus.slice();\n  const name = gpus[unreadable[0]].name;');
 } else if (mode === 'no-scope-hold') {
   // W35 M1: back to holding the LIST. The per-scope map is never consulted, so
   // a device missing from an otherwise normal answer is removed on the spot.
@@ -145,7 +174,9 @@ if (mode === 'raw-tick') {
 } else if (mode === 'never-expire') {
   // W35 M2: a per-scope hold that never spends — a genuinely removed GPU is
   // kept on the page for the life of the tab.
-  mutate('if (held.ticks > GPU_HOLD_TICKS) continue;', 'if (false) continue;');
+  mutate(`    if (held.ticks > GPU_HOLD_TICKS) continue;
+    staleFor.set(scope, held.ticks);`, `    if (false) continue;
+    staleFor.set(scope, held.ticks);`);
 } else if (mode === 'pulse-held') {
   // W35 M3: held alarms keep pulsing.
   mutate("${heldTicks ? ' held' : ''}", '');
@@ -157,16 +188,49 @@ if (mode === 'raw-tick') {
   // back rebuilds held cards into an emptied container.
   mutate('  resetGpuHold();\n', '');
 } else if (mode === 'strip-raw') {
-  // W35 M6: the pre-W35 strip — it renders whatever the tick carried, with no
-  // hold behind it and no guard on a non-object entry, so `gpus: [null]`
-  // throws inside the render that `onmessage` runs without a try/catch.
-  mutate('if (gpuTickUsable(gpus)) {', 'if (true) {');
+  // W35 M6: the pre-W35 strip — the raw tick is taken as an answer whatever it
+  // carries, and with the formatter's guard gone `gpus: [null]` throws inside
+  // the render that `onmessage` runs without a try/catch.
+  mutate('gpuTickUsable(gpus) ? gpuResolveIdentities(s.name, gpus, known) : []',
+    'gpus');
   mutate('gpus.map(g => g && g.utilization_pct != null',
     'gpus.map(g => g.utilization_pct != null');
+} else if (mode === 'index-scope') {
+  /* W36 M1: the defect this batch exists for — the scope is the position in
+     this tick's list again, so the scope that goes unanswered is the previous
+     tick's LAST entry and the dropped device is answered by its neighbour. */
+  mutate('return `${sysKey}-${gpuIsUnreadable(identity) ? `idx-${index}` : identity}`;',
+    'return `${sysKey}-${index}`;');
+} else if (mode === 'no-adopt') {
+  /* W36 item 1's guard: a failed BDF read is left on the fallback identity, so
+     the card moves scope for the duration of one bad sysfs read. */
+  mutate('  const name = gpus[unreadable[0]].name;',
+    '  return gpus.slice();\n  const name = gpus[unreadable[0]].name;');
+} else if (mode === 'no-name-guard') {
+  // W36: adopt on position alone — the double fault mislabels the survivor.
+  mutate('if (!name || !orphaned[0].name || name !== orphaned[0].name) {',
+    'if (false) {');
+} else if (mode === 'strip-bound') {
+  // W36 M4: the strip spends its bound one tick before the detail cards do.
+  mutate(`      if (held.ticks > GPU_HOLD_TICKS) continue;
+      next.set(scope, held);
+    }
+    if (next.size) fleetGpuHeld.set(s.name, next);`,
+    `      if (held.ticks >= GPU_HOLD_TICKS) continue;
+      next.set(scope, held);
+    }
+    if (next.size) fleetGpuHeld.set(s.name, next);`);
+} else if (mode === 'strip-clock-render') {
+  /* W36 M5: the clock advances where the strip is RENDERED. `selectSystem`
+     calls that with retained metrics, so Fleet → a box → Fleet ages a hold that
+     no tick touched. */
+  mutate('function updateFleetStrip(systems) {\n  const strip',
+    'function updateFleetStrip(systems) {\n  advanceFleetGpu(systems);\n  const strip');
 }
 if (mode && !['raw-tick', 'no-hold', 'always-fallback', 'no-scope-hold',
-  'never-expire', 'pulse-held', 'no-age', 'hold-across-reset', 'strip-raw']
-    .includes(mode)) {
+  'never-expire', 'pulse-held', 'no-age', 'hold-across-reset', 'strip-raw',
+  'index-scope', 'no-adopt', 'no-name-guard', 'strip-bound',
+  'strip-clock-render'].includes(mode)) {
   throw new Error(`unknown mutate mode ${mode}`);
 }
 
@@ -187,6 +251,13 @@ const arc = { name: 'Intel Arc B580', pci_bus_id: '0000:03:00.0',
 const tick = (...cards) => cards.map((c, i) => ({ ...c, index: i }));
 /* One fleet-strip row's payload, as `systems` carries it. */
 const sys = (metrics) => ({ name: 'nas', status: 'up', metrics });
+
+/* W36 item 1: the scope IS the card, so the ids read as the BDFs the server
+   dedupes on. Spelled out here rather than derived, so a scope that silently
+   changes shape is a diff in this file, not a mystery in the output. */
+const nvScope = 'nas-0001:00:00.0';
+const amdScope = 'nas-0000:e0:00.0';
+const arcScope = 'nas-0000:03:00.0';
 
 /* --- DOM + Chart stubs --------------------------------------------------- */
 function freshRun() {
@@ -274,9 +345,10 @@ function freshRun() {
   const sandbox = { document, Chart, console };
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
-  const [updateGPUs, markDegraded, resetSurface, renderStrip, holdTicks] =
+  const [updateGPUs, markDegraded, resetSurface, renderStrip, advanceStrip,
+    holdTicks] =
     vm.runInContext('[updateGPUs, markGpuSurfaceDegraded, resetDetailCharts, '
-      + 'updateFleetStrip, GPU_HOLD_TICKS]', sandbox);
+      + 'updateFleetStrip, advanceFleetGpu, GPU_HOLD_TICKS]', sandbox);
   /* Key-sorted, so a comparison does not depend on the order the ids happened
      to be registered in. */
   const sorted = (entries) => Object.fromEntries(
@@ -292,8 +364,12 @@ function freshRun() {
     degraded: () => markDegraded('nas'),
     /* The tab-switch reset (W35 item 3): the real `resetDetailCharts()`. */
     reset: () => resetSurface(),
-    /* The fleet strip, driven the way `onmessage` drives it. */
-    strip: (systems) => renderStrip(systems),
+    /* The fleet strip, driven the way `onmessage` drives it: the clock ages and
+       THEN the row renders (W36 item 3). */
+    strip: (systems) => { advanceStrip(systems); renderStrip(systems); },
+    /* …and the way `selectSystem('fleet')` drives it: a re-render off retained
+       metrics, which must NOT age anything. */
+    render: (systems) => renderStrip(systems),
     holdTicks,
     byId,
     charts,
@@ -334,6 +410,17 @@ function freshRun() {
         .map(([k, v]) => [k.slice('gpu-util-'.length), v.textContent])),
       titles: [...byId.entries()].filter(([k]) => k.startsWith('gpu-title-'))
         .map(([k, v]) => v.textContent).sort(),
+      /* The titles of the cards whose stale badge is SHOWING. W36 item 1: with
+         a positional scope the held card was the dropped device's NEIGHBOUR, so
+         the card count and the badge count were both right while the badge sat
+         on a card naming the wrong device — the operator's sentence "the card
+         that went stale is the R9700" is only checkable through this list. */
+      heldTitles: [...byId.entries()]
+        .filter(([k]) => k.startsWith('gpu-title-')
+          && byId.get(`gpu-stale-${k.slice('gpu-title-'.length)}`)
+          && byId.get(`gpu-stale-${k.slice('gpu-title-'.length)}`)
+            .style.display !== 'none')
+        .map(([, v]) => v.textContent).sort(),
       note: byId.has('no-gpu-note'),
       stamps: container.children
         .filter((c) => c.dataset.pci)
@@ -359,6 +446,14 @@ function gpuCell(cells) {
 /* --- Scenarios ----------------------------------------------------------- */
 /* Each returns a list of failure strings (empty = PASS). `v` is the view after
    the last step, `before` the view after the first. */
+/* The age a held badge advertises, or null when it carries none (W36 item 2:
+   the age is the thing the operator is told, so the scenarios assert it as a
+   number rather than re-deriving it from the DOM each time). */
+function badgeAge(view, scope) {
+  const m = /for (\d+) of (\d+) ticks/.exec(view.staleTitles[scope] || '');
+  return m ? Number(m[1]) : null;
+}
+
 const scenarios = [
   {
     name: 'departed GPU: held first, then down; chart destroyed, no spliced series',
@@ -366,18 +461,21 @@ const scenarios = [
       r.payload({ gpus: tick(amd) }); const held = r.view();
       for (let i = 0; i < 3; i++) r.payload({ gpus: tick(amd) });
       return [held, r.view()]; },
-    /* W35 re-times this W33 scenario, it does not drop it: the tick that stops
-       reporting a scope now HOLDS it (see the per-scope scenarios below), and
-       the W33 outcome — the card comes down, its chart is destroyed, and the
-       surviving line never splices two physical cards — is what the spent hold
-       produces. The `42` that would mean an RTX's samples bending into an
-       R9700's is still absent from every series here. */
+    /* W35 re-timed this W33 scenario; W36 FIXES it. This payload — drop the
+       FIRST device of two — is the one the positional scope got right by
+       accident only in its outcome, never in its labelling: it used to produce
+       two cards BOTH titled "AMD Radeon AI PRO R9700", because `_merge_gpu_lists`
+       renumbered the survivor onto the departed device's scope. The held card is
+       now the RTX that actually went quiet, named for the RTX, and the surviving
+       R9700's series runs through the whole episode without being cleared. */
     check: ([held, v]) => fail(held, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0, stale: ['nas-1'],
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`], destroyed: 0,
+      stale: [nvScope],
+      heldTitles: ['GPU 0 · NVIDIA GeForce RTX 3090'],
     }).concat(fail(v, {
-      cards: ['gpu-nas-0'], scopes: ['nas-0'], built: 2, destroyed: 1,
-      points: { 'nas-0': 4 }, util: { 'nas-0': '11,11,11,11' },
-      temp: { 'nas-0': '44,44,44,44' },
+      cards: [`gpu-${amdScope}`], scopes: [amdScope], built: 2, destroyed: 1,
+      points: { [amdScope]: 5 }, util: { [amdScope]: '11,11,11,11,11' },
+      temp: { [amdScope]: '44,44,44,44,44' },
       stale: [], note: false,
       titles: ['GPU 0 · AMD Radeon AI PRO R9700'],
     })),
@@ -387,19 +485,21 @@ const scenarios = [
     steps: (r) => { r.payload({ gpus: tick(nv, amd) }); const b = r.view();
       r.payload({ gpus: [] }); return [b, r.view()]; },
     check: ([b, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], scopes: ['nas-0', 'nas-1'],
-      built: 2, destroyed: 0, points: { 'nas-0': 1, 'nas-1': 1 },
-      util: { 'nas-0': '42', 'nas-1': '11' }, stale: ['nas-0', 'nas-1'],
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`],
+      scopes: [nvScope, amdScope],
+      built: 2, destroyed: 0, points: { [nvScope]: 1, [amdScope]: 1 },
+      util: { [nvScope]: '42', [amdScope]: '11' },
+      stale: [amdScope, nvScope],
       note: false,
-    }) .concat(same(v, b, 'stamps')),
+    }).concat(same(v, b, 'stamps')),
   },
   {
     name: 'gpus missing from the payload holds the cards too',
     steps: (r) => { r.payload({ gpus: tick(nv, amd) }); const b = r.view();
       r.payload({}); return [b, r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
-      points: { 'nas-0': 1, 'nas-1': 1 }, stale: ['nas-0', 'nas-1'],
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`], destroyed: 0,
+      points: { [nvScope]: 1, [amdScope]: 1 }, stale: [amdScope, nvScope],
       note: false,
     }),
   },
@@ -408,8 +508,8 @@ const scenarios = [
     steps: (r) => { r.payload({ gpus: tick(nv, amd) }); const b = r.view();
       r.payload({ gpus: undefined }); return [b, r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
-      points: { 'nas-0': 1, 'nas-1': 1 }, stale: ['nas-0', 'nas-1'],
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`], destroyed: 0,
+      points: { [nvScope]: 1, [amdScope]: 1 }, stale: [amdScope, nvScope],
       note: false,
     }),
   },
@@ -426,9 +526,11 @@ const scenarios = [
     name: 'a card with no BDF at all (JetPack SoC) is stable, not a change',
     steps: (r) => { const soc = [{ index: 0, name: 'Orin', utilization_pct: 5 }];
       r.raw(soc); r.raw(soc); return [r.view(), r.view()]; },
+    /* Its identity IS its position (`idx-0`), which is the fallback the W36
+       comment on gpuScope names as the residual hazard, not a bug to close. */
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0'], points: { 'nas-0': 2 }, built: 1, destroyed: 0,
-      stale: [], stamps: ['gpu-nas-0=idx-0'],
+      cards: ['gpu-nas-idx-0'], points: { 'nas-idx-0': 2 }, built: 1,
+      destroyed: 0, stale: [], stamps: ['gpu-nas-idx-0=idx-0'],
     }),
   },
   {
@@ -436,10 +538,15 @@ const scenarios = [
     steps: (r) => { r.payload({ gpus: tick(nv) });
       r.payload({ gpus: [{ index: 0, name: nv.name, utilization_pct: 60 }] });
       r.payload({ gpus: tick(nv) }); return [r.view(), r.view()]; },
+    /* W36 item 1 keys the scope on the identity, which would move this card to
+       `nas-idx-0` for the one tick its sysfs read failed — a second card for one
+       device and a trend split in two. `gpuResolveIdentities` is what keeps this
+       scenario's shape: ONE card, THREE points, no gap. Only the scope NAME
+       changed here, and it changed for every scenario in this file. */
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0'], points: { 'nas-0': 3 },
-      util: { 'nas-0': '42,60,42' }, built: 1, destroyed: 0, stale: [],
-      stamps: ['gpu-nas-0=0001:00:00.0'],
+      cards: [`gpu-${nvScope}`], points: { [nvScope]: 3 },
+      util: { [nvScope]: '42,60,42' }, built: 1, destroyed: 0, stale: [],
+      stamps: [`gpu-${nvScope}=0001:00:00.0`],
     }),
   },
   {
@@ -448,8 +555,9 @@ const scenarios = [
       r.payload({ gpus: [{ ...nv, pci_bus_id: 'unknown' }] });
       r.payload({ gpus: tick(nv) }); return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0'], points: { 'nas-0': 3 }, built: 1, destroyed: 0,
-      stamps: ['gpu-nas-0=0001:00:00.0'],
+      cards: [`gpu-${nvScope}`], points: { [nvScope]: 3 }, built: 1,
+      destroyed: 0, stale: [],
+      stamps: [`gpu-${nvScope}=0001:00:00.0`],
     }),
   },
   {
@@ -458,8 +566,8 @@ const scenarios = [
       r.payload({ gpus: tick({ ...nv, pci_bus_id: '1:00:00.0' }) });
       return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0'], points: { 'nas-0': 2 }, built: 1, destroyed: 0,
-      stamps: ['gpu-nas-0=0001:00:00.0'],
+      cards: [`gpu-${nvScope}`], points: { [nvScope]: 2 }, built: 1,
+      destroyed: 0, stamps: [`gpu-${nvScope}=0001:00:00.0`],
     }),
   },
   {
@@ -467,8 +575,8 @@ const scenarios = [
     steps: (r) => { r.payload({ gpus: tick({ ...amd, pci_bus_id: '0000:E0:00.0' }) });
       r.payload({ gpus: tick(amd) }); return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0'], points: { 'nas-0': 2 }, built: 1, destroyed: 0,
-      stamps: ['gpu-nas-0=0000:e0:00.0'],
+      cards: [`gpu-${amdScope}`], points: { [amdScope]: 2 }, built: 1,
+      destroyed: 0, stamps: [`gpu-${amdScope}=0000:e0:00.0`],
     }),
   },
   {
@@ -478,21 +586,33 @@ const scenarios = [
       const b = r.view();
       r.payload({ gpus: tick({ ...amd, pci_bus_id: '0000:e0:00.7' }) });
       return [b, r.view()]; },
-    check: ([b, v]) => (b.points['nas-0'] === 2 ? []
-      : [`the two identical .1 ticks cleared the series: ${b.points['nas-0']}`])
-      .concat(fail(v, { cards: ['gpu-nas-0'], points: { 'nas-0': 1 }, built: 1,
-        destroyed: 0, stamps: ['gpu-nas-0=0000:e0:00.7'] })),
+    /* W36 re-times this one: under the positional scope `.7` landed on `.1`'s
+       scope, so the scenario pinned "same card, series cleared". `.7` is a
+       DIFFERENT card, so it now gets its own card and its own first point, and
+       the `.1` card is held and marked like any device that stopped reporting.
+       Nothing splices either way, which is what the scenario was ever for. */
+    check: ([b, v]) => (b.points['nas-0000:e0:00.1'] === 2 ? []
+      : [`the two identical .1 ticks cleared the series: ${b.points['nas-0000:e0:00.1']}`])
+      .concat(fail(v, {
+        cards: ['gpu-nas-0000:e0:00.1', 'gpu-nas-0000:e0:00.7'],
+        points: { 'nas-0000:e0:00.1': 2, 'nas-0000:e0:00.7': 1 }, built: 2,
+        destroyed: 0, stale: ['nas-0000:e0:00.1'],
+        heldTitles: ['GPU 0 · AMD Radeon AI PRO R9700'],
+        stamps: ['gpu-nas-0000:e0:00.1=0000:e0:00.1',
+          'gpu-nas-0000:e0:00.7=0000:e0:00.7'],
+      })),
   },
   {
     name: 'two entries resolving to one scope: one card, one chart, no leak',
     steps: (r) => { r.raw([{ index: 1, name: 'A', utilization_pct: 1 },
       { name: 'B', utilization_pct: 2 }]); return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-1'], scopes: ['nas-1'], built: 1, destroyed: 0,
+      cards: ['gpu-nas-idx-1'], scopes: ['nas-idx-1'], built: 1, destroyed: 0,
       /* W32's finding, kept honest: the second entry writes its gauges into
-         the card the loop just made for the first, so the one chart carries
-         both samples. Mislabelling, not a chart leak. */
-      points: { 'nas-1': 2 },
+         the card the loop just made, so the one chart carries both samples.
+         Mislabelling, not a chart leak — and with the scope keyed on the
+         identity it is still reachable, because neither entry has a BDF. */
+      points: { 'nas-idx-1': 2 },
     }),
   },
   {
@@ -501,8 +621,8 @@ const scenarios = [
       r.payload({ gpus: [null] }); r.payload({ gpus: tick(nv, amd) });
       return [b, r.view()]; },
     check: ([b, v]) => same(v, b, 'cards').concat(fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
-      points: { 'nas-0': 2, 'nas-1': 2 }, stale: [], note: false,
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`], destroyed: 0,
+      points: { [nvScope]: 2, [amdScope]: 2 }, stale: [], note: false,
     })),
   },
   {
@@ -510,23 +630,72 @@ const scenarios = [
     steps: (r) => { r.payload({ gpus: tick(nv, amd) }); const b = r.view();
       r.payload({ gpus: [nv, null] }); return [b, r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
-      points: { 'nas-0': 1, 'nas-1': 1 }, stale: ['nas-0', 'nas-1'],
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`], destroyed: 0,
+      points: { [nvScope]: 1, [amdScope]: 1 }, stale: [amdScope, nvScope],
     }),
   },
-  /* ---- W35 item 1: the hold is per SCOPE, because GPUs fail per device ---- */
+  /* ---- W35 item 1 / W36 item 1: the hold is per SCOPE, and the scope is the
+     CARD. Every scenario below says which position in the list it drops,
+     because dropping the last one is the only case a positional key got
+     right — that is the question W35's fixture set never asked. ---- */
   {
     name: 'one of three GPUs missing from the next tick is held, not removed (W35)',
+    /* Drops the LAST device — the position the positional scope handled by
+       accident, kept so the accident stays visible next to the two that follow. */
     steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
       r.payload({ gpus: tick(nv, amd) }); return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1', 'gpu-nas-2'],
-      scopes: ['nas-0', 'nas-1', 'nas-2'], built: 3, destroyed: 0,
-      /* The two cards that answered moved on; the one that did not is held at
-         its last sample and marked — and only it is marked. */
-      points: { 'nas-0': 2, 'nas-1': 2, 'nas-2': 1 },
-      util: { 'nas-0': '42,42', 'nas-1': '11,11', 'nas-2': '7' },
-      stale: ['nas-2'], note: false,
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, `gpu-${arcScope}`],
+      scopes: [nvScope, amdScope, arcScope], built: 3, destroyed: 0,
+      points: { [nvScope]: 2, [amdScope]: 2, [arcScope]: 1 },
+      util: { [nvScope]: '42,42', [amdScope]: '11,11', [arcScope]: '7' },
+      stale: [arcScope],
+      heldTitles: ['GPU 2 · Intel Arc B580'],
+      note: false,
+    }),
+  },
+  {
+    name: 'the MIDDLE GPU of three dropping out is the card that is held (W36)',
+    /* Drops the MIDDLE device: `[nv0, amd1, arc2]` → `[nv0, arc1]`. The
+       positional scope answered `nas-2` with the Arc's own entry, so the Arc
+       appeared twice — once live, once stale — the R9700 vanished with no
+       marker at all, and the R9700's trend was cleared twice inside one
+       one-tick hiccup. */
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick(nv, arc) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, `gpu-${arcScope}`],
+      scopes: [nvScope, amdScope, arcScope], built: 3, destroyed: 0,
+      points: { [nvScope]: 2, [amdScope]: 1, [arcScope]: 2 },
+      util: { [nvScope]: '42,42', [amdScope]: '11', [arcScope]: '7,7' },
+      /* One card per physical device, the quiet one is the AMD, and the Arc is
+         named ONCE. `titles` is asserted on THIS view — the held one — because
+         the duplicate-name symptom never reached the harness while only the
+         final view was read. */
+      stale: [amdScope],
+      heldTitles: ['GPU 1 · AMD Radeon AI PRO R9700'],
+      titles: ['GPU 0 · NVIDIA GeForce RTX 3090',
+        'GPU 1 · AMD Radeon AI PRO R9700', 'GPU 1 · Intel Arc B580'],
+      note: false,
+    }),
+  },
+  {
+    name: 'the FIRST GPU of three dropping out is the card that is held (W36)',
+    /* Drops the FIRST device, which renumbers BOTH survivors: the positional
+       scope put the hold on `nas-2` (the Arc) while the RTX that actually went
+       quiet was answered by the AMD's entry. */
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick(amd, arc) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, `gpu-${arcScope}`],
+      scopes: [nvScope, amdScope, arcScope], built: 3, destroyed: 0,
+      points: { [nvScope]: 1, [amdScope]: 2, [arcScope]: 2 },
+      util: { [nvScope]: '42', [amdScope]: '11,11', [arcScope]: '7,7' },
+      stale: [nvScope],
+      heldTitles: ['GPU 0 · NVIDIA GeForce RTX 3090'],
+      titles: ['GPU 0 · AMD Radeon AI PRO R9700',
+        'GPU 0 · NVIDIA GeForce RTX 3090', 'GPU 1 · Intel Arc B580'],
+      note: false,
     }),
   },
   {
@@ -536,10 +705,11 @@ const scenarios = [
       const b = r.view();
       r.payload({ gpus: tick(nv, amd) }); return [b, r.view()]; },
     check: ([b, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1'], scopes: ['nas-0', 'nas-1'],
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`],
+      scopes: [nvScope, amdScope],
       built: 3, destroyed: 1, stale: [], note: false,
       /* The two siblings were never interrupted: six samples, no gap. */
-      points: { 'nas-0': 6, 'nas-1': 6 },
+      points: { [nvScope]: 6, [amdScope]: 6 },
     }).concat(same(v, b, 'destroyed')),
   },
   {
@@ -548,18 +718,114 @@ const scenarios = [
       r.payload({ gpus: tick(nv, amd) });
       r.payload({ gpus: tick(nv, amd, arc) }); return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0', 'gpu-nas-1', 'gpu-nas-2'], built: 3, destroyed: 0,
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, `gpu-${arcScope}`],
+      built: 3, destroyed: 0,
       /* Same physical device, same BDF, so the trend continues through the gap
          rather than restarting — and the marker is off everywhere again. */
-      points: { 'nas-0': 3, 'nas-1': 3, 'nas-2': 2 },
-      util: { 'nas-0': '42,42,42', 'nas-1': '11,11,11', 'nas-2': '7,7' },
+      points: { [nvScope]: 3, [amdScope]: 3, [arcScope]: 2 },
+      util: { [nvScope]: '42,42,42', [amdScope]: '11,11,11', [arcScope]: '7,7' },
       stale: [],
-      staleTitles: { 'nas-0': '', 'nas-1': '', 'nas-2': '' },
-      stamps: ['gpu-nas-0=0001:00:00.0', 'gpu-nas-1=0000:e0:00.0',
-        'gpu-nas-2=0000:03:00.0'],
+      staleTitles: { [arcScope]: '', [amdScope]: '', [nvScope]: '' },
+      stamps: [`gpu-${arcScope}=0000:03:00.0`, `gpu-${amdScope}=0000:e0:00.0`,
+        `gpu-${nvScope}=0001:00:00.0`],
     }),
   },
-  /* ---- W35 item 2: held state is static, and it says how old it is ---- */
+  {
+    name: 'a device that returns after a gap gets one card and an unbroken series (W36)',
+    /* The same return, from the MIDDLE drop — the shape whose W35 counterpart
+       could not tell a reused card from a renumbered one. Exactly one card per
+       physical device afterwards, and the returning card's series is the one it
+       already had (2 samples across 3 ticks: the gap tick extends nothing), NOT
+       a fresh line. */
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick(nv, arc) });
+      r.payload({ gpus: tick(nv, amd, arc) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, `gpu-${arcScope}`],
+      scopes: [nvScope, amdScope, arcScope], built: 3, destroyed: 0,
+      points: { [nvScope]: 3, [amdScope]: 2, [arcScope]: 3 },
+      util: { [nvScope]: '42,42,42', [amdScope]: '11,11', [arcScope]: '7,7,7' },
+      stale: [],
+      stamps: [`gpu-${arcScope}=0000:03:00.0`, `gpu-${amdScope}=0000:e0:00.0`,
+        `gpu-${nvScope}=0001:00:00.0`],
+    }),
+  },
+  /* ---- W36 item 1's guard: a FAILED BDF read must not move a card, and must
+     not borrow a card that is gone. ---- */
+  {
+    name: 'a flapping read beside a real removal names no card after a gone device (W36)',
+    /* The double fault: the RTX's BDF read fails AND the Arc is genuinely gone.
+       That is one unreadable entry and TWO orphaned identities, so nothing is
+       adopted — the flapping device lands on its positional fallback with its
+       OWN name, and the departed Arc is held and marked. What must not happen
+       either way is a card whose header names a device whose numbers it is not
+       showing, which is why every gauge is pinned here. */
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick({ ...nv, pci_bus_id: undefined, utilization_pct: 99 },
+        amd) });
+      return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, `gpu-${arcScope}`,
+        'gpu-nas-idx-0'],
+      stale: [arcScope, nvScope],
+      heldTitles: ['GPU 0 · NVIDIA GeForce RTX 3090', 'GPU 2 · Intel Arc B580'],
+      /* The Arc's card reads the Arc's last value; the held RTX reads the
+         RTX's; the live RTX fallback card reads the 99 this tick reported. */
+      gauges: { [arcScope]: '7%', [amdScope]: '11%', [nvScope]: '42%',
+        'nas-idx-0': '99%' },
+      titles: ['GPU 0 · NVIDIA GeForce RTX 3090',
+        'GPU 0 · NVIDIA GeForce RTX 3090', 'GPU 1 · AMD Radeon AI PRO R9700',
+        'GPU 2 · Intel Arc B580'],
+    }),
+  },
+  {
+    name: 'an unreadable entry does not adopt a DIFFERENT device\'s identity (W36)',
+    /* One unreadable entry, exactly one orphaned identity — and the names
+       disagree: the Orin never had a BDF and the RTX is gone. Position alone
+       would ride the Orin onto the departed RTX's scope, inheriting its trend
+       line and leaving the RTX unheld and unmarked. The name is the evidence,
+       and it is absent here, so the Orin stays where it was. */
+    steps: (r) => { r.raw([{ index: 0, name: 'Orin', utilization_pct: 5 },
+      { ...nv, index: 1 }]);
+      r.raw([{ index: 0, name: 'Orin', utilization_pct: 6 }]);
+      return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: ['gpu-nas-idx-0', `gpu-${nvScope}`],
+      stale: [nvScope],
+      heldTitles: ['GPU 1 · NVIDIA GeForce RTX 3090'],
+      gauges: { [nvScope]: '42%', 'nas-idx-0': '6%' },
+      /* The Orin's series is its own two samples, not the RTX's history with
+         an Orin point appended. */
+      points: { 'nas-idx-0': 2, [nvScope]: 1 },
+      titles: ['GPU 0 · Orin', 'GPU 1 · NVIDIA GeForce RTX 3090'],
+    }),
+  },
+  {
+    name: 'two unreadable BDF reads in one tick do not collide on one scope (W36)',
+    /* `unknown` is pynvml's literal for a failed read, not a BDF: two cards
+       whose reads both failed would share the scope `nas-unknown` and one would
+       write into the other's card. Both fall back to their own index instead —
+       still the documented positional hazard, still two distinct cards. */
+    steps: (r) => { r.payload({ gpus: tick(nv, amd) });
+      r.payload({ gpus: [{ ...nv, pci_bus_id: 'unknown', utilization_pct: 43 },
+        { ...amd, pci_bus_id: undefined, utilization_pct: 12 }] });
+      return [r.view(), r.view()]; },
+    check: ([, v]) => {
+      const problems = v.scopes.includes('nas-unknown')
+        ? ['two failed BDF reads collided on the scope nas-unknown'] : [];
+      return problems.concat(fail(v, {
+        cards: [`gpu-${nvScope}`, `gpu-${amdScope}`, 'gpu-nas-idx-0',
+          'gpu-nas-idx-1'],
+        scopes: [nvScope, amdScope, 'nas-idx-0', 'nas-idx-1'],
+        built: 4, destroyed: 0,
+        stale: [amdScope, nvScope],
+        gauges: { [amdScope]: '11%', [nvScope]: '42%', 'nas-idx-0': '43%',
+          'nas-idx-1': '12%' },
+      }));
+    },
+  },
+  /* ---- W35 item 2 / W36 item 2: held state is static, says how old it is,
+     and says it with ONE clock. ---- */
   {
     name: 'a held throttle alarm is static, not pulsing (W35 M3)',
     steps: (r) => {
@@ -568,14 +834,15 @@ const scenarios = [
       r.payload({ gpus: [] }); return [b, r.view()];
     },
     check: ([b, v]) => fail(b, {
-      badges: { 'badge-hw-nas-0': 'badge active', 'badge-sw-nas-0': 'badge ok' },
+      badges: { [`badge-hw-${nvScope}`]: 'badge active',
+        [`badge-sw-${nvScope}`]: 'badge ok' },
     }).concat(fail(v, {
       /* `badge active` is `animation: pulse 1.2s infinite`; `.held` is what
          takes the pulse off. The colour stays — which throttle was lit when
          the numbers stopped arriving is still worth reading. */
-      badges: { 'badge-hw-nas-0': 'badge active held',
-        'badge-sw-nas-0': 'badge ok held' },
-      stale: ['nas-0'],
+      badges: { [`badge-hw-${nvScope}`]: 'badge active held',
+        [`badge-sw-${nvScope}`]: 'badge ok held' },
+      stale: [nvScope],
     })),
   },
   {
@@ -587,15 +854,47 @@ const scenarios = [
       const problems = [];
       const says = (title, n) => typeof title === 'string'
         && title.includes(`for ${n} of ${hold} ticks`);
-      if (!says(b.staleTitles['nas-0'], 1)) {
-        problems.push(`first held tick: ${JSON.stringify(b.staleTitles['nas-0'])}`);
+      if (!says(b.staleTitles[nvScope], 1)) {
+        problems.push(`first held tick: ${JSON.stringify(b.staleTitles[nvScope])}`);
       }
       /* The age has to ADVANCE, or "three ticks ago" and "a while ago" are the
          same sentence — the complaint the LLM card's title already answers. */
-      if (!says(v.staleTitles['nas-0'], 2)) {
-        problems.push(`second held tick: ${JSON.stringify(v.staleTitles['nas-0'])}`);
+      if (!says(v.staleTitles[nvScope], 2)) {
+        problems.push(`second held tick: ${JSON.stringify(v.staleTitles[nvScope])}`);
       }
-      return problems.concat(fail(v, { stale: ['nas-0'] }));
+      return problems.concat(fail(v, { stale: [nvScope] }));
+    },
+  },
+  {
+    name: 'a held scope ages once per tick, whichever kind of tick it was (W36 M3)',
+    /* Two clocks made the badge lie. The degraded branch stamped every scope
+       with the LIST-level counter and never advanced the per-scope one, so a
+       scope already held on its own saw its age go DOWN across a whole-surface
+       gap (`2 of 3` → `1 of 3` → `2 of 3`); and because each counter only
+       counted the other's ticks, `answer, gap, answer, gap, …` kept a device
+       that had stopped reporting on screen for roughly twice the bound its own
+       tooltip advertises. One clock: the age advances by one per tick, and the
+       tick the badge calls the bound is the tick the card comes down. */
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick(nv, amd) }); const a1 = badgeAge(r.view(), arcScope);
+      r.payload({ gpus: tick(nv, amd) }); const a2 = badgeAge(r.view(), arcScope);
+      r.payload({ gpus: [] }); const gap = r.view();
+      const a3 = badgeAge(gap, arcScope);
+      r.payload({ gpus: tick(nv, amd) }); return [a1, a2, a3, gap, r.view()]; },
+    check: ([a1, a2, a3, gap, v]) => {
+      const problems = [];
+      if (a1 !== 1 || a2 !== 2 || a3 !== 3) {
+        problems.push(`ages across answer/answer/gap: ${a1}, ${a2}, ${a3}`);
+      }
+      if (badgeAge(gap, arcScope) !== 3) {
+        problems.push(`the gap did not age the held scope: ${badgeAge(gap, arcScope)}`);
+      }
+      /* Removal at the advertised bound: the 4th tick that does not answer for
+         the scope is the one that takes it down, not the 6th or 7th. */
+      return problems.concat(fail(v, {
+        cards: [`gpu-${nvScope}`, `gpu-${amdScope}`],
+        scopes: [nvScope, amdScope], built: 3, destroyed: 1, stale: [],
+      }));
     },
   },
   {
@@ -606,8 +905,8 @@ const scenarios = [
       return [b, m, r.view()]; },
     check: ([b, m, v]) => same(m, b, 'cards').concat(same(m, b, 'util'))
       .concat(same(m, b, 'points'))
-      .concat(fail(m, { cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
-        stale: ['nas-0', 'nas-1'], note: false }))
+      .concat(fail(m, { cards: [`gpu-${nvScope}`, `gpu-${amdScope}`],
+        destroyed: 0, stale: [amdScope, nvScope], note: false }))
       /* The hold advances on ticks, not on renders — so a surface that keeps
          answering nothing still comes down, and says so. */
       .concat(fail(v, { cards: [], scopes: [], destroyed: 2, stale: [],
@@ -631,12 +930,12 @@ const scenarios = [
     steps: (r) => { r.payload({ gpus: tick(nv) }); r.reset();
       r.payload({ gpus: tick(nv) }); return [r.view(), r.view()]; },
     check: ([, v]) => fail(v, {
-      cards: ['gpu-nas-0'], built: 2, destroyed: 1, note: false, stale: [],
-      gauges: { 'nas-0': '42%' }, points: { 'nas-0': 1 },
-      util: { 'nas-0': '42' },
+      cards: [`gpu-${nvScope}`], built: 2, destroyed: 1, note: false, stale: [],
+      gauges: { [nvScope]: '42%' }, points: { [nvScope]: 1 },
+      util: { [nvScope]: '42' },
     }),
   },
-  /* ---- W35 item 4: the fleet strip ---- */
+  /* ---- W35 item 4 / W36 item 3: the fleet strip ---- */
   {
     name: 'gpus: [null] does not freeze the fleet strip (W35 M6)',
     steps: (r) => { r.strip([sys({ cpu: 10, gpus: tick(nv, amd) })]);
@@ -676,6 +975,112 @@ const scenarios = [
       ? [] : [`no-GPU box: ${JSON.stringify([gpuCell(b[1]), gpuCell(v[1])])}`])
       .concat(gpuCell(v[1]).attrs.includes('not reported')
         ? ['a box with nothing to hold claims a held column'] : []),
+  },
+  {
+    name: 'a device dropout marks the fleet strip and the detail cards alike (W36 M4)',
+    /* The strip held per SYSTEM with no per-scope layer, so a device-level
+       dropout was a perfectly USABLE tick: the row rendered `42%,11%` with no
+       title at all — a clean-looking two-GPU box — while the detail view for the
+       same box held three cards with one stale. Both surfaces now read one
+       per-scope clock, and spend it on the same tick. */
+    steps: (r) => { const live = [sys({ gpus: tick(nv, amd, arc) })];
+      r.payload({ gpus: live[0].metrics.gpus }); r.strip(live);
+      const liveCells = r.stripCells();
+      const short = [sys({ gpus: tick(nv, arc) })];
+      r.payload({ gpus: short[0].metrics.gpus }); r.strip(short);
+      const dropped = { cells: r.stripCells(), view: r.view() };
+      for (let i = 0; i < 2; i++) {
+        r.payload({ gpus: short[0].metrics.gpus }); r.strip(short);
+      }
+      const spent = { cells: r.stripCells(), view: r.view() };
+      r.payload({ gpus: short[0].metrics.gpus }); r.strip(short);
+      return [liveCells, dropped, spent, r.stripCells(), r.view()]; },
+    check: ([liveCells, dropped, spent, cells, v]) => {
+      const problems = [];
+      if (gpuCell(liveCells[1]).text !== '42%,11%,7%'
+          || gpuCell(liveCells[1]).attrs.includes('not reported')) {
+        problems.push(`live tick: ${JSON.stringify(gpuCell(liveCells[1]))}`);
+      }
+      /* Answered cards first, then the held one — the SAME order the detail
+         container ends up in, and the reason the marker names the devices
+         rather than pointing at a position. */
+      if (gpuCell(dropped.cells[1]).text !== '42%,7%,11%') {
+        problems.push(`dropout held: ${JSON.stringify(gpuCell(dropped.cells[1]))}`);
+      }
+      if (!/not reported for 1 of \d+ ticks/.test(gpuCell(dropped.cells[1]).attrs)) {
+        problems.push(`dropout marker: ${JSON.stringify(gpuCell(dropped.cells[1]).attrs)}`);
+      }
+      if (!gpuCell(dropped.cells[1]).attrs.includes('AMD Radeon AI PRO R9700')) {
+        problems.push(`the marker does not name the quiet device: `
+          + gpuCell(dropped.cells[1]).attrs);
+      }
+      if (dropped.view.stale.join() !== amdScope) {
+        problems.push(`detail view on the dropout tick: ${JSON.stringify(dropped.view)}`);
+      }
+      /* Same bound, same tick, on the way out as well as on the way in. */
+      if (!/not reported for 3 of \d+ ticks/.test(gpuCell(spent.cells[1]).attrs)
+          || spent.view.stale.join() !== amdScope) {
+        problems.push(`bound tick: ${JSON.stringify(gpuCell(spent.cells[1]))} `
+          + `${JSON.stringify(spent.view.stale)}`);
+      }
+      if (gpuCell(cells[1]).text !== '42%,7%'
+          || gpuCell(cells[1]).attrs.includes('not reported')
+          || v.stale.length) {
+        problems.push(`after the bound: ${JSON.stringify(gpuCell(cells[1]))} `
+          + `${JSON.stringify(v.stale)}`);
+      }
+      return problems;
+    },
+  },
+  {
+    name: 'a flapping BDF read does not split the fleet column either (W36)',
+    /* The detail surface keeps ONE live card through this tick (the identity
+       adoption), so the strip has to resolve the same read the same way: a cell
+       showing the same device twice, with a marker claiming it was not reported,
+       is the two surfaces disagreeing about a telemetry blip. */
+    steps: (r) => { r.strip([sys({ gpus: tick(nv, amd) })]);
+      r.strip([sys({ gpus: tick({ ...nv, pci_bus_id: undefined }, amd) })]);
+      return [r.stripCells(), r.stripCells()]; },
+    check: ([, cells]) => {
+      const problems = [];
+      if (gpuCell(cells[1]).text !== '42%,11%') {
+        problems.push(`flapping read: ${JSON.stringify(gpuCell(cells[1]))}`);
+      }
+      if (gpuCell(cells[1]).attrs.includes('not reported')) {
+        problems.push(`the strip marks a device unreported that answered: `
+          + gpuCell(cells[1]).attrs);
+      }
+      return problems;
+    },
+  },
+  {
+    name: 're-rendering the fleet strip does not burn the hold (W36 M5)',
+    /* `held.ticks += 1` used to fire on every `updateFleetStrip` CALL, and
+       `selectSystem('fleet')` calls it from RETAINED metrics — so clicking
+       Fleet → a box → Fleet aged the column on data no tick had touched, and
+       the GPU column degraded to `–` in response to mouse clicks. The clock
+       lives in `advanceFleetGpu`, which only `onmessage` drives. */
+    steps: (r) => { r.strip([sys({ gpus: tick(nv, amd) })]);
+      r.strip([sys({ gpus: tick(nv) })]); const one = r.stripCells();
+      for (let i = 0; i < 5; i++) r.render([sys({ gpus: tick(nv) })]);
+      const clicked = r.stripCells();
+      r.strip([sys({ gpus: tick(nv) })]);
+      return [one, clicked, r.stripCells()]; },
+    check: ([one, clicked, cells]) => {
+      const problems = [];
+      if (!/not reported for 1 of \d+ ticks/.test(gpuCell(one[1]).attrs)) {
+        problems.push(`first held tick: ${JSON.stringify(gpuCell(one[1]))}`);
+      }
+      if (gpuCell(clicked[1]).text !== '42%,11%'
+          || !/for 1 of \d+ ticks/.test(gpuCell(clicked[1]).attrs)) {
+        problems.push(`after five renders on unchanged data: `
+          + JSON.stringify(gpuCell(clicked[1])));
+      }
+      if (!/for 2 of \d+ ticks/.test(gpuCell(cells[1]).attrs)) {
+        problems.push(`the next tick: ${JSON.stringify(gpuCell(cells[1]))}`);
+      }
+      return problems;
+    },
   },
 ];
 

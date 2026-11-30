@@ -1096,18 +1096,25 @@ function partialKeyTitle(label, contributors, live, silent) {
 /* Fleet summary strip: one row per system
    (name + status dot + CPU % + mem % + GPU % max + LLM gen tokens/s). */
 
-/* W35 item 4: the strip's GPU column and the detail cards have to tell ONE
-   story about a degraded tick. The column used to render `–` the moment a box
-   stopped reporting GPUs while its detail cards held their last numbers under a
-   stale badge for GPU_HOLD_TICKS — two views of one box disagreeing for the
-   duration of the hold. The column now holds the same way, on the same
-   predicate and the same bound; its marker is the cell's `title`, which is how
-   this strip already marks a partial total (the grid columns are too narrow for
-   a badge). Per-system, because the strip renders every box on every tick. */
+/* W35 item 4 / W36 item 3: the strip's GPU column and the detail cards have to
+   tell ONE story about a degraded tick. The column used to render `–` the
+   moment a box stopped reporting GPUs while its detail cards held their last
+   numbers under a stale badge — two views of one box disagreeing for the
+   duration of the hold. W35 made it hold; W36 made it hold PER SCOPE, on the
+   same `gpuScope` key and the same bound the cards use, because per-SYSTEM was
+   one layer too coarse for the case the hold exists for: a device-level
+   dropout is a perfectly usable tick, so the strip rendered a clean-looking
+   `42%,11%` with no title at all while the detail view for the same box showed
+   three cards, one of them stale. Its marker is still the cell's `title`, which
+   is how this strip already marks a partial total (the grid columns are too
+   narrow for a badge); it now names the devices that went quiet. */
 const fleetGpuHeld = new Map();
 
-/* One percentage per entry, in GPU-index order. An entry that is not an object
-   is a gap, never a throw: `gpus: [null]` used to raise inside `onmessage`,
+/* One percentage per entry: this tick's answer in the order it reported, then
+   any held entries — the same order the detail container ends up in, which is
+   why the cell's marker names the held devices rather than pointing at a
+   position (logged as W36-B6). An entry that is not an object is a gap, never a
+   throw: `gpus: [null]` used to raise inside `onmessage`,
    which has no try/catch, so `syncFleetChart()` and `renderFleetLlmCards()`
    never ran and the ENTIRE fleet view froze with the conn dot reading "Live" —
    the payload W34 hardened the detail path against, on its other half. */
@@ -1118,23 +1125,63 @@ function gpuColumnText(gpus) {
     : null;
 }
 
-function fleetGpuColumn(name, gpus) {
-  if (gpuTickUsable(gpus)) {
-    fleetGpuHeld.set(name, { gpus, ticks: 0 });
-    return { text: gpuColumnText(gpus), title: '' };
+/* The TICK half of the column: age the clock, once per payload, for every box
+   in the fleet — including the boxes whose strip is not on screen. Kept apart
+   from the render on purpose: `updateFleetStrip` is also called from
+   `selectSystem('fleet')` with RETAINED metrics, and a render is not a tick.
+   Advancing there meant clicking Fleet → a box → Fleet burned one tick of every
+   held column on unchanged data, so the GPU column degraded to `–` in response
+   to mouse clicks while the detail cards beside it still read live. */
+function advanceFleetGpu(systems) {
+  for (const s of systems) {
+    const gpus = (s.metrics || {}).gpus || [];
+    const prev = fleetGpuHeld.get(s.name) || new Map();
+    /* The same identity resolution the detail cards run, off this box's own
+       held record — otherwise one failed BDF read shows as a live value and a
+       held value in the same cell while the box's detail view holds one card. */
+    const known = [...prev].map(([scope, held]) => ({
+      identity: scope.slice(s.name.length + 1), name: held.gpu.name }));
+    const list = gpuTickUsable(gpus) ? gpuResolveIdentities(s.name, gpus, known) : [];
+    const answered = new Map(list.map((gpu, position) =>
+      [gpuScope(s.name, gpu, position), gpu]));
+    const next = new Map();
+    for (const [scope, gpu] of answered) next.set(scope, { gpu, ticks: 0 });
+    for (const [scope, held] of (fleetGpuHeld.get(s.name) || new Map())) {
+      if (answered.has(scope)) continue;
+      held.ticks += 1;
+      /* The SAME bound as the detail surface. It used to be `>=` here, which
+         blanked the column one tick before the card came down — the same
+         disagreement in miniature that this item exists to remove. */
+      if (held.ticks > GPU_HOLD_TICKS) continue;
+      next.set(scope, held);
+    }
+    if (next.size) fleetGpuHeld.set(s.name, next);
+    else fleetGpuHeld.delete(s.name);
   }
-  const held = fleetGpuHeld.get(name);
-  if (!held || held.ticks >= GPU_HOLD_TICKS) {
-    /* Nothing to hold (a box that never reported GPUs), or the bound is spent:
-       a gap, which is the answer the detail surface gives too once its hold
-       expires. */
-    fleetGpuHeld.delete(name);
-    return { text: null, title: '' };
-  }
-  held.ticks += 1;
-  return { text: gpuColumnText(held.gpus),
-           title: `GPU column not reported for ${held.ticks} of `
-             + `${GPU_HOLD_TICKS} ticks — the last values this box reported` };
+}
+
+/* The RENDER half: the cell's text and its marker, read from the clock above
+   and never advanced by it. Returns `{ text: null }` for a box with nothing to
+   hold — a gap, which is the answer the detail surface gives too once its hold
+   expires, and for a box that never reported GPUs at all. */
+function fleetGpuColumn(name) {
+  const byScope = fleetGpuHeld.get(name);
+  if (!byScope || !byScope.size) return { text: null, title: '' };
+  const entries = [...byScope.values()];
+  const held = entries.filter(h => h.ticks > 0);
+  const text = gpuColumnText(entries.map(h => h.gpu));
+  if (!held.length) return { text, title: '' };
+  /* The oldest held device sets the age, and every held device is named: the
+     strip has no room for one badge per card, but a reader comparing this cell
+     with the box's detail view has to be able to tell WHICH GPU the strip
+     thinks is quiet, or the two surfaces are back to disagreeing about the one
+     thing W35's hold was for. */
+  const age = Math.max(...held.map(h => h.ticks));
+  return { text,
+           title: `GPU not reported for ${age} of ${GPU_HOLD_TICKS} ticks — `
+             + held.map(h => h.gpu.name || 'name not reported').join(', ')
+             + ' — the last values this box reported. Counted in ticks, not '
+             + 'seconds.' };
 }
 
 function updateFleetStrip(systems) {
@@ -1154,11 +1201,14 @@ function updateFleetStrip(systems) {
     // tooltip, not inline text: the grid columns are narrow).
     const entries = normalizeLlms(mm, s.name);
     const rep = reportingStatus(entries);
-    // GPU column: one percentage per GPU card, in GPU-index order,
-    // comma-separated (unreported cards show '–'; no GPUs '–'). W35: a tick
+    // GPU column: one percentage per GPU card, comma-separated
+    // (unreported cards show '–'; no GPUs '–'). W35: a tick
     // that answers nothing holds the last answer and says so, instead of
-    // contradicting the detail cards for the duration of the hold.
-    const gpuCol = fleetGpuColumn(s.name, mm.gpus || []);
+    // contradicting the detail cards for the duration of the hold. W36: the
+    // cell is read from the per-scope clock `advanceFleetGpu` aged on the last
+    // payload — this render never touches it, so re-clicking the Fleet tab on
+    // unchanged data cannot age the hold.
+    const gpuCol = fleetGpuColumn(s.name);
     const row = document.createElement('div');
     row.className = 'fleet-row';
     // Gen tok/s: sum over this system's LLM targets that are up OR stale
@@ -1377,8 +1427,8 @@ function resetDetailCharts() {
    safe: `selectSystem('fleet')` returns before `resetDetailCharts()`, so the
    hold freezes there, and the reset on the way back is what discards it. */
 function resetGpuHold() {
-  gpuHeld = { sysKey: null, gpus: [], staleTicks: 0 };
   gpuScopeHeld = { sysKey: null, byScope: new Map() };
+  gpuLastIdentity = { sysKey: null, byPosition: [] };
 }
 
 /* W31: the fleet exit mirrors the detail exit. `renderFleetLlmCards()` only
@@ -1758,17 +1808,25 @@ const gpuCharts = {};
    carries an index that is present, integral and unique — reproducing it
    takes an older or non-conforming peer.
 
-   The hazard that IS reachable is `index` itself: `collectors/gpu.py`
-   renumbers the merged list every scrape, so `index` is POSITIONAL — the
-   physical card behind `gpu-nas-0` changes whenever the merged list changes
-   shape. Three things follow, and `updateGPUs` does all three: rewrite the
-   card title every tick (W32 — it used to read `GPU ${gpu.index}` with no
-   fallback at all, so on exactly the payload the fallback exists for it
-   rendered "GPU undefined · …"); reconcile the container against the scopes
-   this tick actually answers for, so a card whose GPU stopped being reported
-   goes away instead of freezing at its last tick (W33); and clear the trend
-   series when the physical card under a surviving scope changes, so the line
-   never splices two cards (W33, `gpuIdentity`). */
+   The hazard that WAS reachable is `index` itself: `collectors/gpu.py`
+   renumbers the merged list every scrape, so `index` is POSITIONAL — with a
+   positional scope the physical card behind `gpu-nas-0` changed whenever the
+   merged list changed shape. Three things followed, and `updateGPUs` does all
+   three: rewrite the card title every tick (W32 — it used to read
+   `GPU ${gpu.index}` with no fallback at all, so on exactly the payload the
+   fallback exists for it rendered "GPU undefined · …"); reconcile the
+   container against the scopes this tick actually answers for, so a card whose
+   GPU stopped being reported goes away instead of freezing at its last tick
+   (W33); and clear the trend series when the physical card under a surviving
+   scope changes, so the line never splices two cards (W33, `gpuIdentity`).
+
+   W36 item 1 takes the front half of that away: the scope is the card's
+   identity (`gpuScope`), so a renumber can no longer move a card and the
+   identity-change reset below is a GUARD rather than the mechanism that caught
+   the renumber. The title is still built from the entry's own `index`, because
+   that is what the payload numbers its cards with, and it is still rewritten
+   every tick — for the cards whose identity IS their position (no readable
+   BDF), everything above still applies to them. */
 function gpuIndex(gpu, position) {
   return gpu && gpu.index != null ? gpu.index : position;
 }
@@ -1790,15 +1848,51 @@ function gpuIdentity(gpu, index) {
   return `${domain}:${m[2].padStart(2, '0')}:${m[3].padStart(2, '0')}.${m[4]}`;
 }
 
-function gpuScope(sysKey, gpu, position) {
-  const index = gpuIndex(gpu, position);
-  return `${sysKey}-${index}`;
-}
-
 /* Whether an identity is POSITIONAL — the fallback `gpuIdentity` invents when
    the tick carried no readable BDF — rather than a BDF that was read. */
 function gpuIsPositional(identity) {
   return typeof identity === 'string' && identity.startsWith('idx-');
+}
+
+/* Whether an identity fails to IDENTIFY anything: the positional fallback, or
+   pynvml's literal `unknown` (`nvmlDeviceGetPciInfo` raising writes the string
+   itself, collectors/gpu.py:236-243). Neither is evidence about a card, and
+   `unknown` is worse than the fallback — it is the SAME string for every card
+   whose read failed, so two of them would share one scope. */
+function gpuIsUnreadable(identity) {
+  return gpuIsPositional(identity) || identity === 'unknown';
+}
+
+/* W36 item 1: the scope IS the physical card, not its place in this tick's
+   list. DECISIONS logged keying the scope on the BDF as "the real redesign";
+   it is now the code, because the positional scope was load-bearing wrong.
+
+   `_merge_gpu_lists` renumbers `0..n-1` after ANY dropout, so with a
+   positional scope the scope that stops being answered is always
+   `${sys}-${n_old-1}` — the previous tick's LAST entry, whoever it was — while
+   the device that actually went quiet is answered by its neighbour's entry.
+   The reconcile then discarded the dropped device's held entry (`if
+   (answered.has(scope)) continue;`) instead of holding it: on
+   `[nv0, amd1, arc2]` with the AMD chain failing, the operator saw the RTX
+   live, "GPU 1 · Intel Arc B580" live and "GPU 2 · Intel Arc B580" STALE — the
+   R9700 gone with no marker, the Arc twice, and the R9700's trend cleared
+   twice inside one one-tick hiccup. Keying on the identity makes a dropout an
+   unanswered scope for exactly the card that went quiet, a renumber cannot
+   move a card at all (so the W33 splice has no route left), and the duplicate
+   card cannot be built.
+
+   The fallback is the residual hazard and it is genuine: for a card with no
+   readable BDF the identity IS the position, so everything above still applies
+   to JetPack's SoC GPU, to a card whose BDF read failed twice in a row, and to
+   two entries whose BDFs are both unreadable — those collide on one scope
+   exactly as two equal indices used to. `gpuIsPositional` is what
+   `gpuIdentityFor` still guards the trend reset with for that case, and
+   `gpuResolveIdentities` below is what keeps a SINGLE failed read from moving
+   a card that does have a BDF. */
+function gpuScope(sysKey, gpu, position) {
+  const index = gpuIndex(gpu, position);
+  const identity = gpuIdentity(gpu, index);
+  return `${sysKey}-${gpuIsUnreadable(identity) ? `idx-${index}` : identity}`;
 }
 
 /* The identity a surviving card is compared against, which is NOT always what
@@ -1825,8 +1919,64 @@ function gpuIdentityFor(card, gpu, index) {
   const reported = gpuIdentity(gpu, index);
   const previous = card ? card.dataset.pci : null;
   if (!previous || previous === reported) return reported;
-  const unread = gpuIsPositional(reported) || reported === 'unknown';
-  return unread && !gpuIsPositional(previous) ? previous : reported;
+  return gpuIsUnreadable(reported) && !gpuIsPositional(previous)
+    ? previous : reported;
+}
+
+/* The identity and the NAME each position of the last answer was known by.
+   `gpuResolveIdentities` needs the previous answer's identities to keep a card
+   whose BDF read failed on the scope it belongs to, and it needs the name to
+   prove the adoption is evidence rather than a guess. Keyed on `sysKey` and
+   reset beside the hold it belongs to. */
+let gpuLastIdentity = { sysKey: null, byPosition: [] };
+
+/* An entry whose BDF read FAILED, put back on the scope it belongs to.
+
+   Keying the scope on the BDF (above) makes a failed READ move a card: the AMD
+   chains omit `pci_bus_id` wholesale when the sysfs read raises
+   (collectors/gpu.py:806, :959, :1029), and pynvml writes the literal
+   `unknown` when `nvmlDeviceGetPciInfo` raises (:236-243), so one bad read
+   reports an unreadable identity, the scope changes, and the operator gets TWO
+   cards for one device — a live one at the
+   fallback scope and a held one still carrying the real BDF — with the trend
+   split between them. That is W34 item 2's defect arriving one level earlier:
+   `gpuIdentityFor` guards the STAMP against it, but the scope is resolved
+   before any card is looked up.
+
+   So adopt the orphaned identity — but only on evidence: exactly one
+   unreadable entry, exactly one identity this tick orphaned, and the SAME
+   `name` on both. `name` is stable per device and every producer path sets it.
+   The name is what separates a flapping read from the double fault (a flapping
+   read on one card plus a genuine removal on another, which is also exactly
+   one-and-one): there the names disagree or the orphaned set is ambiguous, and
+   the entry falls back to its position — a card named for the device it IS
+   showing, at a scope that may be wrong, rather than a card named for a device
+   that is gone. A producer that omits `name` as well as `pci_bus_id` gets the
+   same fallback: no name is no evidence.
+
+   `known` is the caller's record of what was on screen — the detail surface
+   passes `gpuLastIdentity`, the fleet strip passes its own per-system hold — so
+   both surfaces resolve one flapping read the SAME way. */
+function gpuResolveIdentities(sysKey, gpus, known) {
+  const reported = gpus.map((gpu, position) =>
+    gpuIdentity(gpu, gpuIndex(gpu, position)));
+  const unreadable = reported
+    .map((identity, position) => position)
+    .filter(position => gpuIsUnreadable(reported[position]));
+  const orphaned = known.filter(entry =>
+    !gpuIsUnreadable(entry.identity) && !reported.includes(entry.identity));
+  if (unreadable.length !== 1 || orphaned.length !== 1) return gpus.slice();
+  const name = gpus[unreadable[0]].name;
+  if (!name || !orphaned[0].name || name !== orphaned[0].name) {
+    return gpus.slice();
+  }
+  /* The copy carries the RESOLVED identity, not what this tick's sysfs read
+     returned — the same statement `gpuIdentityFor` writes into
+     `card.dataset.pci`, made one level earlier so the scope, the held entry and
+     the stamp all agree about which card this is. */
+  return gpus.map((gpu, position) => position === unreadable[0]
+    ? { ...gpu, pci_bus_id: orphaned[0].identity }
+    : gpu);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1841,26 +1991,27 @@ function gpuIdentityFor(card, gpu, index) {
    the page; short enough that a GPU which really has gone is still removed. */
 const GPU_HOLD_TICKS = 3;
 
-/* The last tick that was an answer, per system. Keyed on `sysKey` because
-   `#gpu-container` shows one box at a time and `resetDetailCharts()` empties
-   it on every detail switch — holding box A's cards into box B's first tick
-   would invent hardware for B. */
-let gpuHeld = { sysKey: null, gpus: [], staleTicks: 0 };
-
-/* W35: the same hold, one SCOPE at a time, because GPUs fail per device.
+/* W35: the hold, one SCOPE at a time, because GPUs fail per device.
    `gpuTickUsable` asks whether the tick is an answer about the list; a
    device-level failure still produces a perfectly good answer, just a short
    one — `_gpu_pynvml` skips the card whose handle errors, the AMD negative
    cache flips a mixed box, the BDF-collision guard drops one entry
    (collectors/gpu.py:1118-1131), one vendor's chain answers one card short. On
-   such a tick the list-level hold above never runs, the missing scope simply
-   stops being reported, and the W33 reconcile removed its card and destroyed
-   its chart on the spot with no hold and no marker — the failure mode W34
-   exists for, whenever it hits one device instead of `nvmlInit()`. So the hold
-   is per scope too: hold the entry the last answer carried for GPU_HOLD_TICKS
-   answering ticks, marked stale at its own age, then let the reconcile take it
-   down once. The two compose — `gpuHeld.gpus` below is the MERGED list, so a
-   whole-surface gap holds whatever is held here as well. */
+   such a tick the missing scope simply stops being reported, and the W33
+   reconcile removed its card and destroyed its chart on the spot with no hold
+   and no marker — the failure mode W34 exists for, whenever it hits one device
+   instead of `nvmlInit()`. So the hold is per scope: hold the entry the last
+   answer carried for GPU_HOLD_TICKS ticks, marked stale at its own age, then
+   let the reconcile take it down once.
+
+   W36 item 2: this is now the ONLY hold. There used to be a second one beside
+   it — a per-LIST `gpuHeld` with its own `staleTicks`, advanced by the ticks
+   that answered nothing — and two counters meant a held card's own age went
+   DOWN across a whole-surface gap (`2 of 3` → `1 of 3` → `2 of 3`), and each
+   counter only counted the other's ticks, so `answer, gap, answer, gap, …`
+   kept a device that had stopped reporting on screen for roughly twice the
+   bound its own tooltip advertises. One clock: a scope ages by one per tick,
+   whichever kind of tick it was. */
 let gpuScopeHeld = { sysKey: null, byScope: new Map() };
 
 /* Whether a payload's `gpus` is an answer about the hardware.
@@ -1887,52 +2038,47 @@ function gpuTickUsable(gpus) {
    statement an LLM card's `stale` badge makes after a failed scrape, the same
    visual language, and the same treatment: values held, series not extended. */
 function gpuReport(sysKey, gpus) {
-  if (sysKey !== gpuHeld.sysKey) {
-    gpuHeld = { sysKey, gpus: [], staleTicks: 0 };
+  if (sysKey !== gpuScopeHeld.sysKey) {
     gpuScopeHeld = { sysKey, byScope: new Map() };
+    gpuLastIdentity = { sysKey, byPosition: [] };
   }
-  if (!gpuTickUsable(gpus)) {
-    if (gpuHeld.gpus.length && gpuHeld.staleTicks < GPU_HOLD_TICKS) {
-      gpuHeld.staleTicks += 1;
-      /* Whole surface held: every scope on the last answer is stale, at the
-         same age. `gpuHeld.gpus` is the merged list, so a scope already held
-         on its own is held here too rather than removed by the gap. */
-      return { gpus: gpuHeld.gpus, staleFor: new Map(gpuHeld.gpus.map(
-        (gpu, position) => [gpuScope(sysKey, gpu, position), gpuHeld.staleTicks])) };
-    }
-    /* The hold is spent: this is the bounded read that lets a genuinely removed
-       GPU still go away. */
-    gpuHeld = { sysKey, gpus: [], staleTicks: 0 };
-    gpuScopeHeld = { sysKey, byScope: new Map() };
-    return { gpus: [], staleFor: new Map() };
-  }
-  /* An answer. Reconcile it PER SCOPE: a scope this tick does not answer for
-     is held for the same bound and marked with its own age, so one card can
-     read stale while its neighbour reads live. */
-  const answered = new Map(gpus.map((gpu, position) =>
+  /* An answer, with any failed BDF read put back on its own scope; a tick that
+     answered nothing is an answer about NOTHING, which holds whatever is held
+     rather than measuring the box as empty. */
+  const usable = gpuTickUsable(gpus);
+  const known = gpuLastIdentity.sysKey === sysKey
+    ? gpuLastIdentity.byPosition : [];
+  const answer = usable ? gpuResolveIdentities(sysKey, gpus, known) : [];
+  const answered = new Map(answer.map((gpu, position) =>
     [gpuScope(sysKey, gpu, position), gpu]));
+  /* ONE clock, one loop, for both failure shapes: a scope this tick did not
+     answer for ages by exactly one, whether the tick answered nothing at all
+     (nothing is in `answered`, so every held scope ages and every one of them
+     is marked) or answered a shorter list (only the dropped scope ages).
+     Reconciling per scope also means one card can read stale while its
+     neighbour reads live. */
   const staleFor = new Map();
   const next = new Map();
   for (const [scope, gpu] of answered) next.set(scope, { gpu, ticks: 0 });
   for (const [scope, held] of gpuScopeHeld.byScope) {
     if (answered.has(scope)) continue;
     held.ticks += 1;
-    /* The per-scope bound is spent: drop it from the held map so the reconcile
-       removes the card and destroys the chart once. A GPU that really has gone
-       still goes. */
+    /* The bound is spent: drop it from the held map so the reconcile removes
+       the card and destroys the chart once. A GPU that really has gone still
+       goes, and it goes at the age the badge advertised. */
     if (held.ticks > GPU_HOLD_TICKS) continue;
     staleFor.set(scope, held.ticks);
     next.set(scope, held);
   }
   gpuScopeHeld = { sysKey, byScope: next };
   /* Held entries are APPENDED, so this tick's answer keeps the positions it
-     reported: `index` is positional (see gpuScope), and making room for a card
-     that did not report would move every other card's scope. */
-  const answer = gpus.slice();
+     reported: the title is built from the entry's own index, and making room
+     for a card that did not report would move every other card's title. */
   for (const [scope, held] of next) {
     if (!answered.has(scope)) answer.push(held.gpu);
   }
-  gpuHeld = { sysKey, gpus: answer, staleTicks: 0 };
+  gpuLastIdentity = { sysKey, byPosition: answer.map((gpu, position) => ({
+    identity: gpuIdentity(gpu, gpuIndex(gpu, position)), name: gpu.name })) };
   return { gpus: answer, staleFor };
 }
 
@@ -1980,6 +2126,11 @@ source.onmessage = (e) => {
     updateSystemEntry(s.name, s.status, s.metrics);
   }
   updateTabs(systems);
+  /* W36 item 3: the strip's GPU clock advances on every payload, not only on
+     the payloads that render it. Sitting on a box's tab must not freeze the
+     column's age, and clicking back to Fleet must show the age the TICKS
+     produced, not the age the last click left behind. */
+  advanceFleetGpu(systems);
   if (sysState.selected === 'fleet') {
     updateFleetStrip(systems);
     syncFleetChart();
@@ -2088,12 +2239,11 @@ function updateGPUs(sysKey, gpus) {
   const container = document.getElementById('gpu-container');
 
   /* W33 reconcile, part 1 — the scopes this payload actually answers for.
-     `index` is positional (see gpuScope), so a tick on which one vendor's
-     chain answers nothing hands back a SHORTER list, and a container that
-     only ever grew kept the departed card on screen for as long as the
-     operator stayed on the tab: its gauges frozen at the last tick that
-     reported it, with no staleness marker anywhere on it. Resolved up front
-     so the exit runs before anything is created — the same
+     A tick on which one vendor's chain answers nothing hands back a SHORTER
+     list, and a container that only ever grew kept the departed card on screen
+     for as long as the operator stayed on the tab: its gauges frozen at the
+     last tick that reported it, with no staleness marker anywhere on it.
+     Resolved up front so the exit runs before anything is created — the same
      exit-then-enter-then-update shape as renderLLMCards/renderFleetLlmCards.
      `#gpu-container` is owned exclusively by this function for the selected
      system (resetDetailCharts() empties it on every detail switch), so
@@ -2103,7 +2253,11 @@ function updateGPUs(sysKey, gpus) {
      against the raw list read a degraded tick — `gpus: []` from an NVML init
      failure, a missing key, a `gpus: [null]` — as a negative measurement about
      the box, and destroyed every chart and removed every card on it. Absence of
-     evidence is not evidence of absence; see the hold above gpuTickUsable(). */
+     evidence is not evidence of absence; see the hold above gpuTickUsable().
+
+     W36: both sides of the reconcile read the SAME `gpuScope`, which is the
+     card's identity — so the scope that goes missing here is the device that
+     stopped reporting, not whatever sat last in the renumbered list. */
   const report = gpuReport(sysKey, gpus);
   const present = new Set(
     report.gpus.map((gpu, position) => gpuScope(sysKey, gpu, position)));
@@ -2154,9 +2308,11 @@ function updateGPUs(sysKey, gpus) {
        undefined · …" (W32). */
     const title = `GPU ${index} · ${gpu.name || 'name not reported'}`;
     let card = document.getElementById(`gpu-${scope}`);
-    /* The physical card under this positional scope — see gpuIdentity(), and
+    /* The physical card under this scope — see gpuIdentity(), and
        gpuIdentityFor() for why a card that already has a BDF keeps it when
-       this tick's read failed (W34). */
+       this tick's read failed (W34). For a card whose BDF was read this tick
+       this is the scope's own key, so the comparison below cannot fire; it is
+       the guard for the no-BDF fallback (W36 item 1). */
     const identity = gpuIdentityFor(card, gpu, index);
 
     /* Create card on first sight */
@@ -2212,12 +2368,14 @@ function updateGPUs(sysKey, gpus) {
          refresh below names the new card — W32's fix, working as intended —
          but `gpuCharts[scope]` is the SAME handle, so without this the trend
          line plots the departed card's samples followed by the new card's as
-         one continuous series with no discontinuity marker: an RTX's history
-         bending into an R9700's at the tick a vendor chain dropped out. The
-         label is honest while the chart beneath it splices two physical
-         cards, which is the label-says-X-value-is-Y class one level down.
-         Clear it, so the first point pushed below is the new card's first
-         point. */
+         one continuous series with no discontinuity marker. Clear it, so the
+         first point pushed below is the new card's first point.
+
+         W36 item 1 turned this from the mechanism into the guard: with the
+         scope keyed on the identity, a renumber cannot reach it. What still
+         can is a card that was created on the positional fallback and later
+         reports a real BDF (`idx-0` → `0001:00:00.0`), and a genuine physical
+         swap on a card that never reports a BDF at all. */
       const spliced = gpuCharts[scope];
       /* Guarded because a throw here is not one broken card: this runs on the
          SSE path, and an exception in the handler takes the whole page down
@@ -2231,13 +2389,14 @@ function updateGPUs(sysKey, gpus) {
     }
 
     /* W32: the header is rewritten on EVERY tick, not only when the card is
-       created. `index` is positional (see gpuScope), so the physical GPU
-       behind this scope changes whenever the merged list changes shape — the
-       NVIDIA chain answers nothing on one tick, the AMD negative cache flips
-       a mixed box, the BDF-collision guard drops a card. A title written only
-       at creation kept naming the old card while every gauge below it read
-       the new one: the label-says-X-value-is-Y class DECISIONS names. The
-       write sits OUTSIDE the `if (!card)` block on purpose. */
+       created. W36 keyed the scope on the card's identity, so a renumber no
+       longer moves a title onto a different device — but the title is still
+       built from the entry's own `index`, and for the cards whose identity IS
+       their position (no readable BDF) the physical GPU behind a scope can
+       still change underneath it. A title written only at creation kept naming
+       the old card while every gauge below it read the new one: the
+       label-says-X-value-is-Y class DECISIONS names. The write sits OUTSIDE the
+       `if (!card)` block on purpose. */
     document.getElementById(`gpu-title-${scope}`).textContent = title;
 
     /* W34: a held card says so; W35: the hold is per scope, so the AGE is per
