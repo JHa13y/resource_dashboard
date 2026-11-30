@@ -14780,19 +14780,46 @@ def _js_code(text: str) -> str:
     return re.sub(r"(?m)//.*$", "", text)
 
 
-def _js_block(text: str, opener: str) -> str:
-    """The ``{…}`` body that follows *opener*, brace-matched.
+def _js_block_span(text: str, opener: str) -> tuple[str, int, int]:
+    """The ``{…}`` body that follows *opener*, plus its ``[start, end)``.
 
     Slice, not count: relocating a statement inside the block, or adding a
     nested block, must not move the pin onto different code. Template
-    literals are balanced (``${…}``), so they need no special case."""
+    literals are balanced (``${…}``), so they need no special case. The
+    offsets are the same slice's absolute position, which is what lets a
+    pin ask WHICH block a token sits in (W30) rather than only whether the
+    token exists."""
     start = text.index("{", text.index(opener))
     depth = 0
     for m in re.finditer(r"[{}]", text[start:]):
         depth += 1 if m.group(0) == "{" else -1
         if depth == 0:
-            return text[start + 1:start + m.start()]
+            end = start + m.start()
+            return text[start + 1:end], start + 1, end
     raise AssertionError(f"unbalanced braces after {opener!r}")
+
+
+def _js_block(text: str, opener: str) -> str:
+    """The ``{…}`` body that follows *opener*, brace-matched."""
+    return _js_block_span(text, opener)[0]
+
+
+def _js_blocks_after(text: str, pattern: str) -> list[tuple[int, int]]:
+    """``[start, end)`` of the block opened by every match of *pattern*.
+
+    *pattern* must end on the opening ``{`` (``\\btry\\s*\\{``,
+    ``\\bcatch\\b[^{]*\\{``), so the spans are the try body and the catch
+    body of a guarded call site."""
+    spans = []
+    for m in re.finditer(pattern, text):
+        start = m.end() - 1
+        depth = 0
+        for n in re.finditer(r"[{}]", text[start:]):
+            depth += 1 if n.group(0) == "{" else -1
+            if depth == 0:
+                spans.append((start, start + n.end()))
+                break
+    return spans
 
 
 def _update_system_entry_body() -> str:
@@ -15316,9 +15343,15 @@ def test_n8_a_density_change_resizes_every_chart_holder():
     assert "resizeAllCharts()" in setter, (
         "N8: the control must re-measure the canvases its new floors just "
         "resized")
+    # W30: this was `assert "resizeAllCharts()" in switch` — a substring
+    # over the whole body, which stayed green while the re-click exit
+    # skipped the resize (the string lives on the OTHER exit). The pin is
+    # per exit now.
     switch = _js_block(code, "function selectSystem(")
-    assert "resizeAllCharts()" in switch, (
-        "N8: density is per view, so a tab switch is also a density change")
+    offenders = _exits_before_resize(switch)
+    assert not offenders, (
+        f"N8/W30: density is per view, so every exit from selectSystem can "
+        f"change the level and must re-measure the canvases: {offenders}")
 
     # The initial pass must NOT resize: it runs before the instances below
     # it are constructed, and a Chart.js canvas measures itself correctly on
@@ -15460,3 +15493,268 @@ def test_n8_the_engine_cards_reflow_from_the_engine_floor():
         assert engine[level].endswith("px"), (
             f"N8: {level}'s engine-card floor must be a px floor for the "
             f"grid to create more than one column; got {engine[level]!r}")
+
+
+# ---------------------------------------------------------------------------
+# W30 — a CSS parse error, a resize an exit skips, a cosmetic preference
+# that can take the page down (templates/index.html)
+# ---------------------------------------------------------------------------
+# All three defects sit in a file CI never executes, and two of them hid
+# behind a pin that asserted the right STRING: `white-space: nowrap` was in
+# the stylesheet but outside every selector (so `text-overflow: ellipsis`
+# never fired), and `resizeAllCharts()` was in `selectSystem` but on the
+# other exit. These pins read structure — brace depth, statement order,
+# which block a token sits in — rather than membership.
+
+
+def _css_scan(css: str) -> tuple[list[str], list[str]]:
+    """(``unbalanced``, ``orphans``) for a comment-stripped stylesheet.
+
+    ``unbalanced`` names a brace with no partner: a ``}`` that closes
+    nothing, or a ``{`` still open at the end of the block. ``orphans``
+    names a declaration at depth 0 — outside every rule, which is the shape
+    that costs the browser both the declaration and whatever the stray ``}``
+    was attached to.
+
+    An at-rule prelude (``@media (max-width: 768px)``) is not a declaration
+    and is skipped; this file has no ``@import``, whose ``url(scheme:…)``
+    would look like one to this scan.
+    """
+    unbalanced: list[str] = []
+    orphans: list[str] = []
+    depth = 0
+    start = 0
+    for m in re.finditer(r"[{}]", css):
+        head = " ".join(css[start:m.start()].split())
+        if (depth == 0 and head and not head.startswith("@")
+                and re.search(r"[-\w]+\s*:\s*[^;{}]*;", head)):
+            orphans.append(head[:70])
+        if m.group(0) == "{":
+            depth += 1
+        elif depth == 0:
+            unbalanced.append(f"stray `}}` after {head[:70]!r}")
+        else:
+            depth -= 1
+        start = m.end()
+    tail = " ".join(css[start:].split())
+    if depth == 0 and tail and re.search(r"[-\w]+\s*:\s*[^;{}]*;", tail):
+        orphans.append(f"end of block: {tail[:70]}")
+    if depth:
+        unbalanced.append(f"{depth} `{{` left open at the end of the block")
+    return unbalanced, orphans
+
+
+def test_w30_the_stylesheet_parses_balanced_and_holds_no_orphan_declaration():
+    """W30 (STRUCTURAL): every `{` in the `<style>` block has its `}`, and
+    no declaration sits outside a selector.
+
+    ``white-space: nowrap`` had drifted out of ``.llama-model`` into the gap
+    after ``.llama-sub``, followed by a stray ``}``. Per stylesheet error
+    recovery the malformed rule is dropped and the stray brace ignored, so
+    the declaration applied to NOTHING — and without it ``text-overflow:
+    ellipsis`` cannot fire. A grep for the string could not see that; brace
+    depth can.
+
+    What this catches: a declaration outside a rule, a ``}`` that closes
+    nothing, a ``{`` left open. What it does NOT catch: a declaration in the
+    wrong RULE — ``.llama-sub { white-space: nowrap }`` parses perfectly —
+    or any semantic error inside a well-formed body. The ellipsis mechanism
+    is the next test's job.
+
+    **M2:** re-introduce the stray ``}`` after ``.llama-sub`` → FAIL."""
+    unbalanced, orphans = _css_scan(_index_css())
+    assert not unbalanced, (
+        f"W30: the <style> block does not parse balanced: {unbalanced}. A "
+        "browser drops the malformed rule and ignores the stray brace, so "
+        "what is written there is applied at no density level")
+    assert not orphans, (
+        f"W30: these declarations sit outside every rule and are dropped: "
+        f"{orphans}")
+
+
+def _css_declaration(body: str, prop: str) -> str | None:
+    """The value *prop* is declared with in a rule body, or None.
+
+    Anchored on ``^``/``;`` so ``overflow`` cannot match inside
+    ``text-overflow``."""
+    match = re.search(r"(?:^|;)\s*" + re.escape(prop) + r"\s*:\s*([^;]+)",
+                      body)
+    return match.group(1).strip() if match else None
+
+
+def test_w30_the_model_name_ellipsis_has_the_declarations_it_needs():
+    """W30 (STRUCTURAL): `.llama-model` really truncates, which is the
+    mechanism the `.llama-header` comment argues `flex-wrap: wrap` for.
+
+    ``text-overflow: ellipsis`` only fires on a line that cannot wrap. With
+    ``overflow: hidden`` and ``text-overflow: ellipsis`` but no
+    ``white-space: nowrap``, a long model name wraps to extra lines and the
+    header grows with the length of the name — which is what this file
+    actually did until W30, while its own comment justified wrapping by the
+    ellipsis. The three declarations are therefore pinned as one mechanism,
+    not as three strings.
+
+    **M1:** delete ``white-space: nowrap`` from ``.llama-model`` → FAIL.
+    **M1 (variant):** revalue it to ``normal`` → FAIL."""
+    html = _read_index_html()
+    # Anti-vacuity: the class is on a real element (the model-name span).
+    assert "llama-model" in html.split("</style>")[1], (
+        "W30: nothing outside the stylesheet carries .llama-model, so this "
+        "pin would be vacuous")
+    rules = _css_rules(_index_css(), r"^\.llama-model$")
+    assert rules, "W30: there is no .llama-model rule to pin"
+    for selector, body in rules:
+        got = {prop: _css_declaration(body, prop)
+               for prop in ("white-space", "overflow", "text-overflow")}
+        assert got == {"white-space": "nowrap", "overflow": "hidden",
+                       "text-overflow": "ellipsis"}, (
+            f"W30: {selector} declares {got}; the ellipsis needs all three, "
+            "and nowrap is the one that makes text-overflow fire at all")
+
+
+def _exits_before_resize(body: str) -> list[str]:
+    """The exits of *body* that can return before an unconditional resize.
+
+    ``resizeAllCharts()`` counts only at brace depth 0: a resize nested
+    inside an ``if`` is skipped by the path that skips the condition, which
+    is the same defect wearing a condition. A ``return`` before the first
+    depth-0 call is an exit that may have just changed the level
+    (``applySelectedView()`` is on every path) and leaves every canvas
+    drawing at the pixel width the old level measured.
+
+    A ``return`` belonging to a nested function literal would be reported
+    too — the conservative direction, and this body has no callback.
+    """
+    calls: list[int] = []
+    returns: list[int] = []
+    depth = 0
+    for m in re.finditer(r"[{}]|resizeAllCharts\(\)|\breturn\b", body):
+        token = m.group(0)
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+        elif token == "resizeAllCharts()":
+            if depth == 0:
+                calls.append(m.start())
+        else:
+            returns.append(m.start())
+    if not calls:
+        return ["no resizeAllCharts() call at brace depth 0"]
+    first = min(calls)
+    return [f"return at {i} precedes the resize at {first}"
+            for i in returns if i < first]
+
+
+def test_w30_the_tab_switch_resizes_on_every_exit():
+    """W30 (STRUCTURAL): every exit from `selectSystem` re-measures.
+
+    The early return for a re-click of the CURRENT tab calls
+    ``applySelectedView()`` — which calls ``applyTileDensity()`` and so CAN
+    change the level (a second window on the dashboard, or an edited
+    ``tile-density:local``) — and returned without resizing. The old pin,
+    ``"resizeAllCharts()" in switch``, is a substring over the whole body
+    and the string lives on the other exit, so "skip it on the re-click
+    path" stayed green.
+
+    The fix restructures the function so the resize sits on the one path
+    through its middle, after the level is applied and before any exit.
+    Pinned here: an unconditional (depth-0) resize, reached after
+    ``applySelectedView()`` and before every ``return``.
+
+    **M3:** move ``resizeAllCharts()`` below the ``if (!changed) return;``
+    → FAIL. **M3 (variant):** delete it → FAIL."""
+    code = _js_code(_read_index_html())
+    body = _js_block(code, "function selectSystem(")
+    offenders = _exits_before_resize(body)
+    assert not offenders, (
+        f"W30: selectSystem can change the density level and then exit "
+        f"without re-measuring the canvases: {offenders}")
+
+    # Anti-vacuity: the body has exits (a body with none would make the
+    # order assertion above trivially true), and the level is applied at
+    # exactly one place, before the resize that has to follow it.
+    assert "return" in body, (
+        "W30: selectSystem has no exit; this pin has nothing left to order")
+    assert body.count("applySelectedView()") == 1, (
+        "W30: more than one applySelectedView() call site means more than "
+        "one place the level can change, and one of them may precede the "
+        "resize")
+    assert body.index("applySelectedView()") < body.index("resizeAllCharts()"), (
+        "W30: the resize runs before the level is applied, so it measures "
+        "the widths the old level had")
+
+
+_STORAGE_HELPERS = ("readStoredDensity", "writeStoredDensity")
+
+
+def test_w30_a_storage_failure_falls_back_instead_of_killing_the_page():
+    """W30 (STRUCTURAL): a cosmetic preference cannot take the dashboard down.
+
+    ``applySelectedView()`` runs at TOP LEVEL and reaches
+    ``localStorage.getItem``. Storage access throws wherever it is blocked —
+    a cookie-blocked iframe, a hardened browser config — and an exception in
+    a top-level script stops every line after it: the page renders and never
+    updates. Both accesses therefore go through helpers that swallow the
+    error, and a failed read reads as "nothing stored", which the existing
+    fallback turns into Comfortable.
+
+    Pinned: every ``localStorage.*`` in the script is inside one of the two
+    helpers, each call is inside a ``try`` block, and no ``catch`` re-raises.
+
+    **M4:** make a helper re-raise (``catch (err) { throw err; }``) → FAIL.
+    **M4 (variant):** drop the try/catch → FAIL."""
+    code = _js_code(_read_index_html())
+    accesses = list(re.finditer(r"localStorage\.\w+", code))
+    assert len(accesses) >= 2, (
+        "W30: no storage access found; the level is remembered in "
+        "localStorage, so an empty scan is not a pass")
+
+    helpers = {}
+    for name in _STORAGE_HELPERS:
+        body, start, end = _js_block_span(code, f"function {name}(")
+        helpers[name] = (body, start, end)
+
+    for m in accesses:
+        owners = [name for name, (_, start, end) in helpers.items()
+                  if start <= m.start() < end]
+        assert len(owners) == 1, (
+            f"W30: {m.group(0)} is "
+            + ("outside every guarded helper" if not owners
+               else f"in more than one helper: {owners}")
+            + "; a bare localStorage access runs from applySelectedView() "
+              "at top level, and one exception there stops every line "
+              "after it")
+
+    for name, (body, _, _) in helpers.items():
+        for m in re.finditer(r"localStorage\.\w+", body):
+            guarded = any(start <= m.start() < end for start, end
+                          in _js_blocks_after(body, r"\btry\s*\{"))
+            assert guarded, (
+                f"W30: {name} calls {m.group(0)} outside a try block, so a "
+                "blocked storage area throws through it")
+        catches = _js_blocks_after(body, r"\bcatch\b[^{]*\{")
+        assert catches, (
+            f"W30: {name} has no catch block; the access is unguarded")
+        for start, end in catches:
+            caught = " ".join(body[start + 1:end - 1].split())
+            assert "throw" not in caught, (
+                f"W30: {name}'s catch re-raises ({caught}); a density "
+                "preference must never be able to stop the page")
+
+    # A failed read is "nothing stored", and nothing stored is Comfortable.
+    read = _js_block(code, "function readStoredDensity(")
+    assert "return null" in read, (
+        "W30: a failed read must report nothing stored, so the fallback "
+        "below is what the user gets")
+    fallback = _js_block(code, "function tileDensityFor(")
+    assert "readStoredDensity(DENSITY_STORE_PREFIX + view)" in fallback, (
+        "W30: tileDensityFor must read through the guarded helper")
+    assert re.search(
+        r"DENSITY_LEVELS\.includes\(stored\)\s*\?\s*stored\s*:\s*'comfortable'",
+        fallback), (
+        "W30: a null or unrecognised stored level must fall back to "
+        "Comfortable rather than leave the body with no level class")
+    setter = _js_block(code, "function setTileDensity(")
+    assert "writeStoredDensity(DENSITY_STORE_PREFIX" in setter, (
+        "W30: setTileDensity must write through the guarded helper")

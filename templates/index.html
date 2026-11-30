@@ -237,11 +237,14 @@
     /* ---- LLM card ---- */
     .llama-header {
       display: flex;
-      /* N8: this row carries the engine name, the backend, the model and the
-         status badges in one non-wrapping flex line, so the first thing a
-         narrower card does is ellipsize the model name — a value. Wrapping
-         costs a line of height at Compact/Dense and nothing at Comfortable,
-         where the row already fits on one line. */
+      /* N8: this row carries the engine name, the backend, the model and
+         the status badges. What a narrower card does first is WRAP the row
+         onto another line: flex lines are packed by each item's base size,
+         so no item is squeezed before the break. The model span is capped
+         at 320px and truncates with an ellipsis (see .llama-model), which
+         is what bounds a long name at every level — the cost of a narrow
+         card is an extra header line at Compact/Dense and nothing at
+         Comfortable, where the row already fits on one line. */
       flex-wrap: wrap;
       align-items: center;
       gap: 12px;
@@ -254,6 +257,12 @@
       font-size: 0.85rem;
       color: var(--text);
       max-width: 320px;
+      /* W30: nowrap is not decoration here. `text-overflow: ellipsis` only
+         fires on a line that cannot wrap, so the truncation depends on this
+         declaration sitting in THIS rule. It had drifted out of this block
+         into the gap below `.llama-sub`, which left a stray `}` at top
+         level and made the ellipsis dead. */
+      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
@@ -262,8 +271,6 @@
       margin-top: 2px;
       font-size: 0.75rem;
       color: var(--muted);
-    }
-      white-space: nowrap;
     }
 
     .llama-slots {
@@ -698,12 +705,34 @@ const MAX_POINTS = 60;
 const DENSITY_LEVELS = ['comfortable', 'compact', 'dense'];
 const DENSITY_STORE_PREFIX = 'tile-density:';
 
+/* Storage is a cosmetic dependency and is treated as one. Access throws in
+   a cookie-blocked iframe or a hardened browser config, and the density
+   level is read from `applySelectedView()`, which runs at TOP LEVEL — an
+   exception there stops every line after it, so the page would render and
+   never update. Both accesses go through these two helpers; a failure reads
+   as "nothing remembered" and the level falls back to Comfortable. */
+function readStoredDensity(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (err) {
+    return null;
+  }
+}
+
+function writeStoredDensity(key, level) {
+  try {
+    localStorage.setItem(key, level);
+  } catch (err) {
+    /* The level still applies for this page load; it is just not kept. */
+  }
+}
+
 /* The level remembered for a view, defaulting to today's layout. An
    unrecognised stored value falls back rather than leaving the body with no
    level class at all (which would strand the grids on the un-overridden
    values). */
 function tileDensityFor(view) {
-  const stored = localStorage.getItem(DENSITY_STORE_PREFIX + view);
+  const stored = readStoredDensity(DENSITY_STORE_PREFIX + view);
   return DENSITY_LEVELS.includes(stored) ? stored : 'comfortable';
 }
 
@@ -737,7 +766,7 @@ function resizeAllCharts() {
    apply it, and re-measure the canvases the new floors just resized. */
 function setTileDensity(level) {
   if (!DENSITY_LEVELS.includes(level)) return;
-  localStorage.setItem(DENSITY_STORE_PREFIX + sysState.selected, level);
+  writeStoredDensity(DENSITY_STORE_PREFIX + sysState.selected, level);
   applyTileDensity(level);
   resizeAllCharts();
 }
@@ -1250,18 +1279,22 @@ applySelectedView();
    buffers (never a reset) and re-renders all cards from its retained
    metrics. */
 function selectSystem(name) {
-  if (name === sysState.selected) {
-    // Re-click of the current tab: layout must still match the state
-    // (fresh loads and default_view changes must never desync).
-    applySelectedView();
-    return;
-  }
-  sysState.selected = name;
+  const changed = name !== sysState.selected;
+  if (changed) sysState.selected = name;
   applySelectedView();
   /* Density is per view, so a tab switch can move the grid floors as well
      as which section is visible; the canvases need re-measuring for the
-     widths they end up at. */
+     widths they end up at. W30: this sits BEFORE the exits below because
+     applySelectedView() can change the level on a re-click of the current
+     tab too — a second window, or an edited `tile-density:local`, lands
+     here with a new level and no re-measure, and every chart keeps drawing
+     at the previous pixel width. */
   resizeAllCharts();
+  if (!changed) {
+    // Re-click of the current tab: layout must still match the state
+    // (fresh loads and default_view changes must never desync).
+    return;
+  }
   const isFleet = name === 'fleet';
   if (isFleet) {
     const systems = [...sysState.systems.keys()].map(k => ({
