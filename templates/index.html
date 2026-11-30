@@ -1924,8 +1924,14 @@ function updateGPUs(sysKey, gpus) {
          Clear it, so the first point pushed below is the new card's first
          point. */
       const spliced = gpuCharts[scope];
-      spliced.data.labels = [];
-      spliced.data.datasets.forEach(ds => ds.data = []);
+      /* Guarded because a throw here is not one broken card: this runs on the
+         SSE path, and an exception in the handler takes the whole page down
+         (the LLMCard note on chart-first destruction says why). A card with no
+         registry entry has nothing to splice. */
+      if (spliced) {
+        spliced.data.labels = [];
+        spliced.data.datasets.forEach(ds => ds.data = []);
+      }
       card.dataset.pci = identity;
     }
 
