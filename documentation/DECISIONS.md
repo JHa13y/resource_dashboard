@@ -214,3 +214,28 @@ a crash dump) either extends that test's surface list or takes the one-line
 mitigation: a `token`-free projection type — a `NamedTuple` of the fields
 that may travel, built by one helper — handed to the serializer instead of
 the target itself.
+
+## Every GPU element id is scoped by system
+
+`gpuScope(sysKey, gpu, position)` builds one scope string per
+(system, index), and every id a GPU card builds or looks up — the card's own
+id, its gauge and badge lookups, its chart canvas, and the `gpuCharts`
+registry key — interpolates it. **Why:** `gpu.index` is unique *within* a
+host, not within a fleet, so two boxes both reporting index 0 produce the same
+`gpu-…` string. This is construction hygiene, not a repaired defect:
+`#gpu-container` lives inside `#detail-sections`, `updateGPUs` is called only
+with `sysState.selected`, and every detail switch runs `resetDetailCharts()`,
+which empties the container — so the document has never held two boxes' GPU
+cards at once and `getElementById`'s first-match rule has never had two
+candidates to choose between. W31 rewrote the code comment and the test
+docstring that claimed a mispairing had shipped; the mutation that goes red
+(`const scope = gpu.index`) proves the scanner reads the scope, not that the
+collision was reachable. **It forbids:** presenting the scoping as a fixed bug
+in a changelog, review note or commit message, and letting a second GPU surface
+— a GPU grid on the fleet view, a box-vs-box comparison, any renderer that puts
+two boxes' cards in one document — reuse an unscoped id, because that is the
+day the scoping becomes load-bearing rather than merely correct. It also
+forbids deriving an id from `gpu.index` at a call site: the positional fallback
+lives inside `gpuScope`, so a payload carrying two GPUs with no `index` cannot
+put both cards at `${sys}-undefined` and overwrite `gpuCharts[scope]`, leaking
+the first chart.

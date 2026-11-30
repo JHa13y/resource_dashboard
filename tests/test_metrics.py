@@ -15767,12 +15767,18 @@ def test_w30_a_storage_failure_falls_back_instead_of_killing_the_page():
 # ---------------------------------------------------------------------------
 # Three claims, each with a failure mode that a substring search cannot see.
 #
-#   1. `gpu.index` is unique WITHIN a host. Two boxes reporting index 0
-#      built the same DOM ids, and `getElementById` returns the FIRST match —
-#      so one box's card was written with another box's numbers. The pin reads
-#      every id SITE (markup attribute, lookup argument, registry key) and
-#      asks whether it is scoped, because "the string `gpu-` appears" is true
-#      of the broken version too.
+#   1. `gpu.index` is unique WITHIN a host, so two boxes reporting index 0
+#      build the same DOM id. W31 corrects what this block originally
+#      claimed: the two cards are NEVER in the document at once
+#      (`#gpu-container` is inside `#detail-sections`, `updateGPUs` is only
+#      ever called with `sysState.selected`, and every detail switch runs
+#      `resetDetailCharts()`, which empties the container), so
+#      `getElementById`'s first-match rule was never reached and no sequence
+#      of tab switches reproduced a mispairing. The scoping is construction
+#      hygiene — collision-free by construction, and load-bearing the day the
+#      fleet view grows a GPU grid — and the pin reads every id SITE (markup
+#      attribute, lookup argument, registry key) because "the string `gpu-`
+#      appears" is true of the unscoped version too.
 #   2. `resetDetailCharts()` emptied `gpuCharts` — which is exactly what the
 #      fix also does, so a pin on the map being empty is green before and
 #      after. The pin is on the `destroy()` CALL and on its ORDER relative to
@@ -15785,9 +15791,12 @@ def test_w30_a_storage_failure_falls_back_instead_of_killing_the_page():
 #
 # The behavioural half runs locally in node against a DOM stub whose
 # getElementById resolves in document order (untracked, same harness shape as
-# the W25/W26 checks): it reproduces the first-match rule, so the mispairing
-# is observed rather than argued. These pins are the half that has to hold in
-# CI.
+# the W25/W26 checks). It calls `updateGPUs` twice WITHOUT a detail switch to
+# force both boxes' cards into one document — a state the page cannot reach —
+# so what it observes is that the scanner reads the scope, NOT that a
+# mispairing was reproducible. W31 item 3 rewrote the claim this file
+# originally shipped with; the harness header says the same. These pins are
+# the half that has to hold in CI.
 
 _GPU_ID_MARKUP = re.compile(r'id="([^"]+)"')
 _GPU_ID_LOOKUP = re.compile(r"getElementById\(\s*`([^`]*)`")
@@ -15797,14 +15806,23 @@ def test_fv_every_gpu_element_id_is_scoped_by_system():
     """FV item 1 (STRUCTURAL): every id a GPU card builds or looks up carries
     the system key.
 
-    ``gpu-${gpu.index}`` is unique per host, not per fleet. With two boxes'
-    cards in one document, ``getElementById('gpu-0')`` returns box A's card
-    whichever box the tick belongs to: box B's numbers land on box A's card
-    and box B never gets one. The executed check reads each card's OWN gauge
-    element back and compares it with the box that card belongs to
-    (label↔value pairing — a count of matching strings is what let the W6
-    llama mislabel ship); this pin holds the same line in CI by enumerating
-    the id sites rather than the id string.
+    ``gpu-${gpu.index}`` is unique per host, not per fleet, so two boxes both
+    reporting index 0 build the same id. **W31 correction:** the original
+    docstring asserted that this had already paired one box's numbers onto
+    another box's card. It had not, and cannot be made to happen today —
+    `#gpu-container` is inside `#detail-sections`, `updateGPUs` is called only
+    with `sysState.selected`, and every detail switch runs
+    `resetDetailCharts()`, which empties the container, so the document never
+    holds two boxes' GPU cards and `getElementById` never has two candidates.
+    The scope is construction hygiene: it keeps the id space collision-free by
+    construction and forbids the fleet view from inheriting the collision the
+    day it grows a GPU grid (DECISIONS.md).
+
+    The pin enumerates the id SITES rather than the id string, because "the
+    string `gpu-` appears" is true of the unscoped version too; the executed
+    executed check (the untracked FV node harness) forces both boxes' cards
+    into one document, which is a state the page cannot reach — it proves the
+    scanner reads the scope, nothing more.
 
     **M1:** ``const scope = gpu.index`` (revert to the unscoped id) → FAIL.
     **M1 (variant):** scope the card id but leave one gauge lookup unscoped
@@ -15817,8 +15835,10 @@ def test_fv_every_gpu_element_id_is_scoped_by_system():
     assert "${sysKey}" in scope and "${index}" in scope, (
         f"FV: gpuScope must interpolate BOTH the system key and the index; "
         f"got {scope.strip()}")
-    assert "gpuScope(sysKey, gpu.index)" in body, (
-        "FV: updateGPUs does not derive its scope from gpuScope()")
+    assert re.search(r"gpuScope\(sysKey, gpu, \w+\)", body), (
+        "FV: updateGPUs does not derive its scope from gpuScope() "
+        "(W31: the call passes the gpu and its position, so the scope can "
+        "fall back when `index` is missing)")
 
     markup = _GPU_ID_MARKUP.findall(body)
     lookups = _GPU_ID_LOOKUP.findall(body)
@@ -16091,3 +16111,274 @@ def test_fv_the_fleet_engine_grid_is_a_density_grid_that_hides_nothing():
             css, rf"\.tile-(comfortable|compact|dense)\b[^{{}}]*{element}"), (
             f"FV: a density rule selects {element}; every disclosure and "
             "every value renders the same at every level")
+
+
+# ---------------------------------------------------------------------------
+# W31 — a truncated name with no tooltip, another box's numbers under the
+# wrong tab, a rationale that was wrong, and the fleet cards that never died
+# (templates/index.html)
+# ---------------------------------------------------------------------------
+# Items 1 and 2 are user-visible wrong information, so each pins the STATE
+# (what the reader ends up seeing), not the statement that produces it today.
+# Item 3 pins the fallback the reviewer found beside the corrected rationale.
+# Item 5 pins the construction rule the W31 Chart.js measurement (untracked
+# working notes) proved necessary.
+
+# The detail surfaces that keep their text when a tab switch renders nothing.
+# Every one of these ids must exist in the markup: a clear that names invented
+# ids passes every assertion below and fixes nothing.
+_DETAIL_SURFACES = ("cpu-val", "mem-val", "mem-detail", "swap-val",
+                    "swap-label", "swap-io", "host-health-line",
+                    "llm-summary-gen", "llm-summary-prompt",
+                    "llm-summary-active", "llm-summary-queued",
+                    "llm-summary-deferred")
+
+
+def test_w31_the_model_tooltip_carries_the_full_name_without_model_path():
+    """W31 item 1 (STRUCTURAL): the tooltip is the recovery path for the
+    ellipsis, so it carries the full model name on EVERY backend.
+
+    W30 made ``text-overflow: ellipsis`` live for the first time (its own pin
+    holds the three declarations in ``.llama-model``), and that turned a
+    wrapping, fully readable name into one truncated line. The only recovery
+    path was ``modelEl.title`` — which ``LLMCard.update`` set from
+    ``m.model_path``, a key emitted ONLY by llama's ``/props``
+    (``collectors/llm.py:532-535``). On vLLM, LiteLLM, strata and saber the
+    reader got ``meta-llama/Llama-3.1-70B-Ins…`` and nothing on hover.
+
+    Pinned: the name the reader sees and the name the tooltip holds come from
+    ONE value, the title assignment is unconditional, and its no-``model_path``
+    arm is that full name (the path is appended when present, never
+    substituted for it). The existing CSS pin cannot see any of this — it
+    checks that truncation happens, which is exactly why the tooltip has to
+    survive it.
+
+    **M1:** restore ``if (m.model_path) modelEl.title = m.model_path; else
+    modelEl.removeAttribute('title');`` → FAIL.
+    **M1 (variant):** keep the unconditional assignment but title it
+    ``m.model_path || '–'`` → FAIL, because the no-path arm is the point."""
+    html = _read_index_html()
+    code = _js_code(html)
+    body = _js_block(code, "update(m, displayName, tstate)")
+
+    # Anti-vacuity: the truncation W30 pinned is still live, so the tooltip
+    # is load-bearing rather than decorative.
+    css = _index_css()
+    model_rule = [b for sel, b in _css_rules(css, r"\.llama-model")
+                  if "text-overflow" in b]
+    assert model_rule, (
+        "W31: .llama-model no longer truncates; if the ellipsis is gone this "
+        "pin's premise is gone with it and both need rewriting together")
+
+    # One value feeds the visible text and the tooltip, so they cannot drift.
+    assert re.search(r"const modelName = m\.model != null \? m\.model : '–';",
+                     body), (
+        "W31: the model name is not derived once; the tooltip and the text "
+        "would then be two expressions that can disagree")
+    assert re.search(r"modelEl\.textContent = modelName;", body), (
+        "W31: the card no longer renders the derived name")
+
+    titles = re.findall(r"modelEl\.title\s*=\s*([^;]+);", body, flags=re.S)
+    assert len(titles) == 1, (
+        f"W31: {len(titles)} assignments to the model tooltip; exactly one, "
+        "unconditional, is what keeps a backend without model_path readable")
+    expr = " ".join(titles[0].split())
+    assert "modelName" in expr and "m.model_path" in expr, (
+        f"W31: the tooltip expression {expr!r} does not carry the full name "
+        "plus the path when there is one")
+    assert re.search(r":\s*modelName\s*$", expr), (
+        f"W31: the no-model_path arm of {expr!r} is not the full name — that "
+        "arm is the vLLM/LiteLLM/strata/saber card, four of five backends")
+    assert not re.search(r"if\s*\(\s*m\.model_path\s*\)", body), (
+        "W31: the tooltip is conditional on model_path again; model_path is "
+        "llama-only, so the other four backends truncate with nothing on hover")
+
+
+def test_w31_a_tab_switch_without_metrics_clears_the_detail_surfaces():
+    """W31 item 2 (STRUCTURAL): a box with no metrics shows no box's numbers.
+
+    ``selectSystem`` ran ``resetDetailCharts()`` — which destroys the GPU and
+    engine cards — and then stopped, because ``if (s && s.metrics)`` is false
+    for a box down past the stale hold. Everything the detail view renders
+    OUTSIDE those two containers kept its text: CPU %, Memory %, the memory
+    detail line, Swap, Host Health, and the whole W9 tile including its
+    ``<h2>`` reading "All engines — <the box you were just on>". Click a
+    red-dotted peer tab and that is the screen: blank GPU and engine areas
+    under the new tab, with the previous box's numbers still printed. FV made
+    tab switching the common path and the fleet view the landing view, so this
+    stopped being theoretical.
+
+    Pinned: the clear runs on the no-metrics path (the ``else`` arm, after the
+    destroy), every surface named above returns to the markup's own '–', the
+    two cards with nothing to say are hidden, and the W9 heading is rebound to
+    the system that was selected.
+
+    **M2:** restore the early return without clearing (delete the ``else``
+    arm) → FAIL.
+    **M2 (variant):** clear the values but leave ``#llm-summary-sys`` alone →
+    FAIL, because the heading is the loudest instance of the defect."""
+    html = _read_index_html()
+    code = _js_code(html)
+    for surf in _DETAIL_SURFACES + ("llm-summary-sys", "swap-card",
+                                    "host-health-card", "llm-summary"):
+        assert f'id="{surf}"' in html, (
+            f"W31: #{surf} is not in the markup; the clear below would be "
+            "resetting an id that never renders")
+
+    sel = _js_block(code, "function selectSystem(")
+    assert re.search(r"const sm = s && s\.metrics \? detailMetrics\(name\) : null;",
+                     sel), (
+        "W31: selectSystem no longer resolves metrics through one test; the "
+        "clear has to hang off the same condition that skips the render")
+    assert re.search(r"\}\s*else\s*\{\s*clearDetailSurfaces\(name\);\s*\}", sel), (
+        "W31: nothing clears the detail surfaces when there are no metrics; "
+        "resetDetailCharts() only empties the GPU and engine containers, so "
+        "CPU/Memory/Swap/Host Health and the W9 tile keep the previous box's "
+        "text under this box's tab")
+    assert sel.index("resetDetailCharts()") < sel.index("clearDetailSurfaces(name)"), (
+        "W31: the clear runs before resetDetailCharts(), so a later reset can "
+        "still leave a card behind holding the old values")
+
+    clear = _js_block(code, "function clearDetailSurfaces(")
+    for surf in _DETAIL_SURFACES:
+        assert f"'{surf}'" in clear, (
+            f"W31: clearDetailSurfaces never resets #{surf}; it is one of the "
+            "surfaces that keeps another box's number")
+    assert re.search(r"el\.textContent = '–';", clear), (
+        "W31: the surfaces are not returned to the markup's own '–' glyph")
+    assert "document.getElementById('llm-summary-sys').textContent = sys" in clear, (
+        "W31: the W9 heading keeps the box that was on screen before")
+    for card in ("swapCard", "healthCard", "summary"):
+        assert re.search(rf"{card}\.style\.display = 'none'", clear), (
+            f"W31: {card} stays visible with no data behind it")
+
+
+def test_w31_gpu_scope_falls_back_to_position_when_index_is_missing():
+    """W31 item 3 (STRUCTURAL): a GPU with no ``index`` still gets its own id.
+
+    ``gpuScope`` interpolated ``gpu.index`` with no fallback, so a payload
+    carrying two GPUs without ``index`` produced ``gpu-A-undefined`` twice:
+    the second card overwrote ``gpuCharts[scope]`` and the first chart leaked
+    (Chart.js still holds it — the same registry FV item 2 is about). Every
+    collector sets ``index`` today, which is exactly why this is a fallback
+    rather than a fix: the card title already defended itself with
+    ``gpu.name || …`` where the id did not.
+
+    Pinned: the fallback lives INSIDE ``gpuScope`` so no call site can forget
+    it, it distinguishes a missing index from index ``0``, and ``updateGPUs``
+    passes the position it enumerates.
+
+    **M3:** ``const index = gpu.index;`` (drop the fallback) → FAIL: two GPUs
+    with no index collide at one id again.
+    **M3 (variant):** ``gpu.index || position`` → FAIL, because GPU 0 is a
+    real index and would fall through to its position."""
+    code = _js_code(_read_index_html())
+    scope = _js_block(code, "function gpuScope(")
+    assert "${sysKey}" in scope and "${index}" in scope, (
+        f"W31: gpuScope must still interpolate both parts; got {scope.strip()}")
+    assert re.search(r"gpu\.index != null", scope), (
+        f"W31: gpuScope has no index fallback that keeps index 0: {scope.strip()}")
+    assert "position" in scope, (
+        "W31: the fallback is not positional, so two GPUs with no index "
+        "still land on the same id")
+
+    body = _js_block(code, "function updateGPUs(")
+    assert re.search(r"gpuScope\(sysKey, gpu, position\)", body), (
+        "W31: updateGPUs does not hand gpuScope the gpu and its position")
+    assert "gpuScope(sysKey, gpu.index)" not in body, (
+        "W31: a call site still passes the raw index, bypassing the fallback")
+    assert re.search(r"for \(const \[position, gpu\] of gpus\.entries\(\)\)", body), (
+        "W31: updateGPUs does not enumerate positions, so there is nothing "
+        "for the fallback to fall back to")
+
+
+def test_w31_leaving_the_fleet_view_destroys_its_engine_cards():
+    """W31 item 4 (STRUCTURAL): the fleet exit destroys, like the detail exit.
+
+    ``renderFleetLlmCards()`` reconciles against the CURRENT payload, so it is
+    the only thing that ever destroys a fleet card — and it never runs again
+    once you are on a box's tab. Both card sets then live at once: the detail
+    set sits frozen-but-live while the reader is on the fleet view, every
+    ``resizeAllCharts()`` fan-out walks both, and at N boxes × M engines the
+    landing view holds N×M Chart instances with no bound (density reduces
+    size, never count — logged in the untracked backlog).
+
+    Pinned: ``resetFleetCards()`` destroys before it clears, and is called on
+    the detail path — after the fleet branch's early return, so entering the
+    fleet view never throws away the set it is about to render into.
+
+    **M4:** remove the ``resetFleetCards()`` call → FAIL.
+    **M4 (variant):** ``fleetLlmCards.clear()`` without ``destroy()`` → FAIL,
+    which is the leak FV item 2 already named."""
+    code = _js_code(_read_index_html())
+    sel = _js_block(code, "function selectSystem(")
+    assert "resetFleetCards()" in sel, (
+        "W31: nothing destroys the fleet cards on leaving the fleet view; "
+        "both card sets stay live at once and every resize walks both")
+    assert sel.index("renderFleetLlmCards();") < sel.index("resetFleetCards()"), (
+        "W31: resetFleetCards() runs on the fleet ENTER path, before "
+        "renderFleetLlmCards() — it belongs on the detail path only")
+
+    reset = _js_block(code, "function resetFleetCards(")
+    assert re.search(r"for \(const card of fleetLlmCards\.values\(\)\) "
+                     r"card\.destroy\(\);", reset), (
+        "W31: the fleet cards are not destroyed; LLMCard.destroy() is also "
+        "what removes the card's root from the container")
+    assert reset.index("card.destroy()") < reset.index("fleetLlmCards.clear()"), (
+        "W31: the map is cleared before the cards are destroyed, so the "
+        "instances survive the handle — the FV item 2 leak")
+
+
+def test_w31_no_chart_is_handed_the_shared_chart_defaults_plugins():
+    """W31 item 5 (STRUCTURAL): ``chartDefaults`` is a template, never a live
+    options object.
+
+    Measured against the vendored ``static/chart.umd.min.js`` (Chart.js
+    4.5.1) in the W31 node check (untracked working notes): the literal
+    probe ``a.options.plugins === b.options.plugins`` answers **false**, and
+    that answer is a trap — ``chart.options`` is a resolver PROXY over the
+    object you passed, so even ``chart.options === theObjectYouPassed`` reads
+    false while the object is stored. The honest probe is a write read back
+    through the other chart, and it says the sharing was live: with
+    ``makeLineChart`` passing ``chartDefaults`` itself and the fleet/engine
+    charts passing a shallow spread (whose ``plugins`` IS the same object),
+    ``syncFleetChart``'s ``chart.options.plugins.legend = {…}`` made the
+    Memory Trend card resolve ``legend.display === true``, and the last
+    ``LLMCard.setSeries`` of a tick set every card's tooltip.
+
+    Pinned: every chart construction that reaches ``chartDefaults`` declares
+    its own ``plugins`` object, ``makeLineChart`` no longer hands out the
+    defaults object itself, and the writers that motivated the rule are still
+    there (anti-vacuity — a scan of an empty page proves nothing).
+
+    **M5:** revert ``makeLineChart`` to ``options: chartDefaults`` → FAIL.
+    **M5 (variant):** drop ``plugins: { ...chartDefaults.plugins }`` from
+    ``ensureFleetChart`` → FAIL."""
+    code = _js_code(_read_index_html())
+
+    writers = re.findall(r"chart\.options\.plugins\.(\w+) =", code)
+    assert len(writers) >= 2, (
+        f"W31: {len(writers)} writer(s) assign into chart.options.plugins; "
+        "this pin exists because syncFleetChart and LLMCard.setSeries do")
+
+    sites = {
+        "makeLineChart": _js_block(code, "function makeLineChart("),
+        "ensureFleetChart": _js_block(code, "function ensureFleetChart("),
+        "LLMCard constructor": _js_block(code, "constructor(container, sysLabel)"),
+    }
+    for name, body in sites.items():
+        assert re.search(r"plugins:\s*\{\s*\.\.\.chartDefaults\.plugins\s*\}",
+                         body), (
+            f"W31: {name} builds a chart off chartDefaults without its own "
+            "plugins object, so a write through chart.options.plugins lands "
+            "in the shared literal every other chart reads")
+    assert "options: chartDefaults," not in sites["makeLineChart"], (
+        "W31: makeLineChart hands out the defaults object itself; that chart "
+        "IS the shared literal, and the Memory card inherits whoever writes "
+        "into it first")
+
+    # The two charts that already own a plugins literal must keep owning it.
+    for name in ("buildCpuChart", "makeGpuChart"):
+        body = _js_block(code, f"function {name}(")
+        assert re.search(r"plugins:\s*\{", body), (
+            f"W31: {name} no longer declares its own plugins object")

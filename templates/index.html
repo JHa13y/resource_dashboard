@@ -1188,6 +1188,8 @@ function ensureFleetChart() {
     data: { labels: [], datasets: [] },
     options: {
       ...chartDefaults,
+      // W31: its own plugins object — syncFleetChart writes legend into it.
+      plugins: { ...chartDefaults.plugins },
       scales: {
         ...chartDefaults.scales,
         y: {
@@ -1303,6 +1305,55 @@ function resetDetailCharts() {
   llmCardsOwner = null;
 }
 
+/* W31: the fleet exit mirrors the detail exit. `renderFleetLlmCards()` only
+   reconciles against what the CURRENT payload wants, so nothing else ever
+   takes the fleet's cards down — switching to a box left the whole fleet set
+   alive: the detail set frozen-but-live beside it, and every resizeAllCharts()
+   fan-out walking both. `LLMCard.destroy()` is chart-first and removes the
+   card's own root, which is why the container needs no emptying here (the
+   detail path above is the same shape). */
+function resetFleetCards() {
+  for (const card of fleetLlmCards.values()) card.destroy();
+  fleetLlmCards.clear();
+}
+
+/* A tab switch to a box with no metrics (down past the stale hold, or never
+   scraped) has to take the PREVIOUS box's numbers off the screen.
+   resetDetailCharts() already emptied the GPU and engine cards, and with no
+   metrics nothing below re-renders, so CPU %, Memory %, Swap, Host Health and
+   the W9 tile — heading included, which read "All engines — <the box you were
+   just on>" — kept the text of a box that is not the one whose tab is
+   highlighted. Every value goes back to the markup's own '–', the two cards
+   that have nothing to say are hidden, and the W9 heading is rebound to the
+   box you are actually on. */
+function clearDetailSurfaces(sys) {
+  const clear = (...ids) => {
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.textContent = '–';
+      el.style.color = '';
+      el.removeAttribute('title');
+    }
+  };
+  clear('cpu-val', 'mem-val', 'mem-detail');
+  const swapCard = document.getElementById('swap-card');
+  if (swapCard) swapCard.style.display = 'none';
+  clear('swap-val', 'swap-label', 'swap-io');
+  const healthCard = document.getElementById('host-health-card');
+  if (healthCard) healthCard.style.display = 'none';
+  clear('host-health-line');
+  const summary = document.getElementById('llm-summary');
+  if (summary) {
+    /* Hidden (there are no totals to show) AND renamed: a hidden heading
+       carrying the old box is one render path away from being visible. */
+    document.getElementById('llm-summary-sys').textContent = sys;
+    clear('llm-summary-gen', 'llm-summary-prompt', 'llm-summary-active',
+      'llm-summary-queued', 'llm-summary-deferred');
+    summary.style.display = 'none';
+  }
+}
+
 /* Apply the selected view to the layout. Idempotent: run at load (the
    markup default must not decide — sysState.selected comes from
    default_view) and on every tab click, including clicks on the tab
@@ -1355,19 +1406,24 @@ function selectSystem(name) {
     return;
   }
   const s = sysState.systems.get(name);
+  /* W31: leaving the fleet view takes its cards down (item 4), and arriving
+     at a box with no metrics takes the previous box's values down with it
+     (item 2) — the old `if (s && s.metrics)` simply stopped here, so the
+     detail surfaces kept the text of the box you were just on. */
+  resetFleetCards();
   resetDetailCharts();
-  if (s && s.metrics) {
-    // Local system: detail data is the top-level payload (its
-    // systems[].metrics is a slim fleet projection). Peers: their
-    // systems[].metrics (full projection).
-    const sm = detailMetrics(name);
-    if (sm) {
-      updateSystem(sm);
-      updateGPUs(name, sm.gpus || []);
-      renderLLMCards();
-      updateSwap(sm);
-      updateHostHealth(sm);
-    }
+  // Local system: detail data is the top-level payload (its
+  // systems[].metrics is a slim fleet projection). Peers: their
+  // systems[].metrics (full projection).
+  const sm = s && s.metrics ? detailMetrics(name) : null;
+  if (sm) {
+    updateSystem(sm);
+    updateGPUs(name, sm.gpus || []);
+    renderLLMCards();
+    updateSwap(sm);
+    updateHostHealth(sm);
+  } else {
+    clearDetailSurfaces(name);
   }
 }
 
@@ -1390,6 +1446,14 @@ const chartDefaults = {
   responsive: true,
   maintainAspectRatio: false,
   animation: { duration: 0 },
+  /* W31: a TEMPLATE, never a live option object. Chart.js v4.5.1 stores what
+     you hand it and exposes `chart.options` as a resolver proxy over it, so
+     `chart.options.plugins.X = …` writes through to the object you passed —
+     measured in the W31 node check (untracked working notes), not assumed.
+     Two sites assign into `chart.options.plugins.legend` — syncFleetChart,
+     and LLMCard.setSeries on every card every tick — so a chart built on this
+     literal directly grew the fleet legend and inherited the last card's
+     tooltip. Every construction site therefore spreads its OWN `plugins`. */
   plugins: { legend: { display: false } },
   scales: {
     x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: 'rgba(255,255,255,.06)' } },
@@ -1420,7 +1484,11 @@ function makeLineChart(canvasId, label, color) {
         fill: { target: 'origin', above: hexToRgba(color, 0.15) },
       }],
     },
-    options: chartDefaults,
+    options: {
+      ...chartDefaults,
+      // W31: its own plugins object — see the note on chartDefaults.
+      plugins: { ...chartDefaults.plugins },
+    },
   });
 }
 
@@ -1561,12 +1629,25 @@ function makeGpuChart(canvasId) {
 const gpuCharts = {};
 
 /* Every element id inside a GPU card is built here and looked up here.
-   `gpu.index` is unique WITHIN a host, so box A's GPU 0 and box B's GPU 0
-   produced the same ids; `getElementById` returns the FIRST match, so on the
-   fleet view (where every box's cards share the document) one box's card was
-   written with another box's numbers, or never rendered at all. Scoping the
-   id by system is what makes the two cards addressable separately. */
-function gpuScope(sysKey, index) {
+   `gpu.index` is unique WITHIN a host, so two boxes both reporting index 0
+   would build the same id IF they were ever in the document together. They
+   are not: `#gpu-container` lives in `#detail-sections`, `updateGPUs` is only
+   ever called with `sysState.selected`, and every detail switch runs
+   `resetDetailCharts()`, which empties the container — so `getElementById`
+   has never had two candidates to choose between, and no sequence of tab
+   switches reproduces a mispairing today.
+
+   The scope is therefore construction hygiene, not a live fix: it keeps the
+   id space collision-free by construction, and it is what stops the collision
+   becoming real the day the fleet view grows a GPU grid (see DECISIONS.md).
+
+   The `index` fallback is the gap that IS reachable today: a payload with two
+   GPUs missing `index` would put both at `${sysKey}-undefined`, overwrite
+   `gpuCharts[scope]` and leak the first chart. Every collector sets `index`
+   now; the card title already defended itself with `gpu.name || …` where the
+   id did not. */
+function gpuScope(sysKey, gpu, position) {
+  const index = gpu && gpu.index != null ? gpu.index : position;
   return `${sysKey}-${index}`;
 }
 
@@ -1686,10 +1767,10 @@ function updateSystem(m) {
 function updateGPUs(sysKey, gpus) {
   const container = document.getElementById('gpu-container');
 
-  for (const gpu of gpus) {
+  for (const [position, gpu] of gpus.entries()) {
     /* One scope per (system, index): see gpuScope(). Every id below is
        built from it and every lookup reads it back. */
-    const scope = gpuScope(sysKey, gpu.index);
+    const scope = gpuScope(sysKey, gpu, position);
     let card = document.getElementById(`gpu-${scope}`);
 
     /* Create card on first sight */
@@ -1869,6 +1950,8 @@ class LLMCard {
       },
       options: {
         ...chartDefaults,
+        // W31: its own plugins object — setSeries writes legend into it.
+        plugins: { ...chartDefaults.plugins },
         scales: {
           ...chartDefaults.scales,
           y: {
@@ -2014,9 +2097,18 @@ class LLMCard {
       statusEl.removeAttribute('title');
     }
     const modelEl = this.q('.llm-model');
-    modelEl.textContent = m.model != null ? m.model : '–';
-    if (m.model_path) modelEl.title = m.model_path;
-    else modelEl.removeAttribute('title');
+    const modelName = m.model != null ? m.model : '–';
+    modelEl.textContent = modelName;
+    /* W31: the tooltip is the recovery path for the ellipsis, so it carries
+       the FULL name on every backend. `.llama-model` truncates (nowrap +
+       text-overflow), and `model_path` is emitted only by llama's /props
+       (collectors/llm.py:532-535) — gating the title on it left a vLLM,
+       LiteLLM, strata or saber card reading `meta-llama/Llama-3.1-70B-Ins…`
+       with nothing on hover, where the name used to wrap and stay readable.
+       The path is appended when present, never substituted for the name. */
+    modelEl.title = m.model_path
+      ? `${modelName} — ${m.model_path}`
+      : modelName;
 
     /* Build info (llama only) */
     const buildEl = this.q('.llm-build');
