@@ -17589,9 +17589,11 @@ _GPU_HARNESS_SHAPES = [
     "an unreadable entry does not adopt a DIFFERENT device's identity (W36)",
     "two unreadable BDF reads in one tick do not collide on one scope (W36)",
     # W38 items 2 and 3: the adoption guard's EVIDENCE. These fixtures carry the
-    # board-vendor fold the collectors actually write into `name`, which is what
-    # makes them red on the pre-W38 source — the W36 set passed on unfolded
-    # names the producer cannot emit.
+    # board-vendor fold the collectors actually write into `name`; the W36 set
+    # passed on unfolded names the producer cannot emit, so it exercised a
+    # payload that cannot arrive. Their red counterpart is `mutate=no-fold-strip`
+    # on THIS tree (2 scenarios), not a run against the pre-W38 client — see
+    # test_w34_evidence_harness_executes_the_gpu_surface.
     "a failed BDF read on a box whose names carry the vendor fold is one card (W38 M2)",
     "a folded-name flap does not split the fleet column either (W38)",
     "a name that changed outside the fold is not adoption evidence (W38)",
@@ -17667,18 +17669,25 @@ def test_w34_evidence_harness_executes_the_gpu_surface():
     (`mutate=strip-bound`) → FAIL. **W36 M5:** age the strip's clock on the
     render (`mutate=strip-clock-render`) → FAIL.
 
-    **W38 (re-measured here, and against the HEAD client source):** the three
-    guard scenarios added by W38 are RED on `2de39aa`'s `templates/index.html`
-    (36/39 there) — the fold-carrying fixture is the shipped shape, so
-    `nvFolded → nvNoBdf` really did build two cards for one GPU, the strip really
-    did read `42%,11%,42%` for it, and the never-readable entry really did wear a
-    departed card's BDF while the departed device went unmarked. That is a
-    shipped defect, not a test bug.
+    **W39 retraction — there was no pre-fix harness run.** An earlier version of
+    this docstring reported the three W38 guard scenarios red on the
+    `2de39aa` `templates/index.html`. That run cannot be performed: `declOf`
+    extracts `gpuNameKey` from the template and throws ``missing function gpuNameKey(``
+    on any client source that predates W38 item 2, so no verdict can come out of
+    a pre-fix tree. The evidence behind the three defects is the mutation set
+    below — each mode re-applies one regression to THIS tree beside a green
+    control (39/39) — plus the W36 review's reading of the collectors. The
+    counts below were re-measured on this tree; where the commit body disagrees
+    with them, the body is wrong (it says removing the continuity precondition
+    reddens 2 scenarios — the observed number is 1, and `no-continuity` is
+    pinned to exactly that count below).
     **W38 M1:** strip `pci_bus_id`/`name` from `_fleet_gpu_entry` → the local
     projection scenario FAILS (the cell repeats the healthy Arc and the marker
     names nothing) and ``test_w38_local_fleet_projection_carries_gpu_identity``
     FAILS. **W38 M2:** the fold-carrying flap fixture, one failed read → one
-    card, no duplicate: GREEN here, RED on HEAD. **W38 M3:**
+    card, no duplicate: GREEN here, and `here` IS HEAD — the regression it pins
+    is re-applied by `mutate=no-fold-strip` (W38 M3), not by checking out the
+    previous commit. **W38 M3:**
     (`mutate=no-fold-strip`) → FAIL (2: the detail flap and the fleet column).
     **W38 M4:** (`mutate=no-continuity`) → FAIL (1: the never-readable entry
     adopts the departed scope). **W38 M5:** a card that lost a readable BDF this
@@ -17953,3 +17962,107 @@ def test_w33_no_tracked_note_restores_a_w32_overstatement():
     assert "changed=false" in probe, (
         "W33: row 4a lost the comparison the tooltip refutation rests on, so "
         "the harness would print a before/after pair nobody compares.")
+
+
+# The four W39 claim-literals, in the words the retraction retracted. A
+# correction that lives only in a commit message protects nothing: the reader
+# who is misled is the reader of the file CI runs. Built by concatenation so
+# this file's own source cannot match them (the W32/W33 rule).
+_W39_RETRACTED_CLAIMS = {
+    # The scenario count the impossible pre-fix run supposedly printed.
+    "the pre-fix run's scenario count": "36" + "/39",
+    # The same claim naming the commit it was supposedly run against.
+    "the pre-fix run naming its source": "RED on " + "`2de39aa`",
+    # Why the W38 fixtures were said to fail there.
+    "the fold as the cause of a pre-fix red":
+        "makes them " + "red on the pre-W38 source",
+    # `here` IS HEAD, so no scenario can be green here and red on HEAD. A
+    # named revision (`HEAD~1`) is not the self-reference and stays allowed.
+    "green here and red on HEAD": "GREEN here, " + "RED on HEAD" + "(?!~)",
+}
+
+
+def test_w39_no_tracked_note_restores_the_retracted_pre_fix_run():
+    """W39 item 1 (STRUCTURAL): the pre-fix run stays retracted, and the count
+    the docstring carries is the count the harness prints.
+
+    `31773d5`'s commit body was amended to say the three W38 guard scenarios
+    were never red on the `2de39aa` template — the harness extracts `gpuNameKey`
+    from the template with `declOf`, which throws on any client source that
+    predates W38 item 2, so that tree cannot produce a verdict at all. The
+    claim itself survived verbatim in this file, twice, which is the worst of
+    both: the retraction protected nothing while the false evidence stayed
+    where CI reads it.
+
+    Pinned: none of the four claim-literals appears in this file, the template
+    or the tracked docs; and `mutate=no-continuity` reddens exactly the number
+    of scenarios the docstring now states (1 of 39, re-measured here — the
+    commit body's "2 red" for the same mode is wrong, and since the body is
+    already amended it is noted here instead of rewritten again).
+
+    **W39 M1:** restore the pre-fix sentence, or the count it printed, in any
+    tracked file → FAIL.
+    **W39 M2:** restore the self-refuting pair — a scenario called green "here"
+    and red on HEAD in the same breath — → FAIL.
+    **W39 (control):** reword the corrected passages freely, or name a revision
+    ("RED on HEAD~1") → GREEN; this scan matches the claims, not the prose."""
+    root = Path(__file__).resolve().parent.parent
+    files = ["templates/index.html", "tests/test_metrics.py"]
+    files += [f"documentation/{p.name}"
+              for p in sorted((root / "documentation").glob("*.md"))]
+    assert len(files) >= 8, f"W39: only {len(files)} file(s) in scope to scan"
+
+    texts = {}
+    for rel in files:
+        path = root / rel
+        assert path.exists(), f"W39: {rel} is missing; the scan is not vacuous"
+        texts[rel] = path.read_text()
+    # Anti-vacuity: the scan read the suite it claims to scan.
+    assert "no-continuity" in texts["tests/test_metrics.py"], (
+        "W39: the file scanned as tests/test_metrics.py carries no mutation "
+        "mode, so this is not the suite the retracted claim lived in")
+
+    for rel, text in texts.items():
+        for label, claim in _W39_RETRACTED_CLAIMS.items():
+            hit = re.search(claim, text)
+            if hit:
+                snippet = text[max(0, hit.start() - 60):hit.end() + 60]
+                raise AssertionError(
+                    f"W39: {rel} restores the retracted claim ({label}): "
+                    f"…{snippet}… — the pre-fix harness run never happened in a "
+                    "form that could produce a verdict; cite a `mutate=` mode "
+                    "run against this tree instead")
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed on this runner")
+
+    def _harness(*args: str) -> tuple[int, str]:
+        # `Popen`, not `subprocess.run`: the autouse `no_real_nvidia` fixture
+        # replaces `run` with a mock for every test in this file, and that
+        # patch is about GPU CLIs, not about node.
+        with subprocess.Popen([node, str(root / _GPU_HARNESS), *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as proc:
+            out, err = proc.communicate(timeout=120)
+            return proc.returncode, out + err
+
+    control_code, control = _harness()
+    control_total = re.search(r"(\d+)/(\d+) scenarios pass", control)
+    assert control_code == 0 and control_total, (
+        f"W39: the control run is not green, so a red mutation proves nothing:"
+        f"\n{control}")
+    code, out = _harness("mutate=no-continuity")
+    total = re.search(r"(\d+)/(\d+) scenarios pass", out)
+    assert code != 0 and total, (
+        f"W39: mutate=no-continuity did not fail, so the adoption continuity "
+        f"precondition is no longer pinned:\n{out}")
+    red = int(total.group(2)) - int(total.group(1))
+    assert int(total.group(2)) == len(_GPU_HARNESS_SHAPES), (
+        f"W39: the harness runs {total.group(2)} scenarios and "
+        f"_GPU_HARNESS_SHAPES names {len(_GPU_HARNESS_SHAPES)}")
+    assert red == 1, (
+        f"W39: mutate=no-continuity reddens {red} scenarios, but "
+        "test_w34_evidence_harness_executes_the_gpu_surface states 1. Fix the "
+        "sentence to the observed number — do not leave the two disagreeing, "
+        "which is the defect this item exists to remove")
