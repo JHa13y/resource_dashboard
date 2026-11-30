@@ -9,6 +9,17 @@ vendor and the board/package vendor (e.g. `NVIDIA GeForce RTX 3090 (Gigabyte)`,
 one payload may claim the same PCI BDF: a colliding BDF means a mis-resolved card, so it is
 warned about and the duplicate dropped rather than silently rendered.
 
+**What the renumbering costs the page.** Because `index` is positional, the physical card
+behind a card element changes whenever the merged list changes shape — one vendor's chain
+answering nothing on one tick, the 30 s AMD negative cache flipping a mixed box, the
+collision guard dropping an entry. The client therefore rewrites each card's header every
+tick, removes the cards this payload no longer reports, and clears a trend line rather than
+continuing it when the card under a surviving tile changes. Two caveats travel with that:
+a card whose BDF read FAILED is identified by position like one that never had a BDF, so
+`gpuIdentityFor` keeps its previous identity instead of reading the blip as a new card (W34);
+and a tick that reports no GPUs at all is held as a gap for a few ticks rather than acted on
+as a fact — see [troubleshooting.md](troubleshooting.md).
+
 On NVIDIA-only boxes the AMD probe is negative-cached for 30 s so the `amd-smi` subprocess
 isn't spawned every second, while a freshly loaded `amdgpu` driver is still picked up.
 

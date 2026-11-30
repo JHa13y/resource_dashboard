@@ -12,6 +12,8 @@ import logging
 import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -16302,7 +16304,7 @@ def test_w31_gpu_scope_falls_back_to_position_when_index_is_missing():
         "W31: updateGPUs does not hand gpuScope the gpu and its position")
     assert "gpuScope(sysKey, gpu.index)" not in body, (
         "W31: a call site still passes the raw index, bypassing the fallback")
-    assert re.search(r"for \(const \[position, gpu\] of gpus\.entries\(\)\)", body), (
+    assert re.search(r"for \(const \[position, gpu\] of [\w.]+\.entries\(\)\)", body), (
         "W31: updateGPUs does not enumerate positions, so there is nothing "
         "for the fallback to fall back to")
 
@@ -16521,31 +16523,41 @@ def test_w32_gpu_card_header_names_the_gpu_whose_numbers_it_shows():
     gauges into the FIRST GPU's card. W32 checked that before writing a
     ``destroy()`` guard for a path that does not exist.
 
-    Pinned: the title is one named value built from the SAME resolved index the
-    id uses (so the payload the positional fallback exists for cannot render
-    "GPU undefined · …"), it is written into an id-scoped ``<h3>``, and the
-    write sits OUTSIDE the create block.
+    Pinned: the title is built from the SAME resolved index the id uses (so the
+    payload the positional fallback exists for cannot render "GPU undefined ·
+    …"), it is written into an id-scoped ``<h3>``, and — W34 — the write is
+    pinned by PROPERTY: reachable on every iteration of the GPU loop with no
+    condition guarding it, and writing the value the create path seeds.
+
+    **W34 — why the property replaced the spelling.** The W32/W33 pin accepted
+    any refresh that sat outside the create block, so moving the statement into
+    ``else if (card.dataset.pci !== identity)`` left the suite at 483 passed
+    (measured, not predicted). A conditional refresh is the W32 defect in a new
+    costume: a card created on a degraded tick — pynvml's ``"Unknown GPU"`` at
+    ``collectors/gpu.py:249-250``, or a name that changes while the BDF holds —
+    never re-reads its own header. Two further axes were spelling-pinned and
+    are pinned by property now: the lookup had to be exactly
+    ``document.getElementById(`gpu-title-${scope}`)`` (a ``byId()`` helper or a
+    selector reddened it), and the right-hand side had to be the identifier
+    ``title`` (inlining the template literal reddened it). What is pinned is
+    that the target is the element whose id is built from this iteration's
+    ``scope``, and that the value written is the value the create path seeds.
 
     **M4:** delete the update-path write → FAIL (header never refreshes).
-    **M5:** move it inside ``if (!card)`` → FAIL (refresh is back to
-    creation-only, which is the defect).
+    **M5:** move it inside ``if (!card)`` → FAIL (creation-only, the defect).
+    **W34 M5:** move it into the ``else if (card.dataset.pci !== identity)``
+    branch → FAIL. It was GREEN under the W33 pin; that green was the hole.
     **M5 (variant):** ``GPU ${gpu.index}`` in the title → FAIL, the raw index
     the fallback was added for renders "undefined".
-    **W33 M6:** wrap the refresh in a null guard — resolve the scoped ``<h3>``
-    into a local and ``if (headerEl) headerEl.textContent = title``, or the same
-    statement with ``?.`` → GREEN. The W32 regex matched one exact one-line
-    spelling and reded it, which is a false positive on the very statement this
-    pin exists to protect."""
+    **W34 M5 (control):** rename ``title``, resolve the header into a local, or
+    inline the template literal at BOTH the seed and the refresh → GREEN."""
     code = _js_code(_read_index_html())
     body, _, _ = _js_block_span(code, "function updateGPUs(")
 
-    # The title is one value, built from the resolved index, used by both paths.
+    # The index the title and the id must agree on.
     assert re.search(r"const index = gpuIndex\(gpu, position\);", body), (
         "W32: updateGPUs does not resolve the index through gpuIndex(), so "
         "the title and the id can disagree about which index a GPU is at")
-    assert re.search(r"const title = `GPU \$\{index\} · \$\{gpu\.name \|\|", body), (
-        "W32: the card title is not built from the resolved index with a "
-        "name fallback")
     assert "GPU ${gpu.index}" not in body, (
         "W32: the title still interpolates the raw gpu.index; on the payload "
         "the positional fallback exists for it renders 'GPU undefined · …'")
@@ -16553,55 +16565,97 @@ def test_w32_gpu_card_header_names_the_gpu_whose_numbers_it_shows():
     # The h3 is addressable, and the create path seeds it.
     assert 'id="gpu-title-${scope}"' in body, (
         "W32: the <h3> has no scoped id, so the update path cannot find it")
-    assert re.search(r"<h3 id=\"gpu-title-\$\{scope\}\">\$\{title\}</h3>", body), (
-        "W32: the create path no longer seeds the header with the title")
 
-    # The refresh itself, and WHICH block it sits in. W33: the pin takes any
-    # spelling of ONE refresh — the direct assignment, an optional-chaining
-    # guard, or the element resolved into a local and null-guarded. The W32
-    # regex demanded one exact one-line form, so adding a null guard to the
-    # statement this pin exists to protect went RED; a pin that reds correct
-    # code trains the next author to delete it. What is pinned is the FACT of
-    # the refresh and which block it lives in, never its spelling.
-    _, create_start, create_end = _js_block_span(body, "if (!card)")
-    refreshes = _gpu_header_refreshes(body)
+    # The loop the refresh has to be reachable inside, and every write to the
+    # scoped header within it.
+    loop = _js_block(body, "for (const [position, gpu] of report.gpus.entries())")
+    refreshes = _gpu_header_refreshes(loop)
     assert refreshes, (
         "W32: nothing refreshes the GPU card header on the update path, so a "
         "card reused under a new physical GPU keeps the old GPU's name while "
         "its gauges read the new one")
-    assert any(not create_start < start < create_end for start in refreshes), (
-        "W32: the header refresh is inside the create block — it runs once, "
-        "which is exactly the defect this pin exists for")
+
+    # THE PROPERTY: reachable on EVERY iteration, with nothing guarding it.
+    # "Somewhere outside the create block" is what W33 pinned, and a refresh
+    # sitting in the identity branch satisfies it while refreshing nothing on
+    # the ticks the identity holds — which is most of them.
+    nested = _js_blocks_after(loop, r"\{")
+
+    def guarded(offset: int) -> bool:
+        return any(open_at < offset < close for open_at, close in nested)
+
+    unguarded = [start for start, _ in refreshes if not guarded(start)]
+    assert unguarded, (
+        "W34: every GPU-header refresh sits inside a condition, so a card "
+        "created on a degraded tick keeps a stale header for as long as the "
+        "condition stays false")
+    early = [m.start() for m in
+             re.finditer(r"\b(?:continue|return|throw)\b", loop[:min(unguarded)])
+             if not guarded(m.start())]
+    assert not early, (
+        "W34: an unconditional continue/return/throw precedes the header "
+        "refresh, so the iterations it skips never reach it")
+
+    # THE VALUE: the update writes what the create path seeds, whatever either
+    # is called. Two paths that disagree about the value is the defect; two
+    # paths that disagree about the identifier is not.
+    seed = re.search(
+        r"<h3 id=\"gpu-title-\$\{scope\}\">\s*\$\{(.+?)\}\s*</h3>", loop)
+    assert seed, (
+        "W32: the create path no longer seeds the header from an interpolated "
+        "value, so there is nothing for the update path to agree with")
+    seeded = _js_resolve(loop, seed.group(1))
+    assert any(_js_resolve(loop, rhs) == seeded for _, rhs in refreshes), (
+        "W34: the header refresh writes a different value than the one the "
+        "create path seeds, so the two paths can name different GPUs")
+    assert "${index}" in seeded and "gpu.name ||" in seeded, (
+        "W32: the header value is not built from the resolved index with a "
+        "name fallback")
 
 
-# The scoped ``<h3>`` lookup and the write that follows it: directly
-# (``.textContent = title``, ``?.textContent = title``) or through the local the
-# lookup was stored in. Split from the pin so a null guard on either side of the
-# lookup stays green (W33).
-_GPU_HEADER_LOOKUP = re.compile(
-    r"document\.getElementById\(\s*`gpu-title-\$\{scope\}`\s*\)")
-_GPU_HEADER_WRITE = re.compile(r"^\s*(?:\?\.|\.)\s*textContent\s*=\s*title\b")
+# The scoped ``<h3>``: an id built from the same ``scope`` as the card. The
+# lookup FORM is free — ``getElementById``, a ``byId`` helper, a concatenated
+# selector — because what makes it THE header is the id (W34).
+_GPU_HEADER_ID = re.compile(r"gpu-title-\$\{scope\}|['\"]gpu-title-['\"]\s*\+")
+_GPU_TEXT_WRITE = re.compile(r"(?:\?\.|\.)\s*textContent\s*=\s*")
 
 
-def _gpu_header_refreshes(body: str) -> list[int]:
-    """Start offsets of every GPU-header refresh in *body*.
+def _js_resolve(block: str, expr: str, depth: int = 0) -> str:
+    """*expr* with every locally bound identifier replaced by its value.
 
-    One refresh is the scoped ``<h3>`` lookup followed by an assignment of
-    ``title`` to its ``textContent``, in any of the spellings an author reaches
-    for. Offsets, not matches, so the caller can ask WHICH block a refresh sits
-    in — the same question :func:`_js_block_span` answers for a token."""
-    starts = []
-    for m in _GPU_HEADER_LOOKUP.finditer(body):
-        tail = body[m.end():]
-        if _GPU_HEADER_WRITE.match(tail):
-            starts.append(m.start())
-            continue
-        alias = re.search(r"(?:const|let|var)\s+(\w+)\s*=\s*$", body[:m.start()])
-        if alias and re.search(
-                rf"\b{alias.group(1)}\s*(?:\?\.|\.)\s*textContent\s*=\s*title\b",
-                tail):
-            starts.append(m.start())
-    return starts
+    Lets a pin compare what two paths WRITE rather than what they are CALLED:
+    a renamed local or an inlined literal stays green, a different value does
+    not. Bounded, because a self-referential binding has no normal form."""
+    expr = expr.strip()
+    if depth >= 4 or not re.fullmatch(r"[A-Za-z_$][\w$]*", expr):
+        return expr
+    m = re.search(rf"(?:const|let|var)\s+{re.escape(expr)}\s*=\s*(.+?);", block, re.S)
+    return expr if not m else _js_resolve(block, m.group(1), depth + 1)
+
+
+def _gpu_header_refreshes(loop: str) -> list[tuple[int, str]]:
+    """``(line start, right-hand side)`` for every GPU-header write in *loop*.
+
+    A write counts when its target resolves to the ``gpu-title-${scope}``
+    element — assigned directly, or through the local the lookup was stored in.
+    Offsets, not matches, so the caller can ask WHICH block a refresh sits in —
+    the same question :func:`_js_block_span` answers for a token."""
+    found: list[tuple[int, str]] = []
+    for m in _GPU_TEXT_WRITE.finditer(loop):
+        line_end = loop.find("\n", m.end())
+        rhs = loop[m.end():line_end if line_end >= 0 else len(loop)].split(";")[0]
+        line_start = loop.rfind("\n", 0, m.start()) + 1
+        lhs = loop[line_start:m.start()]
+        if not _GPU_HEADER_ID.search(lhs):
+            target = lhs.strip()
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", target):
+                continue
+            alias = re.search(
+                rf"(?:const|let|var)\s+{re.escape(target)}\s*=\s*([^;]+);", loop)
+            if not alias or not _GPU_HEADER_ID.search(alias.group(1)):
+                continue
+        found.append((line_start, rhs.strip()))
+    return found
 
 
 def test_w33_update_gpus_reconciles_the_container_and_resets_a_spliced_series():
@@ -16627,26 +16681,27 @@ def test_w33_update_gpus_reconciles_the_container_and_resets_a_spliced_series():
       the label-says-X-value-is-Y class one level down, and the reason the W32
       header fix alone was not enough.
 
-    Pinned: the scopes this payload answers for are resolved up front from
-    ``gpuScope``; every ``gpuCharts`` handle not in that set is destroyed
+    Pinned: the scopes the reconcile works from are resolved up front from
+    ``gpuReport`` through ``gpuScope`` (W34: from the HELD list, not the raw
+    tick); every ``gpuCharts`` handle not in that set is destroyed
     (destroy BEFORE the delete, the FV item 2 order) and every card element not
     in it is removed, both BEFORE the create/update loop, the same
     exit-then-enter shape as ``renderLLMCards``/``renderFleetLlmCards``; the
     physical card under a scope is stashed on ``card.dataset.pci`` from
-    ``gpuIdentity``, which normalizes the BDF the way the server's dedupe key
+    ``gpuIdentityFor``, which normalizes the BDF the way the server's dedupe key
     ``_normalize_bdf`` does and falls back to the index when there is no BDF
     (JetPack's single SoC GPU, index-0-stable); and when that identity changes
     under a surviving scope the series is cleared rather than continued.
 
-    The behavioural half runs locally in node against a DOM stub (untracked,
-    same harness shape as the FV/W25/W26 checks — a gitignored path cannot
-    be cited from a tracked file, W28): two ticks, ``[nv0, amd0]`` then
-    ``[amd0]``, expecting exactly one card, one registry key, the departed
-    card's chart destroyed, and a surviving series holding ONLY the second
-    tick's sample. These pins are the half that has to hold in CI.
+    The behavioural half is EXECUTED, in CI, by the tracked harness at
+    ``documentation/evidence/w34_gpu_reconcile_harness.mjs`` — a DOM stub plus
+    ``node:vm``, no browser and no Chart.js, so unlike the options probe it has
+    no host dependency. ``test_w34_evidence_harness_executes_the_gpu_surface``
+    runs it and requires the verdict; these pins are the half that holds
+    whatever node does or does not exist on the runner.
 
-    **W33 M1:** the harness above → PASS (one card, series ``[11]``, not
-    ``[42, 11]``).
+    **W33 M1:** the harness's departed-GPU scenario → PASS (one card, series
+    ``[11]``, not ``[42, 11]``).
     **W33 M2:** delete the two reconcile loops → FAIL (the departed card stays).
     **W33 M3:** delete the identity-change branch → FAIL (the series splices).
     **W33 M3 (variant):** keep the ``else if`` and drop the ``data.labels``
@@ -16656,12 +16711,16 @@ def test_w33_update_gpus_reconciles_the_container_and_resets_a_spliced_series():
 
     # The set the reconcile works from is derived from the SAME scope helper as
     # the ids, not re-typed — otherwise the reconcile and the cards can
-    # disagree about which scopes exist.
-    assert re.search(r"const present = new Set\(\s*gpus\.map\(\(gpu, position\)"
-                     r" => gpuScope\(sysKey, gpu, position\)\)\);", body), (
-        "W33: updateGPUs does not resolve the scopes this payload answers for "
-        "through gpuScope(), so the reconcile cannot be trusted to agree with "
-        "the ids the cards are built from")
+    # disagree about which scopes exist. W34: it is built from `report.gpus`,
+    # the held list; `gpus`, the raw tick, is the regression this batch exists
+    # for, and reading it here is what M1 re-introduces.
+    assert re.search(r"const present = new Set\(\s*report\.gpus\.map\("
+                     r"\(gpu, position\) => gpuScope\(sysKey, gpu, position\)\)\);",
+                     body), (
+        "W34: updateGPUs reconciles against the raw tick again, so one "
+        "degraded tick — `gpus: []`, a missing key, `gpus: [null]` — destroys "
+        "every chart and removes every card; or it no longer resolves the "
+        "scopes through gpuScope(), so the reconcile can disagree with the ids")
 
     # Registry exit: destroy before delete (FV item 2), guarded by the set.
     reg = _js_block(body, "for (const key of Object.keys(gpuCharts))")
@@ -16686,14 +16745,15 @@ def test_w33_update_gpus_reconciles_the_container_and_resets_a_spliced_series():
     # read by getElementById during it, and a scope that changed physical card
     # would have been updated as though it were the same GPU.
     assert body.index("el.remove()") < body.index(
-            "for (const [position, gpu] of gpus.entries())"), (
+            "for (const [position, gpu] of report.gpus.entries())"), (
         "W33: the reconcile runs after the create/update loop instead of "
         "before it (the renderLLMCards exit-then-enter shape)")
 
     # The identity: one named value, from the one helper, stashed on the card.
-    assert re.search(r"const identity = gpuIdentity\(gpu, index\);", body), (
-        "W33: updateGPUs does not resolve the physical card under the scope "
-        "through gpuIdentity()")
+    assert re.search(r"const identity = gpuIdentityFor\(card, gpu, index\);", body), (
+        "W34: updateGPUs does not resolve the physical card under the scope "
+        "through gpuIdentityFor(), so a failed BDF read is back to reading as "
+        "a different card (see test_w34_a_failed_bdf_read_keeps_the_identity)")
     assert body.count("card.dataset.pci = identity;") == 2, (
         "W33: expected the identity to be stashed once on the create path and "
         "once when it changes; found "
@@ -16728,6 +16788,245 @@ def test_w33_update_gpus_reconciles_the_container_and_resets_a_spliced_series():
         "W33: the domain is not normalized to the server's 4-digit form "
         "(_normalize_bdf), so one card reported with two domain widths reads "
         "as two different cards")
+
+
+def test_w34_a_degraded_gpu_tick_holds_the_cards_instead_of_dropping_them():
+    """W34 item 1 (STRUCTURAL): an empty ``gpus`` is a gap, not a measurement.
+
+    W33 shipped the reconcile reading the raw tick, and the raw tick lies.
+    Both call sites collapse the payload with ``sm.gpus || []``, so ``[]``,
+    ``undefined`` and a missing key reach the client as one value; and
+    ``collectors/gpu.py:217-219`` returns ``[]`` when ``nvmlInit()`` or
+    ``nvmlDeviceGetCount()`` raises, falling through to ``_gpu_cli()``, which
+    is empty on a host with the driver and ``nvidia-ml-py`` but no
+    ``nvidia-smi`` binary. One transient NVML failure therefore destroyed
+    every chart and removed every card, synchronously — and ``gpus: [null]``
+    was worse, because the destructive half ran before anything that could
+    throw, and the throw escaped ``onmessage`` so the page never rebuilt them.
+
+    That is the repo's own rule inverted: ``troubleshooting.md`` says a
+    fabricated 0 is worse than a gap, and DECISIONS says absence must never be
+    invented. W33 invented ABSENCE as a fact instead of a value.
+
+    The fix is the pattern the same file already uses for a down LLM scrape:
+    hold the last answer for a bounded number of ticks, mark the held surface
+    ``stale`` in the LLM cards' own badge language, render an explicit line in
+    an empty container, and never remove a card on a tick that produced no
+    usable entry for it. The hold is bounded, so a GPU that really has gone is
+    still removed.
+
+    Pinned: the reconcile's input is ``gpuReport(sysKey, gpus)``; a tick is an
+    answer only when it is a non-empty array of usable entries; the hold is
+    bounded and keyed on the system; a held tick marks the card and skips the
+    gauges and the series; and an empty container says so out loud.
+
+    **W34 M1:** reconcile against the raw tick → FAIL (the ``report.gpus`` pin
+    in the W33 test, and the harness's hold scenarios).
+    **W34 M2:** remove the hold (``if (false)``, or drop the branch) → FAIL
+    (``mutate=no-hold`` on the tracked harness).
+    **W34 M2 (control):** change ``GPU_HOLD_TICKS`` to any other positive
+    number → GREEN; the bound is a tuning choice, only its existence is
+    pinned."""
+    code = _js_code(_read_index_html())
+    body = _js_block(code, "function updateGPUs(")
+
+    # The reconcile reads the held answer, not the tick.
+    assert re.search(r"const report = gpuReport\(sysKey, gpus\);", body), (
+        "W34: updateGPUs has no gpuReport() step, so the reconcile is back to "
+        "reading one tick as a fact about the hardware")
+
+    # What counts as an answer: non-empty, and every entry usable. A list with
+    # a malformed entry in it is a producer that threw part-way through, not a
+    # box that lost a GPU.
+    usable = _js_block(code, "function gpuTickUsable(")
+    assert "Array.isArray(gpus)" in usable and "gpus.length > 0" in usable, (
+        "W34: gpuTickUsable does not treat an empty or absent list as a gap")
+    assert re.search(r"every\(g => g && typeof g === 'object'\)", usable), (
+        "W34: gpuTickUsable accepts a list a producer left half-built, so "
+        "`gpus: [null]` is back to reconciling against a partial answer")
+
+    # The hold: bounded, per system, and reset by a real answer.
+    report = _js_block(code, "function gpuReport(")
+    assert re.search(r"gpuHeld\.staleTicks < GPU_HOLD_TICKS", report), (
+        "W34: the hold is unbounded, so a GPU that is genuinely gone never "
+        "comes off the page")
+    assert re.search(r"if \(sysKey !== gpuHeld\.sysKey\)", report), (
+        "W34: the hold is not keyed on the system, so one box's cards can be "
+        "held into another box's first tick")
+    assert re.search(r"gpuHeld = \{ sysKey, gpus, staleTicks: 0 \};", report), (
+        "W34: a real answer does not reset the hold, so the bound counts "
+        "degraded ticks since the page loaded rather than since the last one")
+
+    # A held card is a MARKED card: the LLM cards' badge language, not a new
+    # one, and the gauges and the series are left alone (values held, not
+    # invented — the same treatment a failed LLM scrape gets).
+    assert 'id="gpu-stale-${scope}" class="badge warn"' in body, (
+        "W34: a held GPU card has no staleness marker, so a frozen card looks "
+        "like a live one")
+    assert re.search(r"staleEl\.style\.display = report\.stale \? '' : 'none';", body), (
+        "W34: the staleness marker is not driven by the report, so it cannot "
+        "come back on when the surface is held")
+    skip = re.search(r"if \(report\.stale\) continue;", body)
+    assert skip, (
+        "W34: a held tick falls through into the gauge and series writes, so "
+        "the freeze renders '–' where it should hold the last values")
+    assert skip.start() < body.index("utilEl.textContent"), (
+        "W34: the held-tick skip sits after the gauge writes, so a degraded "
+        "tick blanks the numbers it is supposed to hold")
+
+    # An empty container is a statement, not blank space. Its id must stay
+    # outside the `gpu-` prefix the card exit keys on, or the next tick removes
+    # the line that explains why there is nothing to see.
+    assert re.search(r"if \(report\.gpus\.length === 0\)", body), (
+        "W34: nothing renders a line in an empty GPU container, so absence "
+        "reads as a fact about the box")
+    note_id = re.search(r"line\.id = '([^']+)';", body)
+    assert note_id, "W34: the empty-container line is not addressable"
+    assert not note_id.group(1).startswith("gpu-"), (
+        f"W34: the empty-container line is id {note_id.group(1)!r}, which the "
+        "card exit removes on the next tick (it reads a card by the `gpu-` "
+        "prefix)")
+
+
+def test_w34_a_failed_bdf_read_keeps_the_identity():
+    """W34 item 2 (STRUCTURAL): ``idx-${index}`` must not overwrite a read BDF.
+
+    ``gpuIdentity`` itself is correct — the reviewer checked it against
+    ``_normalize_bdf`` clause by clause (domain width, case, leading zeros,
+    missing domain, function digits) and could not break the port. The defect
+    is what the client does with its output: ``updateGPUs`` compares the card's
+    own previous ``dataset.pci`` stamp against the client's own recomputed
+    identity, and the fallback state is indistinguishable from a real identity
+    change.
+
+    All three AMD paths emit their BDF key conditionally — ``if bus_id:`` at
+    ``collectors/gpu.py:806``, :959, :1029 — and one failed symlink read
+    (``_sysfs_pci_bus_id`` returns None on any ``OSError``) turns
+    ``0000:2d:00.0`` into ``idx-0``, which mismatches, which clears the
+    series; the next good read flips it back, which clears it again. Two series
+    wipes for one telemetry blip, and a flapping read wipes every tick.
+    pynvml's failure is the literal ``unknown`` (``collectors/gpu.py:236-243``),
+    which is truthy and therefore reads as a BDF — the payload distinguishes
+    the two cases and the client was flattening them.
+
+    Pinned: the identity a card is compared against comes from
+    ``gpuIdentityFor(card, gpu, index)``, which keeps the previous identity when
+    this tick reported nothing readable and the card has already carried a real
+    BDF; the card is looked up BEFORE the identity, or there is no previous to
+    keep; and ``idx-`` stays reserved for producers that genuinely have no BDF.
+
+    **W34 M3:** BDF present → absent → present must not clear the series →
+    FAIL if the fallback is applied unconditionally (the harness's
+    ``BDF present → absent → present`` scenario, and ``mutate=always-fallback``).
+    **W34 M4:** restore the unconditional fallback in ``updateGPUs`` → FAIL.
+    """
+    code = _js_code(_read_index_html())
+    body = _js_block(code, "function updateGPUs(")
+
+    # The card has to exist before its identity is resolved, or there is no
+    # previous identity to keep.
+    assert body.index("let card = document.getElementById(`gpu-${scope}`);") < \
+        body.index("const identity = gpuIdentityFor(card, gpu, index);"), (
+        "W34: the identity is resolved before the card is looked up, so a "
+        "surviving card has no previous identity to fall back to")
+
+    ident = _js_block(code, "function gpuIdentityFor(")
+    assert re.search(r"const reported = gpuIdentity\(gpu, index\);", ident), (
+        "W34: gpuIdentityFor no longer derives from gpuIdentity(), so the "
+        "canonical BDF form the server dedupes on is no longer the key")
+    assert re.search(r"return unread && !gpuIsPositional\(previous\) "
+                     r"\? previous : reported;", ident), (
+        "W34: a card that has already reported a real BDF no longer keeps it "
+        "when this tick reads none — one failed sysfs read is back to "
+        "clearing the trend line twice")
+    assert "gpuIsPositional(reported)" in ident and "'unknown'" in ident, (
+        "W34: the unread test covers only one of the two ways a producer "
+        "reports no BDF (the AMD paths omit the key, pynvml writes "
+        "'unknown'), so the other one still wipes the series")
+
+    fallback = _js_block(code, "function gpuIsPositional(")
+    assert "startsWith('idx-')" in fallback, (
+        "W34: gpuIsPositional no longer recognises the positional fallback "
+        "gpuIdentity invents, so nothing can tell it apart from a read BDF")
+
+
+# The tracked harness (W34 item 4). `docs/` is gitignored, so the W33 harness
+# that was the ONLY execution of the new destructive code could not be cited
+# from a tracked file — the docstring cited its result while CI pinned
+# spellings. This one has no host dependency, so pytest can simply run it.
+_GPU_HARNESS = "documentation/evidence/w34_gpu_reconcile_harness.mjs"
+
+# The shapes W34 reasoned about and had never run. Each is a scenario name in
+# the harness output, so a scenario quietly deleted reddens this pin too.
+_GPU_HARNESS_SHAPES = [
+    "gpus: [] on a box that has GPUs holds the cards, marked stale",
+    "gpus missing from the payload holds the cards too",
+    "gpus: undefined holds the cards too",
+    "a GPU gone for longer than the hold is removed, once",
+    "a card with no BDF at all (JetPack SoC) is stable, not a change",
+    "BDF present → absent → present does not clear the series (W34)",
+    "one card at two domain widths is one card",
+    "an uppercase BDF is the same card as a lowercase one",
+    "function digits are kept: .1 twice is one card, .7 is another",
+    "two entries resolving to one scope: one card, one chart, no leak",
+    "gpus: [null] neither throws nor takes the cards down",
+]
+
+
+def test_w34_evidence_harness_executes_the_gpu_surface():
+    """W34 item 4 (EXECUTED): the GPU surface's behaviour runs in CI.
+
+    The reconcile is destructive — it destroys Chart.js instances and removes
+    DOM nodes — and the only thing that ever executed it lived under ``docs/``,
+    which is gitignored. The W33 docstring avoided citing the path (W28
+    discipline) while citing its result, which is the worst of both: CI pinned
+    spellings, and the operator-visible behaviour of brand-new destructive code
+    rested on a script nobody runs.
+
+    The harness is a DOM stub plus ``node:vm``: no browser, no Chart.js, no
+    host GPU, unlike ``w32_chartjs_options_probe.mjs``. So it runs here.
+
+    Pinned: the harness exists, every scenario passes, the verdict line is
+    printed, the item 1 and item 2 shapes are among the scenarios, and each
+    ``mutate=`` mode — which re-applies a known regression to the extracted
+    source — FAILS. Without that last half a scenario that asserts nothing
+    would pass forever.
+
+    **W34 M6:** re-introduce the item 1 regression (reconcile against the raw
+    tick) → FAIL, both here and in CI, from the tracked file alone.
+    """
+    root = Path(__file__).resolve().parent.parent
+    harness = root / _GPU_HARNESS
+    assert harness.exists(), (
+        f"W34: {_GPU_HARNESS} is missing; the executed half of the GPU "
+        "reconcile has no artifact behind it")
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed on this runner")
+
+    def run(*args: str) -> tuple[int, str]:
+        # `Popen`, not `subprocess.run`: the autouse `no_real_nvidia` fixture
+        # replaces `run` with a mock for every test in this file, and that
+        # patch is about GPU CLIs, not about node.
+        with subprocess.Popen([node, str(harness), *args], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            out, err = proc.communicate(timeout=120)
+            return proc.returncode, out + err
+
+    code, output = run()
+    assert code == 0, f"W34: the GPU reconcile harness failed:\n{output}"
+    assert "RESULT: PASS" in output, (
+        "W34: the harness exits 0 without printing a verdict, so its exit code "
+        "is not evidence of anything")
+    for shape in _GPU_HARNESS_SHAPES:
+        assert shape in output, (
+            f"W34: the harness no longer runs the {shape!r} shape")
+
+    for mode in ("raw-tick", "no-hold", "always-fallback"):
+        bad_code, bad_out = run(f"mutate={mode}")
+        assert bad_code != 0, (
+            f"W34: mutate={mode} re-applies a known regression and the "
+            f"harness still passed — the scenarios do not pin it:\n{bad_out}")
 
 
 def test_w33_chart_defaults_plugins_stays_cloneable():

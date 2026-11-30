@@ -352,12 +352,39 @@ of them filed under a payload oddity until W33 read it back:
   label-says-X-value-is-Y class one level down, and the reason W32's header fix
   alone was not enough. `updateGPUs` now stamps `gpuIdentity(gpu, index)` on
   `card.dataset.pci` — the canonical BDF the server already computes as its
-  dedupe key, `_normalize_bdf(pci_bus_id)` — falling back to the index for the
-  one producer with no BDF (JetPack's single SoC GPU, index-0-stable) — and
-  clears the series when that identity changes.
+  dedupe key, `_normalize_bdf(pci_bus_id)` — and clears the series when that
+  identity changes. **W34 corrects what the fallback was said to mean.** It
+  falls back to the index for the one producer that structurally has no BDF
+  (JetPack's single SoC GPU, index-0-stable) — and that is also the state a
+  FAILED BDF read lands in on a producer that does have one: the AMD paths
+  omit the key when the sysfs symlink read raises, and pynvml writes the
+  literal `unknown` when `nvmlDeviceGetPciInfo` raises. So the check closes the
+  splice **only for cards whose BDF was read this tick**: for the others the
+  identity IS the position and the renumber splice still applies. W34 stops
+  the flapping half of that — `gpuIdentityFor` keeps the previous identity when
+  a card that has already carried a real BDF reports none — but it does not
+  make an unread BDF into a positive identification.
+- **A tick that answers nothing about the GPUs is not a measurement (W34).**
+  W33's reconcile read the raw tick, and the raw tick lies: both call sites
+  collapse the payload with `sm.gpus || []`, so `[]`, `undefined` and a missing
+  key arrive as one value, and `collectors/gpu.py` returns `[]` when NVML
+  initialisation raises — falling through to the CLI path, which is empty on a
+  host with the driver and `nvidia-ml-py` but no `nvidia-smi` binary. One
+  transient failure therefore destroyed every chart and removed every card,
+  and `gpus: [null]` did it before the throw that would have stopped the
+  rebuild. That is DECISIONS' own rule inverted: a fabricated `0` is worse
+  than a gap, and W33 invented ABSENCE as a fact rather than as a value. The
+  surface now holds the last tick that was an answer for a bounded number of
+  ticks, marks the held cards `stale` in the LLM cards' own badge language,
+  and renders an explicit line in an empty container; the bound is what still
+  lets a genuinely removed GPU come down. A malformed entry counts as a
+  degraded tick rather than a partial answer, because a producer that threw
+  part-way through its list cannot be trusted to have finished reporting the
+  cards it did emit.
 
-**It forbids:** continuing a trend line across a physical-identity change, and
-re-introducing a create/update-only path into `updateGPUs`. Keying GPU scope on
+**It forbids:** continuing a trend line across a physical-identity change,
+re-introducing a create/update-only path into `updateGPUs`, and reconciling the
+GPU container against a tick that reported nothing. Keying GPU scope on
 the BDF outright is the real redesign and stays logged; the identity stamp is
 the mitigation, not the redesign.
 

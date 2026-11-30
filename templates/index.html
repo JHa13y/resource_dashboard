@@ -181,6 +181,17 @@
       min-width: 0; /* grid items default to min-width:auto – allow shrinking */
     }
 
+    /* W34: the line an empty GPU container renders (updateGPUs). Absence has
+       to be a statement the page makes, not blank space the operator
+       interprets. */
+    .gpu-empty-note {
+      grid-column: 1 / -1;
+      color: var(--muted);
+      border: 1px dashed rgba(148,163,184,.4);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+
     .gpu-header {
       display: flex;
       justify-content: space-between;
@@ -1470,7 +1481,19 @@ const chartDefaults = {
      under any theory — W33.)
      **The rule that makes the shallow form correct: no site may assign below
      `chart.options.plugins.<key>`. Replace the sub-object, never mutate it**
-     (DECISIONS.md; pinned by the writer scan in tests/test_metrics.py). */
+     (DECISIONS.md; pinned by the writer scan in tests/test_metrics.py).
+
+     **What that scan does NOT enforce — read this before you add a writer.**
+     It matches assignment SHAPES in this file, so it protects words, not the
+     rule. Every one-step indirection stays green: destructuring the sub-object
+     out first, `Object.assign(chart.options.plugins.legend, {…})`, bracket
+     notation (`plugins['legend'].display = …`, or a loop over a key list), a
+     helper that takes the sub-object as a parameter, `delete
+     chart.options.plugins.legend`, and mutating this literal directly. A green
+     run therefore means "nobody wrote the three forbidden shapes", NOT "no
+     chart mutates the shared literal". If you are adding code that touches a
+     live chart's options, the rule above is the thing that keeps you safe —
+     the test will not catch you breaking it. */
   plugins: { legend: { display: false } },
   scales: {
     x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: 'rgba(255,255,255,.06)' } },
@@ -1707,6 +1730,95 @@ function gpuScope(sysKey, gpu, position) {
   return `${sysKey}-${index}`;
 }
 
+/* Whether an identity is POSITIONAL — the fallback `gpuIdentity` invents when
+   the tick carried no readable BDF — rather than a BDF that was read. */
+function gpuIsPositional(identity) {
+  return typeof identity === 'string' && identity.startsWith('idx-');
+}
+
+/* The identity a surviving card is compared against, which is NOT always what
+   this tick reported.
+
+   `idx-${index}` means two different things to `gpuIdentity`: the payload that
+   genuinely has no BDF (JetPack's single SoC GPU, index-0-stable), and the
+   payload whose BDF read FAILED — `_sysfs_pci_bus_id` returns None on any
+   `OSError`, and the AMD paths then omit `pci_bus_id` wholesale (`if bus_id:`
+   at collectors/gpu.py:806, :959, :1029), while pynvml writes the literal
+   `unknown` when `nvmlDeviceGetPciInfo` raises (collectors/gpu.py:236-243).
+   Comparing the fallback against a real BDF reads as a physical-card change,
+   so one failed sysfs read cleared the trend line and the next good read
+   cleared it again: two wipes for one telemetry blip, and a flapping read
+   wipes every tick. When a card that has already carried a real BDF reports
+   none, keep the previous identity — the position is not evidence of a
+   different card.
+
+   The cost, stated plainly: a DIFFERENT card taking the slot while reporting no
+   BDF of its own keeps the departed card's identity, so its series is not
+   cleared. The header still names the card actually being read (W32), and
+   keying the scope on the BDF outright is the redesign logged in DECISIONS.md. */
+function gpuIdentityFor(card, gpu, index) {
+  const reported = gpuIdentity(gpu, index);
+  const previous = card ? card.dataset.pci : null;
+  if (!previous || previous === reported) return reported;
+  const unread = gpuIsPositional(reported) || reported === 'unknown';
+  return unread && !gpuIsPositional(previous) ? previous : reported;
+}
+
+/* ------------------------------------------------------------------ */
+/* The GPU hold (W34) — a tick that answers nothing is not a measurement */
+/* ------------------------------------------------------------------ */
+
+/* How many degraded ticks a GPU surface is held for before its cards come
+   down. Long enough that one NVML hiccup (which is what produces the empty
+   list: `nvmlInit()`/`nvmlDeviceGetCount()` raising returns [] at
+   collectors/gpu.py:217-219 and the chain falls through to `_gpu_cli()`,
+   empty on a host with the driver but no `nvidia-smi` binary) never empties
+   the page; short enough that a GPU which really has gone is still removed. */
+const GPU_HOLD_TICKS = 3;
+
+/* The last tick that was an answer, per system. Keyed on `sysKey` because
+   `#gpu-container` shows one box at a time and `resetDetailCharts()` empties
+   it on every detail switch — holding box A's cards into box B's first tick
+   would invent hardware for B. */
+let gpuHeld = { sysKey: null, gpus: [], staleTicks: 0 };
+
+/* Whether a payload's `gpus` is an answer about the hardware.
+
+   The two call sites collapse `undefined` and a missing key into `[]`
+   (`updateGPUs(name, sm.gpus || [])`), so the client cannot tell "this box
+   answered: no GPUs" from "this tick did not answer that key" — and both
+   arrive looking like an empty set, which the W33 reconcile read as a fact and
+   acted on by destroying every chart and removing every card. A malformed
+   entry counts the same way: `gpus: [null]` is a producer that threw part-way
+   through its list, not a box that lost a GPU, and the destructive half of the
+   reconcile ran BEFORE the loop ever touched `gpu.name`, so the cards went down
+   and the throw escaped `onmessage` and never rebuilt them. */
+function gpuTickUsable(gpus) {
+  return Array.isArray(gpus) && gpus.length > 0
+    && gpus.every(g => g && typeof g === 'object');
+}
+
+/* The list the reconcile and the render loop work from: this tick's answer when
+   there is one, otherwise the last answer for as many ticks as the hold lasts.
+   `stale` means "these cards were not reported by this tick", which is the same
+   statement an LLM card's `stale` badge makes after a failed scrape — the same
+   visual language, and the same treatment: values held, series not extended. */
+function gpuReport(sysKey, gpus) {
+  if (sysKey !== gpuHeld.sysKey) gpuHeld = { sysKey, gpus: [], staleTicks: 0 };
+  if (gpuTickUsable(gpus)) {
+    gpuHeld = { sysKey, gpus, staleTicks: 0 };
+    return { gpus, stale: false };
+  }
+  if (gpuHeld.gpus.length && gpuHeld.staleTicks < GPU_HOLD_TICKS) {
+    gpuHeld.staleTicks += 1;
+    return { gpus: gpuHeld.gpus, stale: true };
+  }
+  /* The hold is spent: this is the bounded read that lets a genuinely removed
+     GPU still go away. */
+  gpuHeld = { sysKey, gpus: [], staleTicks: 0 };
+  return { gpus: [], stale: false };
+}
+
 /* ------------------------------------------------------------------ */
 /* SSE connection                                                      */
 /* ------------------------------------------------------------------ */
@@ -1833,9 +1945,16 @@ function updateGPUs(sysKey, gpus) {
      exit-then-enter-then-update shape as renderLLMCards/renderFleetLlmCards.
      `#gpu-container` is owned exclusively by this function for the selected
      system (resetDetailCharts() empties it on every detail switch), so
-     everything in it belongs to this reconcile. */
+     everything in it belongs to this reconcile.
+
+     W34: the set comes from `gpuReport()`, NOT from the raw tick. Reconciling
+     against the raw list read a degraded tick — `gpus: []` from an NVML init
+     failure, a missing key, a `gpus: [null]` — as a negative measurement about
+     the box, and destroyed every chart and removed every card on it. Absence of
+     evidence is not evidence of absence; see the hold above gpuTickUsable(). */
+  const report = gpuReport(sysKey, gpus);
   const present = new Set(
-    gpus.map((gpu, position) => gpuScope(sysKey, gpu, position)));
+    report.gpus.map((gpu, position) => gpuScope(sysKey, gpu, position)));
 
   /* W33 reconcile, part 2 — exit FIRST (chart before handle, for the reason
      FV item 2 records: emptying the map is the shape the bug already had, and
@@ -1852,7 +1971,28 @@ function updateGPUs(sysKey, gpus) {
     if (scope && !present.has(scope)) el.remove();
   }
 
-  for (const [position, gpu] of gpus.entries()) {
+  /* W34: an empty container has to say so. With nothing in it the section is
+     just blank space, which reads as "this box has no GPU" whatever the reason
+     was — the inverse of the troubleshooting.md rule that a gap beats a
+     fabricated value, on the absence axis. One line, in the same words for
+     every reason the container can be empty. */
+  const note = document.getElementById('no-gpu-note');
+  if (report.gpus.length === 0) {
+    if (!note) {
+      const line = document.createElement('div');
+      /* The id deliberately does NOT start with `gpu-`: the card exit above
+         identifies a card by that prefix, and this line is not a card. */
+      line.id = 'no-gpu-note';
+      line.className = 'gpu-empty-note';
+      line.textContent = 'No GPU reported on this tick. If this box has GPU '
+        + 'hardware, its cards return as soon as a tick reports them.';
+      container.appendChild(line);
+    }
+  } else if (note) {
+    note.remove();
+  }
+
+  for (const [position, gpu] of report.gpus.entries()) {
     /* One scope per (system, index): see gpuScope(). Every id below is
        built from it and every lookup reads it back. */
     const scope = gpuScope(sysKey, gpu, position);
@@ -1861,9 +2001,11 @@ function updateGPUs(sysKey, gpus) {
        payload the positional fallback exists for cannot render "GPU
        undefined · …" (W32). */
     const title = `GPU ${index} · ${gpu.name || 'name not reported'}`;
-    /* The physical card under this positional scope — see gpuIdentity(). */
-    const identity = gpuIdentity(gpu, index);
     let card = document.getElementById(`gpu-${scope}`);
+    /* The physical card under this positional scope — see gpuIdentity(), and
+       gpuIdentityFor() for why a card that already has a BDF keeps it when
+       this tick's read failed (W34). */
+    const identity = gpuIdentityFor(card, gpu, index);
 
     /* Create card on first sight */
     if (!card) {
@@ -1879,6 +2021,7 @@ function updateGPUs(sysKey, gpus) {
         <div class="gpu-header">
           <h3 id="gpu-title-${scope}">${title}</h3>
           <div class="badges">
+            <span id="gpu-stale-${scope}" class="badge warn" style="display:none;">stale</span>
             <span id="badge-hw-${scope}" class="badge ok">HW Thermal</span>
             <span id="badge-sw-${scope}" class="badge ok">SW Thermal</span>
           </div>
@@ -1944,6 +2087,14 @@ function updateGPUs(sysKey, gpus) {
        the new one: the label-says-X-value-is-Y class DECISIONS names. The
        write sits OUTSIDE the `if (!card)` block on purpose. */
     document.getElementById(`gpu-title-${scope}`).textContent = title;
+
+    /* W34: a held card says so. Same badge class the LLM cards use for a
+       failed scrape, same treatment: the gauges keep their last values and the
+       series is not extended, so the operator sees a frozen card that is
+       labelled frozen instead of a card that quietly stopped being true. */
+    const staleEl = document.getElementById(`gpu-stale-${scope}`);
+    staleEl.style.display = report.stale ? '' : 'none';
+    if (report.stale) continue;
 
     /* Update gauges */
     const utilEl  = document.getElementById(`gpu-util-${scope}`);
