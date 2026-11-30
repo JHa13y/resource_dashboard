@@ -465,9 +465,13 @@ tooltip, the backend label, the stalled badge — was fixed once, inside `LLMCar
 fix landed after someone found a view that lied by omission. A second implementation would
 have to re-learn all of them, and it would fail silently: the label-says-X-value-is-Y class
 with a longer fuse, on exactly the view where the reader is comparing boxes rather than
-inspecting one. **It forbids:** a second card implementation — card markup outside
-`llm-card-template` / `LLMCard`, including a "simplified" fleet card — and any request
-issued from the fleet render path. The page owns exactly one `EventSource('/events')`; a
+inspecting one. **It forbids:** a second **engine-card** implementation — engine-card
+markup outside `llm-card-template` / `LLMCard`, including a "simplified" fleet engine
+card — and any request issued from the fleet render path. The qualifier carries the rule:
+`innerHTML` markup on some *other* surface is ordinary here (`updateGPUs` builds a whole
+GPU card that way, `updateFleetStrip` builds its rows that way) and neither is a second
+engine card; the structural pin looks inside `renderFleetLlmCards` for exactly that
+reason. The page owns exactly one `EventSource('/events')`; a
 fleet view that scraped per box multiplies load against N boxes and turns one curious
 browser into a load generator. **It costs:** the per-**system** tile is not on the fleet
 view. `renderLlmSummary` runs on the per-system path only, so the engine totals, their

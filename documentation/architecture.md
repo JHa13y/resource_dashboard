@@ -127,11 +127,16 @@ top-level keys).
 
 The Fleet view is not only the strip and the tokens/s chart. Below them it renders **one
 engine card per configured engine of every box** — `renderFleetLlmCards` builds them into
-`fleet-llm-cards-container` with the same `LLMCard` class a box's own tab uses, keyed
-`${box}/${target}` and ordered by box name so the grid does not reshuffle when a reconnect
-reorders the system map. A box down past the stale-hold gets no card (its strip row keeps
-the red dot and the *System unreachable* tooltip); a box scraped with `--no-llama`
-contributes none at all (`fleetLlmEntries` reads its `llm_enabled` flag).
+`fleet-llm-cards-container` with the same `LLMCard` class a box's own tab uses. What keeps
+the grid still is the **`${box}/${target}` key**: every tick looks the card up by that key,
+so a reconnect that reorders `systems[]` updates the existing cards instead of rebuilding
+them. The box-name sort fixes only the order cards are *first created in* — a card is
+`appendChild`ed once, in `LLMCard`'s constructor, and never re-appended — so after a box
+drops past the stale-hold and returns, or a target is renamed, its card is destroyed and
+re-created **at the end** of the container and the grid is no longer in box-name order. A
+box down past the stale-hold gets no card (its strip row keeps the red dot and the *System
+unreachable* tooltip); a box scraped with `--no-llama` contributes none at all
+(`fleetLlmEntries` reads its `llm_enabled` flag).
 
 Two boxes can run the same model, so the card is told which box it belongs to
 (`LLMCard`'s `sysLabel`): the box name goes in the header chip and `chartLabel` prefixes it
@@ -147,20 +152,36 @@ projection) and the chart from the same per-target history buffers the detail ca
 The fleet render path issues no request of its own — a fleet view that fetched per box
 would multiply scrape load against N boxes.
 
-**The scaling limit, stated before you hit it.** Cards and Chart.js instances grow with
-**boxes × engines**: eight boxes with two engines each is sixteen cards, each holding a
-live chart that updates on every tick. The density control changes their **size**, never
-their **count** — `tile-density:fleet` is its own `localStorage` key, so the fleet view can
-sit on Dense while each box's tab stays Comfortable, and the fleet cards' canvases are
-re-measured on a level change like every other chart. Nothing windows, virtualises or
-paginates the set, so how many boxes are worth peering is bounded by the browser rendering
-this page, not by the collector.
+**The scaling limit, stated before you hit it.** **While the Fleet view is open**, cards
+and Chart.js instances grow with **boxes × engines**: eight boxes with two engines each is
+sixteen cards, each holding a live chart that updates on every tick. The lifetime is the
+view, not the page — `selectSystem` calls `resetFleetCards()` on the way out, which
+destroys every fleet card and its chart, so the set exists only while you are looking at
+it. The density control changes their **size**, never their **count** — `tile-density:fleet`
+is its own `localStorage` key, so the fleet view can sit on Dense while each box's tab
+stays Comfortable, and the fleet cards' canvases are re-measured on a level change like
+every other chart. Nothing windows, virtualises or paginates the set, so how many boxes are
+worth peering is bounded by the browser rendering this page.
 
-**What the fleet view does not show.** No GPU cards — `updateGPUs` runs on the per-system
-path only — and **no engine-total summary tile**: `renderLlmSummary` is called from
-`renderLLMCards`, so the per-**system** totals and the disclosures attached to them stay on
-a box's own tab. What that means when the same engine reads differently in the two views is
-in [troubleshooting.md](troubleshooting.md#symptoms).
+**Who pays for the fleet, and who does not refuse.** The collector puts **no cap** on boxes
+or engines, and that is the whole of its immunity — it is not the same as the collector
+being free. Every peer's `llms` and `gpus` are forwarded wholesale (`_PEER_PROJECTION_KEYS`)
+and embedded in every snapshot, which is `json.dumps`ed once per cycle and handed to every
+subscriber; and each upstream costs its own fetch thread (`start_upstreams`). The
+collector's cost therefore grows with the fleet too — proportionally, and on every cycle —
+it just never declines the work. The rendering cost lands on whichever browser has the
+Fleet view open.
+
+**What the fleet view does not show.** No GPU **cards**: the gauges, thermal/stale badges
+and per-card trend charts that `updateGPUs` builds exist on the per-system path only. What
+the landing view *does* carry per box is the strip's GPU column — one utilisation
+percentage per reported device (`gpuColumnText`), held per scope on the same
+`GPU_HOLD_TICKS` bound the detail cards use and marked in the cell's `title`, naming the
+quiet devices, when a device stops being reported (`fleetGpuColumn`). The fleet view is not
+GPU-silent; it has no GPU *card*. It also has **no engine-total summary tile**:
+`renderLlmSummary` is called from `renderLLMCards`, so the per-**system** totals and the
+disclosures attached to them stay on a box's own tab. What that means when the same engine
+reads differently in the two views is in [troubleshooting.md](troubleshooting.md#symptoms).
 
 ## Tile density
 
