@@ -1,6 +1,7 @@
 /* W34 item 4 — the executed check for the GPU card surface: the reconcile, the
-   W34 hold across a degraded tick, and the identity stamp that decides whether
-   a trend line is cleared.
+   W34 hold across a degraded tick, the W35 per-SCOPE hold, the identity stamp
+   that decides whether a trend line is cleared, the paths that skip
+   `updateGPUs` entirely, and the fleet strip.
  *
  * This is the W33 reconcile harness, moved out of `docs/` (gitignored, so the
  * only thing that ever executed brand-new destructive code was a script nobody
@@ -15,17 +16,30 @@
  *
  * Run:  node documentation/evidence/w34_gpu_reconcile_harness.mjs
  *       node documentation/evidence/w34_gpu_reconcile_harness.mjs mutate=raw-tick
- *       node documentation/evidence/w34_gpu_reconcile_harness.mjs mutate=no-hold
- *       node documentation/evidence/w34_gpu_reconcile_harness.mjs mutate=always-fallback
+ *       node documentation/evidence/w34_gpu_reconcile_harness.mjs mutate=no-scope-hold
  *
- * The `mutate=` modes re-apply a known regression to the extracted source. A
- * run in a mutate mode MUST print FAIL — that is this artifact's anti-vacuity
- * check, and the reason the scenarios below are worth the bytes they cost:
- *   raw-tick        reconcile against the raw tick instead of the held list
- *                   (the W34 item 1 regression)  → the hold scenarios FAIL.
- *   no-hold         delete the hold: a degraded tick reconciles against `[]`.
- *   always-fallback restore the unconditional `idx-${index}` fallback (W34
- *                   item 2) → the BDF-flap scenarios FAIL. */
+ * The `mutate=` modes re-apply a known regression to the extracted source, and
+ * each one is asserted to have matched exactly once — a replacement that
+ * silently missed prints a PASS for a bug that was never re-applied. A run in a
+ * mutate mode MUST print FAIL; that is this artifact's anti-vacuity check, and
+ * the reason the scenarios below are worth the bytes they cost:
+ *   raw-tick         reconcile against the raw tick instead of the held list
+ *                    (the W34 item 1 regression) → the hold scenarios FAIL.
+ *   no-hold          delete the list-level hold: a degraded tick reconciles
+ *                    against `[]`.
+ *   always-fallback  restore the unconditional `idx-${index}` fallback (W34
+ *                    item 2) → the BDF-flap scenarios FAIL.
+ *   no-scope-hold    W35 M1: reconcile per LIST again — a scope missing from an
+ *                    otherwise normal answer is removed on the spot.
+ *   never-expire     W35 M2: never spend a per-scope hold → a GPU that really
+ *                    has left stays on the page forever.
+ *   pulse-held       W35 M3: drop the `held` modifier → a held card keeps
+ *                    pulsing its throttle alarm.
+ *   no-age           W35 M4: no age on the held badge's title.
+ *   hold-across-reset W35 M5: the reset forgets to drop the hold → returning
+ *                    from Fleet renders `–`-with-badge shells.
+ *   strip-raw        W35 M6: the fleet strip renders the raw tick with no hold
+ *                    and no guard → `gpus: [null]` throws inside the render. */
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -66,31 +80,93 @@ let source = [
   declOf(html, 'function gpuScope('),
   stmtOf(html, 'const GPU_HOLD_TICKS'),
   stmtOf(html, 'let gpuHeld'),
+  stmtOf(html, 'let gpuScopeHeld'),
   declOf(html, 'function gpuTickUsable('),
   declOf(html, 'function gpuReport('),
   declOf(html, 'function makeGpuChart('),
   'var gpuCharts = {};',
+  declOf(html, 'function gpuBadgeClass('),
   declOf(html, 'function updateGPUs('),
+  /* The two paths W34 could not reach because they never call `updateGPUs`
+     (W35 item 2) and the tab-switch reset (W35 item 3). The reset is the REAL
+     function, not an imitation of it — the defect is precisely that the hold
+     outlives the DOM, so the scenario has to run the code that empties it. The
+     four stubs are the CPU/mem/LLM half of that function, which this surface
+     does not own. */
+  declOf(html, 'function resetGpuHold('),
+  declOf(html, 'function markGpuSurfaceDegraded('),
+  'var cpuChart = null;',
+  'var memChart = { data: { labels: [], datasets: [{ data: [] }] }, update() {} };',
+  'var llmCards = new Map();',
+  'var llmCardsOwner = null;',
+  declOf(html, 'function resetDetailCharts('),
+  /* The fleet strip (W35 item 4) and everything it calls. */
+  declOf(html, 'function dotClass('),
+  declOf(html, 'function normalizeLlms('),
+  declOf(html, 'function fleetSum('),
+  declOf(html, 'function reportingStatus('),
+  declOf(html, 'function partialTotalTitle('),
+  declOf(html, 'function partialKeyTitle('),
+  stmtOf(html, 'const fleetGpuHeld'),
+  declOf(html, 'function gpuColumnText('),
+  declOf(html, 'function fleetGpuColumn('),
+  declOf(html, 'function updateFleetStrip('),
 ].join('\n');
+
+/** Apply one mutation, or throw. A `replace` that matched zero times (drift)
+    *or* more than once (the wrong copy) would otherwise print a PASS for a
+    regression that was never applied. */
+function mutate(from, to) {
+  const hits = source.split(from).length - 1;
+  if (hits !== 1) {
+    throw new Error(`mutation ${JSON.stringify(from)} matched ${hits} times, expected 1`);
+  }
+  source = source.replace(from, to);
+}
 
 const mode = (process.argv[2] || '').replace(/^mutate=/, '');
 if (mode === 'raw-tick') {
   // The W33 shape: `present` from the raw tick, so an empty tick is a fact.
-  source = source.replace(
-    'report.gpus.map((gpu, position) => gpuScope(sysKey, gpu, position))',
+  mutate('report.gpus.map((gpu, position) => gpuScope(sysKey, gpu, position))',
     'gpus.map((gpu, position) => gpuScope(sysKey, gpu, position))');
 } else if (mode === 'no-hold') {
   // The hold exists but never holds: a degraded tick answers "no GPUs".
-  source = source.replace(
-    'if (gpuHeld.gpus.length && gpuHeld.staleTicks < GPU_HOLD_TICKS) {',
+  mutate('if (gpuHeld.gpus.length && gpuHeld.staleTicks < GPU_HOLD_TICKS) {',
     'if (false) {');
 } else if (mode === 'always-fallback') {
   // The W33 shape: whatever this tick reported IS the identity.
-  source = source.replace(
-    'const identity = gpuIdentityFor(card, gpu, index);',
+  mutate('const identity = gpuIdentityFor(card, gpu, index);',
     'const identity = gpuIdentity(gpu, index);');
+} else if (mode === 'no-scope-hold') {
+  // W35 M1: back to holding the LIST. The per-scope map is never consulted, so
+  // a device missing from an otherwise normal answer is removed on the spot.
+  mutate('for (const [scope, held] of gpuScopeHeld.byScope) {',
+    'for (const [scope, held] of new Map()) {');
+} else if (mode === 'never-expire') {
+  // W35 M2: a per-scope hold that never spends — a genuinely removed GPU is
+  // kept on the page for the life of the tab.
+  mutate('if (held.ticks > GPU_HOLD_TICKS) continue;', 'if (false) continue;');
+} else if (mode === 'pulse-held') {
+  // W35 M3: held alarms keep pulsing.
+  mutate("${heldTicks ? ' held' : ''}", '');
+} else if (mode === 'no-age') {
+  // W35 M4: the held badge says "stale" and nothing about how old.
+  mutate('staleEl.title = heldTicks', 'staleEl.title = (0 && heldTicks)');
+} else if (mode === 'hold-across-reset') {
+  // W35 M5: the reset empties the DOM and keeps the hold, so the first tick
+  // back rebuilds held cards into an emptied container.
+  mutate('  resetGpuHold();\n', '');
+} else if (mode === 'strip-raw') {
+  // W35 M6: the pre-W35 strip — it renders whatever the tick carried, with no
+  // hold behind it and no guard on a non-object entry, so `gpus: [null]`
+  // throws inside the render that `onmessage` runs without a try/catch.
+  mutate('if (gpuTickUsable(gpus)) {', 'if (true) {');
+  mutate('gpus.map(g => g && g.utilization_pct != null',
+    'gpus.map(g => g.utilization_pct != null');
 }
-if (mode && !['raw-tick', 'no-hold', 'always-fallback'].includes(mode)) {
+if (mode && !['raw-tick', 'no-hold', 'always-fallback', 'no-scope-hold',
+  'never-expire', 'pulse-held', 'no-age', 'hold-across-reset', 'strip-raw']
+    .includes(mode)) {
   throw new Error(`unknown mutate mode ${mode}`);
 }
 
@@ -104,7 +180,13 @@ const nv = { name: 'NVIDIA GeForce RTX 3090', pci_bus_id: '00000001:00:00.0',
   utilization_pct: 42, temperature_c: 71 };
 const amd = { name: 'AMD Radeon AI PRO R9700', pci_bus_id: '0000:e0:00.0',
   utilization_pct: 11, temperature_c: 44 };
+/* A third card, so a scenario can drop ONE device out of an otherwise normal
+   answer — the shape every defect in the last three batches actually was. */
+const arc = { name: 'Intel Arc B580', pci_bus_id: '0000:03:00.0',
+  utilization_pct: 7, temperature_c: 38 };
 const tick = (...cards) => cards.map((c, i) => ({ ...c, index: i }));
+/* One fleet-strip row's payload, as `systems` carries it. */
+const sys = (metrics) => ({ name: 'nas', status: 'up', metrics });
 
 /* --- DOM + Chart stubs --------------------------------------------------- */
 function freshRun() {
@@ -119,6 +201,18 @@ function freshRun() {
     }
     destroy() { this.destroyed = true; }
     update() {}
+  }
+  /** Every node under *node*, inclusive — the set an id map has to forget when
+      a subtree goes away. */
+  function subtreeOf(node, acc = new Set()) {
+    acc.add(node);
+    for (const child of node.children) subtreeOf(child, acc);
+    return acc;
+  }
+  function forget(nodes) {
+    for (const [key, value] of [...byId]) {
+      if (nodes.has(value)) byId.delete(key);
+    }
   }
   function el(id) {
     const node = {
@@ -135,17 +229,23 @@ function freshRun() {
         const parent = node.parentNode;
         if (!parent) return;
         parent.children = parent.children.filter((c) => c !== node);
-        for (const [k, v] of byId) {
-          if (v === node || v.parentNode === node) byId.delete(k);
-        }
+        forget(subtreeOf(node));
       },
     };
     Object.defineProperty(node, 'innerHTML', {
       get() { return node._html; },
       set(v) {
-        node._html = v;
         /* The ids in the template literal are interpolated before assignment,
-           so a plain scan finds every descendant the lookups will ask for. */
+           so a plain scan finds every descendant the lookups will ask for —
+           and replacing the markup has to UNREGISTER the old ones, the way the
+           DOM does. W35 item 3 depends on it: a container emptied by
+           `resetDetailCharts()` must stop answering `getElementById` for cards
+           that are gone, or the scenario cannot tell a held card from a shell. */
+        const gone = new Set();
+        for (const child of node.children) subtreeOf(child, gone);
+        forget(gone);
+        node.children = [];
+        node._html = v;
         for (const m of v.matchAll(/id="([^"]+)"/g)) {
           const child = el(m[1]);
           child.parentNode = node;
@@ -170,20 +270,38 @@ function freshRun() {
     createElement: () => attach(el('')),
   };
   const container = attach(el('gpu-container'));
+  const strip = attach(el('fleet-strip'));
   const sandbox = { document, Chart, console };
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
-  const updateGPUs = vm.runInContext('updateGPUs', sandbox);
+  const [updateGPUs, markDegraded, resetSurface, renderStrip, holdTicks] =
+    vm.runInContext('[updateGPUs, markGpuSurfaceDegraded, resetDetailCharts, '
+      + 'updateFleetStrip, GPU_HOLD_TICKS]', sandbox);
+  /* Key-sorted, so a comparison does not depend on the order the ids happened
+     to be registered in. */
+  const sorted = (entries) => Object.fromEntries(
+    entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   return {
     /* Drive a payload through the SAME expression the call sites use
        (`updateGPUs(name, sm.gpus || [])`), so a missing key, an explicit
        `undefined` and `[]` arrive as the one thing the client sees. */
     payload: (sm) => updateGPUs('nas', sm.gpus || []),
     raw: (...args) => updateGPUs('nas', ...args),
+    /* The tick that never reaches `updateGPUs` (W35 item 2): the selected
+       system carried no metrics, and `onmessage` calls this instead. */
+    degraded: () => markDegraded('nas'),
+    /* The tab-switch reset (W35 item 3): the real `resetDetailCharts()`. */
+    reset: () => resetSurface(),
+    /* The fleet strip, driven the way `onmessage` drives it. */
+    strip: (systems) => renderStrip(systems),
+    holdTicks,
     byId,
     charts,
     container,
     registry: () => sandbox.gpuCharts,
+    /* The rendered strip rows, column by column. The Active cell is appended
+       rather than interpolated, so it is not part of the row's html. */
+    stripCells: () => strip.children.map((row) => fleetCells(row._html)),
     /* The observable surface, in the operator's terms rather than the DOM's. */
     view: () => ({
       cards: container.children.filter((c) => c.id.startsWith('gpu-'))
@@ -200,6 +318,20 @@ function freshRun() {
       stale: [...byId.keys()].filter((k) => k.startsWith('gpu-stale-')
         && byId.get(k).style.display !== 'none')
         .map((k) => k.slice('gpu-stale-'.length)).sort(),
+      /* The age a held badge carries (W35 item 2), and whether a held throttle
+         alarm is still pulsing (W35 M3): `badge active` pulses, `badge active
+         held` does not — see `.badge.active.held` in the stylesheet. */
+      staleTitles: sorted([...byId.entries()]
+        .filter(([k]) => k.startsWith('gpu-stale-'))
+        .map(([k, v]) => [k.slice('gpu-stale-'.length), v.title])),
+      badges: sorted([...byId.entries()]
+        .filter(([k]) => k.startsWith('badge-hw-') || k.startsWith('badge-sw-'))
+        .map(([k, v]) => [k, v.className])),
+      /* What the gauges actually read — the shell check (W35 item 3) is a card
+         whose title is right and whose numbers are all `–`. */
+      gauges: sorted([...byId.entries()]
+        .filter(([k]) => k.startsWith('gpu-util-') && !k.startsWith('gpu-util-chart-'))
+        .map(([k, v]) => [k.slice('gpu-util-'.length), v.textContent])),
       titles: [...byId.entries()].filter(([k]) => k.startsWith('gpu-title-'))
         .map(([k, v]) => v.textContent).sort(),
       note: byId.has('no-gpu-note'),
@@ -210,20 +342,45 @@ function freshRun() {
   };
 }
 
+/* The `fleet-val` cells of a rendered strip row, in column order
+   (CPU, Mem, GPU, Gen tok/s), each as `{ attrs, text }`. */
+function fleetCells(html) {
+  return html.split('<span class="fleet-val"').slice(1).map((cell) => {
+    const m = cell.match(/^([^>]*)>([^<]*)/);
+    return m ? { attrs: m[1].trim(), text: m[2] } : { attrs: '', text: '' };
+  });
+}
+
+/* The GPU column of a rendered row: the third `fleet-val` cell. */
+function gpuCell(cells) {
+  return cells[2] || { attrs: '', text: '(no row)' };
+}
+
 /* --- Scenarios ----------------------------------------------------------- */
 /* Each returns a list of failure strings (empty = PASS). `v` is the view after
    the last step, `before` the view after the first. */
 const scenarios = [
   {
-    name: 'departed GPU: card down, chart destroyed, no spliced series (W33)',
-    steps: (r) => { r.payload({ gpus: tick(nv, amd) }); const b = r.view();
-      r.payload({ gpus: tick(amd) }); return [b, r.view()]; },
-    check: ([, v]) => fail(v, {
+    name: 'departed GPU: held first, then down; chart destroyed, no spliced series',
+    steps: (r) => { r.payload({ gpus: tick(nv, amd) });
+      r.payload({ gpus: tick(amd) }); const held = r.view();
+      for (let i = 0; i < 3; i++) r.payload({ gpus: tick(amd) });
+      return [held, r.view()]; },
+    /* W35 re-times this W33 scenario, it does not drop it: the tick that stops
+       reporting a scope now HOLDS it (see the per-scope scenarios below), and
+       the W33 outcome — the card comes down, its chart is destroyed, and the
+       surviving line never splices two physical cards — is what the spent hold
+       produces. The `42` that would mean an RTX's samples bending into an
+       R9700's is still absent from every series here. */
+    check: ([held, v]) => fail(held, {
+      cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0, stale: ['nas-1'],
+    }).concat(fail(v, {
       cards: ['gpu-nas-0'], scopes: ['nas-0'], built: 2, destroyed: 1,
-      points: { 'nas-0': 1 }, util: { 'nas-0': '11' }, temp: { 'nas-0': '44' },
+      points: { 'nas-0': 4 }, util: { 'nas-0': '11,11,11,11' },
+      temp: { 'nas-0': '44,44,44,44' },
       stale: [], note: false,
       titles: ['GPU 0 · AMD Radeon AI PRO R9700'],
-    }),
+    })),
   },
   {
     name: 'gpus: [] on a box that has GPUs holds the cards, marked stale',
@@ -356,6 +513,169 @@ const scenarios = [
       cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
       points: { 'nas-0': 1, 'nas-1': 1 }, stale: ['nas-0', 'nas-1'],
     }),
+  },
+  /* ---- W35 item 1: the hold is per SCOPE, because GPUs fail per device ---- */
+  {
+    name: 'one of three GPUs missing from the next tick is held, not removed (W35)',
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick(nv, amd) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: ['gpu-nas-0', 'gpu-nas-1', 'gpu-nas-2'],
+      scopes: ['nas-0', 'nas-1', 'nas-2'], built: 3, destroyed: 0,
+      /* The two cards that answered moved on; the one that did not is held at
+         its last sample and marked — and only it is marked. */
+      points: { 'nas-0': 2, 'nas-1': 2, 'nas-2': 1 },
+      util: { 'nas-0': '42,42', 'nas-1': '11,11', 'nas-2': '7' },
+      stale: ['nas-2'], note: false,
+    }),
+  },
+  {
+    name: 'a GPU missing past the per-scope hold is removed once (W35)',
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      for (let i = 0; i < 4; i++) r.payload({ gpus: tick(nv, amd) });
+      const b = r.view();
+      r.payload({ gpus: tick(nv, amd) }); return [b, r.view()]; },
+    check: ([b, v]) => fail(v, {
+      cards: ['gpu-nas-0', 'gpu-nas-1'], scopes: ['nas-0', 'nas-1'],
+      built: 3, destroyed: 1, stale: [], note: false,
+      /* The two siblings were never interrupted: six samples, no gap. */
+      points: { 'nas-0': 6, 'nas-1': 6 },
+    }).concat(same(v, b, 'destroyed')),
+  },
+  {
+    name: 'a held scope that reports again keeps its card and its series (W35)',
+    steps: (r) => { r.payload({ gpus: tick(nv, amd, arc) });
+      r.payload({ gpus: tick(nv, amd) });
+      r.payload({ gpus: tick(nv, amd, arc) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: ['gpu-nas-0', 'gpu-nas-1', 'gpu-nas-2'], built: 3, destroyed: 0,
+      /* Same physical device, same BDF, so the trend continues through the gap
+         rather than restarting — and the marker is off everywhere again. */
+      points: { 'nas-0': 3, 'nas-1': 3, 'nas-2': 2 },
+      util: { 'nas-0': '42,42,42', 'nas-1': '11,11,11', 'nas-2': '7,7' },
+      stale: [],
+      staleTitles: { 'nas-0': '', 'nas-1': '', 'nas-2': '' },
+      stamps: ['gpu-nas-0=0001:00:00.0', 'gpu-nas-1=0000:e0:00.0',
+        'gpu-nas-2=0000:03:00.0'],
+    }),
+  },
+  /* ---- W35 item 2: held state is static, and it says how old it is ---- */
+  {
+    name: 'a held throttle alarm is static, not pulsing (W35 M3)',
+    steps: (r) => {
+      const hot = { ...nv, throttle: { hw_thermal_slowdown: true } };
+      r.payload({ gpus: tick(hot) }); const b = r.view();
+      r.payload({ gpus: [] }); return [b, r.view()];
+    },
+    check: ([b, v]) => fail(b, {
+      badges: { 'badge-hw-nas-0': 'badge active', 'badge-sw-nas-0': 'badge ok' },
+    }).concat(fail(v, {
+      /* `badge active` is `animation: pulse 1.2s infinite`; `.held` is what
+         takes the pulse off. The colour stays — which throttle was lit when
+         the numbers stopped arriving is still worth reading. */
+      badges: { 'badge-hw-nas-0': 'badge active held',
+        'badge-sw-nas-0': 'badge ok held' },
+      stale: ['nas-0'],
+    })),
+  },
+  {
+    name: 'a held badge carries its age in its title (W35 M4)',
+    steps: (r) => { r.payload({ gpus: tick(nv) });
+      r.payload({ gpus: [] }); const b = r.view();
+      r.payload({ gpus: [] }); return [b, r.view(), r.holdTicks]; },
+    check: ([b, v, hold]) => {
+      const problems = [];
+      const says = (title, n) => typeof title === 'string'
+        && title.includes(`for ${n} of ${hold} ticks`);
+      if (!says(b.staleTitles['nas-0'], 1)) {
+        problems.push(`first held tick: ${JSON.stringify(b.staleTitles['nas-0'])}`);
+      }
+      /* The age has to ADVANCE, or "three ticks ago" and "a while ago" are the
+         same sentence — the complaint the LLM card's title already answers. */
+      if (!says(v.staleTitles['nas-0'], 2)) {
+        problems.push(`second held tick: ${JSON.stringify(v.staleTitles['nas-0'])}`);
+      }
+      return problems.concat(fail(v, { stale: ['nas-0'] }));
+    },
+  },
+  {
+    name: 'a tick that never reaches updateGPUs marks the cards stale (W35)',
+    steps: (r) => { r.payload({ gpus: tick(nv, amd) }); const b = r.view();
+      r.degraded(); const m = r.view();
+      for (let i = 0; i < 3; i++) r.degraded();
+      return [b, m, r.view()]; },
+    check: ([b, m, v]) => same(m, b, 'cards').concat(same(m, b, 'util'))
+      .concat(same(m, b, 'points'))
+      .concat(fail(m, { cards: ['gpu-nas-0', 'gpu-nas-1'], destroyed: 0,
+        stale: ['nas-0', 'nas-1'], note: false }))
+      /* The hold advances on ticks, not on renders — so a surface that keeps
+         answering nothing still comes down, and says so. */
+      .concat(fail(v, { cards: [], scopes: [], destroyed: 2, stale: [],
+        note: true })),
+  },
+  /* ---- W35 item 3: the hold must not outlive the DOM it was rendered into ---- */
+  {
+    name: 'a container emptied mid-run renders the note, not shells (W35 M5)',
+    steps: (r) => { r.payload({ gpus: tick(nv, amd) }); r.reset();
+      const b = r.view(); r.payload({ gpus: [] }); return [b, r.view()]; },
+    check: ([b, v]) => fail(b, { cards: [], scopes: [], destroyed: 2, note: false })
+      /* The defect: the pre-switch list held into an emptied container — N
+         cards with correct titles, every gauge `–`, an empty chart box and a
+         stale badge, because the held-tick skip refuses to write to elements
+         that were never written. */
+      .concat(fail(v, { cards: [], scopes: [], built: 2, note: true, stale: [],
+        gauges: {} })),
+  },
+  {
+    name: 'the first tick back from Fleet renders values, not dashes (W35)',
+    steps: (r) => { r.payload({ gpus: tick(nv) }); r.reset();
+      r.payload({ gpus: tick(nv) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: ['gpu-nas-0'], built: 2, destroyed: 1, note: false, stale: [],
+      gauges: { 'nas-0': '42%' }, points: { 'nas-0': 1 },
+      util: { 'nas-0': '42' },
+    }),
+  },
+  /* ---- W35 item 4: the fleet strip ---- */
+  {
+    name: 'gpus: [null] does not freeze the fleet strip (W35 M6)',
+    steps: (r) => { r.strip([sys({ cpu: 10, gpus: tick(nv, amd) })]);
+      const b = r.stripCells();
+      r.strip([sys({ cpu: 11, gpus: [null] })]); const m = r.stripCells();
+      r.strip([sys({ cpu: 12, gpus: tick(nv, amd) })]);
+      return [b, m, r.stripCells()]; },
+    check: ([b, m, v]) => {
+      const problems = [];
+      if (gpuCell(b[1]).text !== '42%,11%') {
+        problems.push(`live tick: ${JSON.stringify(gpuCell(b[1]))}`);
+      }
+      /* The payload that used to throw inside `onmessage` — and the strip now
+         tells the same story the detail cards do about it. */
+      if (gpuCell(m[1]).text !== '42%,11%') {
+        problems.push(`degraded tick held: ${JSON.stringify(gpuCell(m[1]))}`);
+      }
+      if (!/not reported for 1 of \d+ ticks/.test(gpuCell(m[1]).attrs)) {
+        problems.push(`degraded tick marker: ${JSON.stringify(gpuCell(m[1]).attrs)}`);
+      }
+      /* And the view kept updating behind it: the CPU cell of the NEXT tick
+         is the next tick's number, not the last one before the throw. */
+      if (v[1][0].text !== '12%' || gpuCell(v[1]).text !== '42%,11%') {
+        problems.push(`tick after the null entry: ${JSON.stringify(v[1])}`);
+      }
+      if (gpuCell(v[1]).attrs.includes('not reported')) {
+        problems.push('the marker outlived the gap: ' + gpuCell(v[1]).attrs);
+      }
+      return problems;
+    },
+  },
+  {
+    name: 'a box that never reported GPUs shows a gap, not a held column (W35)',
+    steps: (r) => { r.strip([sys({ cpu: 10, gpus: [] })]);
+      r.strip([sys({ cpu: 11 })]); return [r.stripCells(), r.stripCells()]; },
+    check: ([b, v]) => (gpuCell(b[1]).text === '–' && gpuCell(v[1]).text === '–'
+      ? [] : [`no-GPU box: ${JSON.stringify([gpuCell(b[1]), gpuCell(v[1])])}`])
+      .concat(gpuCell(v[1]).attrs.includes('not reported')
+        ? ['a box with nothing to hold claims a held column'] : []),
   },
 ];
 

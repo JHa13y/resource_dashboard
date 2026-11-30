@@ -16853,20 +16853,28 @@ def test_w34_a_degraded_gpu_tick_holds_the_cards_instead_of_dropping_them():
     assert re.search(r"if \(sysKey !== gpuHeld\.sysKey\)", report), (
         "W34: the hold is not keyed on the system, so one box's cards can be "
         "held into another box's first tick")
-    assert re.search(r"gpuHeld = \{ sysKey, gpus, staleTicks: 0 \};", report), (
+    assert re.search(r"gpuHeld = \{ sysKey, gpus: \w+, staleTicks: 0 \};", report), (
         "W34: a real answer does not reset the hold, so the bound counts "
-        "degraded ticks since the page loaded rather than since the last one")
+        "degraded ticks since the page loaded rather than since the last one. "
+        "W35 stores the MERGED answer (this tick's entries plus whatever is "
+        "held per scope), so the property is the reset, not the identifier")
 
     # A held card is a MARKED card: the LLM cards' badge language, not a new
     # one, and the gauges and the series are left alone (values held, not
-    # invented — the same treatment a failed LLM scrape gets).
+    # invented — the same treatment a failed LLM scrape gets). W35 moved the
+    # marker from the list onto the scope (`staleFor`), because a device-level
+    # gap marks ONE card and the list-level gap marks all of them; the marker is
+    # still driven by the report and still skips the writes.
     assert 'id="gpu-stale-${scope}" class="badge warn"' in body, (
         "W34: a held GPU card has no staleness marker, so a frozen card looks "
         "like a live one")
-    assert re.search(r"staleEl\.style\.display = report\.stale \? '' : 'none';", body), (
+    assert re.search(r"const heldTicks = report\.staleFor\.get\(scope\);", body), (
+        "W35: the staleness marker is not read per scope, so one card cannot "
+        "read stale while its neighbour reads live")
+    assert re.search(r"staleEl\.style\.display = heldTicks \? '' : 'none';", body), (
         "W34: the staleness marker is not driven by the report, so it cannot "
         "come back on when the surface is held")
-    skip = re.search(r"if \(report\.stale\) continue;", body)
+    skip = re.search(r"if \(heldTicks\) continue;", body)
     assert skip, (
         "W34: a held tick falls through into the gauge and series writes, so "
         "the freeze renders '–' where it should hold the last values")
@@ -16950,14 +16958,286 @@ def test_w34_a_failed_bdf_read_keeps_the_identity():
         "gpuIdentity invents, so nothing can tell it apart from a read BDF")
 
 
+def test_w35_the_gpu_hold_is_per_scope_not_per_list():
+    """W35 item 1 (STRUCTURAL): a scope missing from an ANSWER is held, not removed.
+
+    W34's hold is correct and it stays: it holds the LIST, which is what a tick
+    that answers nothing at all is about. But GPUs fail one DEVICE at a time.
+    `_gpu_pynvml` skips the card whose handle errors, the AMD negative cache
+    flips a mixed box, the BDF-collision guard drops one entry
+    (`collectors/gpu.py:1118-1131`), one vendor's chain answers one card short —
+    and every one of those arrives as a non-empty array of objects. So
+    `gpuTickUsable` returns true, the list-level hold never runs, `present`
+    simply lacks that scope, and the reconcile removed the card and destroyed
+    its chart on the spot with no hold and no marker: the failure mode the hold
+    exists for still deleted cards whenever it hit one device instead of
+    `nvmlInit()`.
+
+    Pinned: a second hold beside the list-level one, per SCOPE — bounded by the
+    same `GPU_HOLD_TICKS`, keyed on the same `sysKey`, cleared on the same
+    system switch; a scope absent from this tick's answer is appended to the
+    answer (which is what keeps the reconcile off it) and reported through
+    `staleFor`, the per-scope age the render loop reads for its marker; the
+    bound is spent per scope, so a GPU that has genuinely gone still comes down
+    once; and the two compose — `gpuHeld` stores the MERGED list, so a
+    whole-surface gap holds whatever is held per scope instead of removing it.
+
+    The behavioural half is executed by the tracked harness: three GPUs then two
+    → the missing card is held with a stale badge; missing past the bound →
+    removed once with `destroy()` called once; back again → same card, series
+    not reset (same physical device, same BDF).
+
+    **W35 M1:** reconcile per LIST again (never consult the per-scope map) →
+    FAIL (`mutate=no-scope-hold`: the three-then-two scenario, the
+    return-from-gap scenario, and the re-timed W33 departed-GPU scenario).
+    **W35 M2:** never spend a per-scope hold → FAIL (`mutate=never-expire`: a
+    genuinely removed GPU stays on the page for the life of the tab).
+    **Control:** any other positive `GPU_HOLD_TICKS` → GREEN; the bound is a
+    tuning choice, only its existence and its per-scope keying are pinned."""
+    code = _js_code(_read_index_html())
+    report = _js_block(code, "function gpuReport(")
+
+    # The per-scope state, beside the list-level one and keyed the same way.
+    assert re.search(
+        r"let gpuScopeHeld = \{ sysKey: null, byScope: new Map\(\) \};", code), (
+        "W35: there is no per-scope hold, so a device that stops being reported "
+        "inside an otherwise normal tick is removed on the spot")
+    assert re.search(r"gpuScopeHeld = \{ sysKey, byScope: new Map\(\) \};", report), (
+        "W35: the per-scope hold is not keyed on the system, so one box's held "
+        "scopes can be held into another box's first tick")
+
+    # A scope this tick did not answer for is held — for the same bound, and no
+    # longer: a GPU that has genuinely left still has to come off the page.
+    assert re.search(r"for \(const \[scope, held\] of gpuScopeHeld\.byScope\)",
+                     report), (
+        "W35: nothing reconciles the previously held scopes against this tick, "
+        "so the per-scope hold can neither hold nor expire")
+    assert re.search(r"if \(held\.ticks > GPU_HOLD_TICKS\) continue;", report), (
+        "W35: the per-scope hold is unbounded, so a GPU that has genuinely gone "
+        "never comes off the page and a stale badge becomes permanent")
+    assert re.search(r"staleFor\.set\(scope, held\.ticks\);", report), (
+        "W35: a held scope carries no age, so the card cannot be marked stale "
+        "(and cannot say how old it is)")
+    assert re.search(r"answer\.push\(held\.gpu\);", report), (
+        "W35: a held scope is not part of the list the reconcile works from, so "
+        "its card and chart are still destroyed by the tick that stopped "
+        "reporting it")
+
+    # The two holds compose: the list-level one holds the MERGED answer, so a
+    # whole-surface gap does not remove a scope that is inside its own hold.
+    assert re.search(r"gpuHeld = \{ sysKey, gpus: answer, staleTicks: 0 \};", report), (
+        "W35: the list-level hold no longer stores the merged answer, so a "
+        "degraded tick drops the scopes that were being held per scope")
+    assert re.search(r"return \{ gpus: gpuHeld\.gpus, staleFor: new Map\(", report), (
+        "W35: a whole-surface gap no longer marks every held scope stale, so "
+        "the W34 behaviour this composes with is gone")
+
+    # The render loop reads the marker per scope, not per list.
+    body = _js_block(code, "function updateGPUs(")
+    assert re.search(r"const heldTicks = report\.staleFor\.get\(scope\);", body), (
+        "W35: the render loop reads one list-level staleness flag, so one card "
+        "cannot read stale while its neighbour reads live")
+
+
+def test_w35_a_held_card_is_static_and_says_how_old_it_is():
+    """W35 item 2 (STRUCTURAL): held state does not pulse, and it names its age.
+
+    Two ways the hold lied by omission. (1) The throttle-badge writes sat
+    BELOW the held-tick skip, so a card that was HW-throttling when the tick
+    went degraded kept `badge active` — which is
+    `animation: pulse 1.2s ease-in-out infinite` — blinking a live alarm over
+    numbers of unknown age. Held state has to be static, which is what the LLM
+    cards' held state is. (2) Nothing anywhere on a held card said how old it
+    was: no `title`, no timestamp, so "3 ticks ago" and "a while ago" rendered
+    identically, while the LLM card two sections down already carries its reason
+    in `statusEl.title`.
+
+    Pinned: the badge writes run on held ticks (above the skip, and nowhere
+    else), through one helper that adds a `held` modifier instead of dropping
+    the colour; a stylesheet rule that takes the pulse off `.held`; and an age
+    on the badge's `title`, interpolated from `GPU_HOLD_TICKS`, that says which
+    bound the reader is looking at — the GPU bound is client-side
+    `GPU_HOLD_TICKS × poll_interval` counted in TICKS (the client never learns
+    `poll_interval`), while an LLM card's `stale` is server-side wall-clock
+    (`collectors/llm.py`). Two different clocks on one page must not share one
+    word.
+
+    **W35 M3:** drop the `held` modifier → FAIL (`mutate=pulse-held`: the held
+    throttle scenario still reads `badge active`).
+    **W35 M4:** no age on the held badge → FAIL (`mutate=no-age`: the age
+    scenario, which also requires the count to ADVANCE between held ticks).
+    """
+    html = _read_index_html()
+    code = _js_code(html)
+    body = _js_block(code, "function updateGPUs(")
+    skip = re.search(r"if \(heldTicks\) continue;", body)
+    assert skip, "W35: no held-tick skip found to measure the badge writes against"
+
+    for badge in ("hwBadge", "swBadge"):
+        assert body.count(f"{badge}.className") == 1, (
+            f"W35: more than one write to ${badge}.className; the held path and "
+            "the live path must be one branch, not two that can disagree")
+        assert body.index(f"{badge}.className") < skip.start(), (
+            f"W35: {badge} is written below the held-tick skip, so a card that "
+            "was throttling when the tick went degraded keeps pulsing an alarm "
+            "over numbers of unknown age")
+    assert "`badge ${gpu.throttle" not in body, (
+        "W35: a throttle badge is back to being built from the raw throttle "
+        "flag alone, which cannot tell a live alarm from a held one")
+
+    helper = _js_block(code, "function gpuBadgeClass(")
+    assert re.search(r"active \? 'active' : 'ok'", helper), (
+        "W35: the held badge no longer keeps the active/ok colour — which "
+        "throttle was lit when the numbers stopped arriving is still worth "
+        "reading")
+    assert re.search(r"heldTicks \? ' held' : ''", helper), (
+        "W35: nothing marks a throttle badge as held, so nothing can take the "
+        "pulse off it")
+    assert re.search(r"\.badge\.active\.held\s*\{\s*animation:\s*none;", html), (
+        "W35: `.badge.active` still owns `animation: pulse 1.2s infinite` for a "
+        "held card too; the class is added but nothing reads it")
+
+    age = re.search(r"staleEl\.title = heldTicks\s*\?([\s\S]*?):\s*'';", body)
+    assert age, (
+        "W35: a held badge carries no title, so the age of a held card is "
+        "nowhere on it")
+    assert "GPU_HOLD_TICKS" in age.group(1) and "ticks" in age.group(1), (
+        "W35: the held badge's title does not state the age against the bound")
+    assert "not seconds" in age.group(1), (
+        "W35: the GPU badge's age does not say it is counted in ticks; an LLM "
+        "card's stale badge beside it is server-side wall-clock, and one page "
+        "must not use one word for two clocks")
+
+
+def test_w35_the_degraded_state_is_reachable_from_the_ticks_that_skip_update_gpus():
+    """W35 items 2 and 3 (STRUCTURAL): the hold is driven by ticks, not by renders.
+
+    Three paths left GPU cards showing their last numbers with **no marker**
+    while the conn dot read "Live" — DECISIONS' own W33 complaint, alive on the
+    paths W34's hold never executes because `updateGPUs` is never called:
+    `_collect()` raising publishes nothing (`app.py`), a peer that is down ships
+    `metrics: null`, and on the Fleet tab the detail branch does not run at all.
+
+    Pinned: (a) both detail branches that skip `updateGPUs` — no detail metrics,
+    and a selected system whose metrics are null — go through
+    `markGpuSurfaceDegraded`, which feeds the surface the same `[]` the render
+    call sites collapse an absent `gpus` into, so the hold advances and expires
+    on the TICK count rather than on a render; and (b) `resetDetailCharts()`
+    drops the hold, because the hold is state about a DOM that has just been
+    emptied — holding the pre-switch list into the first tick back created N
+    cards with correct titles, every gauge `–`, an empty chart box and a stale
+    badge, a third rendering of "degraded" that neither troubleshooting.md nor
+    DECISIONS describes. That reset is also what makes the Fleet freeze
+    harmless: `selectSystem('fleet')` returns before the reset, so the hold
+    freezes there, and the reset on the way back discards it.
+
+    **W35 M5:** the reset forgets to drop the hold → FAIL
+    (`mutate=hold-across-reset`: the emptied-container scenario renders `–`
+    shells with badges instead of the note).
+    """
+    code = _js_code(_read_index_html())
+
+    handler = _js_block(code, "source.onmessage = (e) => {")
+    marked = re.findall(r"\} else \{\s*markGpuSurfaceDegraded\(sysState\.selected\);",
+                        handler)
+    assert len(marked) == 2, (
+        "W35: only one of the two detail branches that skip `updateGPUs` marks "
+        "the GPU surface; the other leaves the cards at their last numbers with "
+        "no marker while the conn dot reads Live")
+    assert handler.index("updateGPUs(sysState.selected, sm.gpus || [])") < \
+        handler.index("markGpuSurfaceDegraded"), (
+        "W35: the degraded marker is not on the branch that skips the render, "
+        "so it runs on every tick and the hold can never be spent")
+
+    marker = _js_block(code, "function markGpuSurfaceDegraded(")
+    assert re.search(r"updateGPUs\(sysKey, \[\]\);", marker), (
+        "W35: the degraded path does not feed the surface the same empty answer "
+        "the payload collapse produces, so it does not advance the hold")
+
+    reset = _js_block(code, "function resetDetailCharts(")
+    assert "resetGpuHold();" in reset, (
+        "W35: the detail reset empties the GPU container and keeps the hold, so "
+        "the first tick back rebuilds held cards into an emptied DOM")
+    assert reset.index("innerHTML = ''") < reset.index("resetGpuHold();"), (
+        "W35: the hold is dropped before the container is emptied")
+    hold = _js_block(code, "function resetGpuHold(")
+    assert re.search(r"gpuHeld = \{ sysKey: null, gpus: \[\], staleTicks: 0 \};", hold), (
+        "W35: the list-level hold survives the reset")
+    assert re.search(r"gpuScopeHeld = \{ sysKey: null, byScope: new Map\(\) \};", hold), (
+        "W35: the per-scope hold survives the reset, which is the half that "
+        "re-creates a card for a device nobody reported")
+
+
+def test_w35_the_fleet_gpu_column_is_guarded_and_holds_like_the_detail_cards():
+    """W35 item 4 (STRUCTURAL): one null must not freeze the fleet view, and the
+    strip must not contradict the detail cards.
+
+    `updateFleetStrip` mapped `g.utilization_pct` over the payload's `gpus` with
+    no guard against a null ENTRY. `gpus: [null]` threw inside `onmessage`,
+    which has no try/catch, so `syncFleetChart()` and `renderFleetLlmCards()`
+    never ran and the ENTIRE fleet view froze with the conn dot reading "Live" —
+    the same payload W34 hardened the detail path against, on its other half.
+    Separately, a degraded tick made the strip render `–` immediately while the
+    detail cards held their last numbers for `GPU_HOLD_TICKS`: two views of one
+    box, saying different things.
+
+    Pinned: the column text is built in one helper that treats a non-object
+    entry as a gap rather than a throw; the column is produced by
+    `fleetGpuColumn`, which holds the last answer per SYSTEM on the same
+    `gpuTickUsable` predicate and the same `GPU_HOLD_TICKS` bound as the detail
+    surface, and marks the held cell through the `title` attribute — the strip's
+    existing language for a partial total, because the grid columns are too
+    narrow for a badge.
+
+    **W35 M6:** render the raw tick with no hold and no guard → FAIL
+    (`mutate=strip-raw`: the `gpus: [null]` scenario throws with
+    `Cannot read properties of null`, which is the freeze).
+    """
+    code = _js_code(_read_index_html())
+
+    text = _js_block(code, "function gpuColumnText(")
+    assert re.search(r"g && g\.utilization_pct != null", text), (
+        "W35: the fleet GPU column reads a non-object entry as an object again, "
+        "and one `gpus: [null]` is back to throwing inside `onmessage` and "
+        "freezing the whole fleet view")
+    assert "gpus.map(g => g.utilization_pct" not in code, (
+        "W35: an unguarded GPU map is back in the template")
+
+    col = _js_block(code, "function fleetGpuColumn(")
+    assert re.search(r"if \(gpuTickUsable\(gpus\)\) \{", col), (
+        "W35: the strip decides for itself what an answer is, so the two views "
+        "can disagree about a degraded tick")
+    assert re.search(r"held\.ticks >= GPU_HOLD_TICKS", col), (
+        "W35: the strip's held column never expires, so a box that really lost "
+        "its GPUs keeps showing GPU numbers")
+    assert re.search(r"fleetGpuHeld\.set\(name,", col), (
+        "W35: the held column is not keyed per system, so one box's GPUs can be "
+        "shown against another box's row")
+    assert "GPU column not reported for" in col and "GPU_HOLD_TICKS} ticks" in col, (
+        "W35: the held column carries no marker, so a held value and a live one "
+        "render identically in the strip")
+
+    strip = _js_block(code, "function updateFleetStrip(")
+    assert re.search(r"const gpuCol = fleetGpuColumn\(s\.name, mm\.gpus \|\| \[\]\);",
+                     strip), (
+        "W35: the strip is back to reading the tick's `gpus` directly")
+    assert 'title="${gpuCol.title}"' in strip, (
+        "W35: the GPU cell does not render its marker, so the strip holds "
+        "silently and the detail cards do not")
+
+
 # The tracked harness (W34 item 4). `docs/` is gitignored, so the W33 harness
 # that was the ONLY execution of the new destructive code could not be cited
 # from a tracked file — the docstring cited its result while CI pinned
 # spellings. This one has no host dependency, so pytest can simply run it.
 _GPU_HARNESS = "documentation/evidence/w34_gpu_reconcile_harness.mjs"
 
-# The shapes W34 reasoned about and had never run. Each is a scenario name in
-# the harness output, so a scenario quietly deleted reddens this pin too.
+# The shapes W34 reasoned about and had never run, plus every shape W35 added
+# or re-timed. Each is a scenario name in the harness output, so a scenario
+# quietly deleted reddens this pin too — W34 logged that the list named 11 of 14
+# scenarios while the count was printed and never asserted, which is how the
+# departed-GPU case, the pynvml `"unknown"` case and the partial-answer case
+# could each have been deleted with the suite green.
 _GPU_HARNESS_SHAPES = [
     "gpus: [] on a box that has GPUs holds the cards, marked stale",
     "gpus missing from the payload holds the cards too",
@@ -16970,6 +17250,20 @@ _GPU_HARNESS_SHAPES = [
     "function digits are kept: .1 twice is one card, .7 is another",
     "two entries resolving to one scope: one card, one chart, no leak",
     "gpus: [null] neither throws nor takes the cards down",
+    "departed GPU: held first, then down; chart destroyed, no spliced series",
+    "one malformed entry among good ones holds the whole surface",
+    # W35: the PARTIAL version of each failure — one device out of three, one
+    # scope past its own bound, one card held while its siblings answer.
+    "one of three GPUs missing from the next tick is held, not removed (W35)",
+    "a GPU missing past the per-scope hold is removed once (W35)",
+    "a held scope that reports again keeps its card and its series (W35)",
+    "a held throttle alarm is static, not pulsing (W35 M3)",
+    "a held badge carries its age in its title (W35 M4)",
+    "a tick that never reaches updateGPUs marks the cards stale (W35)",
+    "a container emptied mid-run renders the note, not shells (W35 M5)",
+    "the first tick back from Fleet renders values, not dashes (W35)",
+    "gpus: [null] does not freeze the fleet strip (W35 M6)",
+    "a box that never reported GPUs shows a gap, not a held column (W35)",
 ]
 
 
@@ -17022,7 +17316,9 @@ def test_w34_evidence_harness_executes_the_gpu_surface():
         assert shape in output, (
             f"W34: the harness no longer runs the {shape!r} shape")
 
-    for mode in ("raw-tick", "no-hold", "always-fallback"):
+    for mode in ("raw-tick", "no-hold", "always-fallback", "no-scope-hold",
+                 "never-expire", "pulse-held", "no-age", "hold-across-reset",
+                 "strip-raw"):
         bad_code, bad_out = run(f"mutate={mode}")
         assert bad_code != 0, (
             f"W34: mutate={mode} re-applies a known regression and the "
