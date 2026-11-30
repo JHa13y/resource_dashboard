@@ -454,6 +454,64 @@ def test_systems_metrics_no_self_nesting():
         collector.join(timeout=2)
 
 
+def test_w38_local_fleet_projection_carries_gpu_identity():
+    """W38 item 1: the local projection ships GPU IDENTITY, not utilization alone.
+
+    ``systems[0].metrics.gpus`` used to be ``[{"utilization_pct": …}]``, but the
+    strip resolves every entry's scope through ``gpuScope``/
+    ``gpuResolveIdentities``, so for ``local`` — and only for ``local`` — each
+    entry was ``idx-${position}``. A dropout then renumbered the survivors: on
+    ``[nv 42, amd 11, arc 7] → [nv 42, arc 7]`` the leftover held entry was the one
+    that had held the ARC, so the cell read ``42%,7%,7%`` — the healthy Arc twice,
+    with the device that actually went quiet nowhere — while the same box's detail
+    view on the same tick read nv live / amd stale / arc live. Adoption was
+    structurally dead for the box the dashboard runs on (``known`` is built from
+    the ``idx-N`` scopes ``gpuIsUnreadable`` excludes from ``orphaned``), and the
+    marker always took its ``name not reported`` fallback.
+
+    Pinned: both identity keys are forwarded when the producer reported them, and
+    OMITTED — never a fabricated ``null`` — when it did not, the contract the peer
+    entries follow. Peers already forwarded both, so this is ``local`` matching,
+    not ``local`` being special. ``index`` stays out: the projection preserves the
+    merged list's order, so the array position IS the number ``_merge_gpu_lists``
+    assigned, and ``gpuIndex`` falls back to it.
+
+    **W38 M1:** drop ``"pci_bus_id"``/``"name"`` from the tuple in
+    ``_fleet_gpu_entry`` → FAIL here, and FAIL in the GPU harness's ``local``
+    scenario, which builds its payload from that same tuple rather than from a
+    hand-written fixture that would stay green while the server stripped identity.
+    """
+    from app import MetricsCollector
+
+    cards = [
+        {"index": 0, "utilization_pct": 42, "temperature_c": 71,
+         "pci_bus_id": "00000001:00:00.0",
+         "name": "NVIDIA GeForce RTX 3090 (Gigabyte)"},
+        # A tier that could not source an identity (JetPack's SoC GPU, a failed
+        # sysfs BDF read): the keys are absent upstream, so they stay absent.
+        {"index": 1, "utilization_pct": 11},
+    ]
+    collector = MetricsCollector(poll_interval=0.1)
+    collector.llama_enabled = False
+    with patch("app.collect_gpu_metrics", return_value=cards):
+        collector.start()
+        try:
+            data = collector.get_latest(timeout=5.0)
+            assert data is not None
+            m = json.loads(data)
+            gpus = m["systems"][0]["metrics"]["gpus"]
+            assert gpus[0]["utilization_pct"] == 42
+            assert gpus[0]["pci_bus_id"] == "00000001:00:00.0"
+            assert gpus[0]["name"] == "NVIDIA GeForce RTX 3090 (Gigabyte)"
+            # What the strip does not read stays out of the projection.
+            assert "temperature_c" not in gpus[0]
+            assert "index" not in gpus[0]
+            assert set(gpus[1]) == {"utilization_pct"}
+        finally:
+            collector.stop()
+            collector.join(timeout=2)
+
+
 def test_fleet_projection_local_not_reembedded():
     """T5: the local system's systems[].metrics is a slim fleet projection,
     not the full top-level re-embedding. The heavy/redundant fields are
@@ -17365,11 +17423,47 @@ def test_w36_the_gpu_scope_is_the_physical_card_not_its_position():
                      r"return gpus\.slice\(\);", adopt), (
         "W36: the adoption runs on an ambiguous tick, which is the double fault — "
         "a flapping read beside a real removal")
-    assert re.search(r"if \(!name \|\| !orphaned\[0\]\.name \|\| name !== "
-                     r"orphaned\[0\]\.name\)", adopt), (
+    assert "const name = gpuNameKey(gpus[position].name);" in adopt \
+        and re.search(
+            r"if \(!name \|\| name !== gpuNameKey\(orphaned\[0\]\.name\)\)",
+            adopt), (
         "W36: the adoption does not require the names to match, so a surviving "
         "card can inherit the identity — and the trend line — of a device that "
-        "is physically gone. Position alone is not evidence")
+        "is physically gone. Position alone is not evidence. (W38 retargeted this "
+        "pin: BOTH sides of the comparison go through `gpuNameKey`, not raw `name`, "
+        "because the board-vendor fold is computed from the BDF and disappears "
+        "with it — pinning only the orphaned side would let one side drift back "
+        "to raw and the guard would decline again.")
+    # W38 item 2: the comparison must be fold-INDEPENDENT without becoming "no
+    # evidence is evidence". A missing name still keys to '' and still declines.
+    fold = _js_block(code, "function gpuNameKey(")
+    assert (r"? name.replace(/\s*\([^()]*\)\s*$/, '').trim() : '';" in fold
+            and "typeof name === 'string'" in fold), (
+        "W38: the adoption compares raw `name` again. All five producers fold the "
+        "board vendor into it using the card's own `bus_id` "
+        "(`_fold_board_vendor_into_name`, collectors/gpu.py:178, :257, :340, :795, "
+        ":948, :1018), so the tick whose BDF read failed is ALSO the tick that "
+        "loses ` (Gigabyte)` — the guard declines on exactly the tick it exists "
+        "for and the operator gets two cards for one GPU")
+    assert "return gpus.slice()" not in fold, (
+        "W38: `gpuNameKey` is no longer a pure key, so the guard's "
+        "no-name-is-no-evidence rule can be bypassed from inside it")
+    # W38 item 3: continuity. The `!gpuIsUnreadable(entry.identity)` filter above
+    # keeps a never-readable entry out of `orphaned`, which is what let it ADOPT:
+    # `[A(no BDF, 'X'), B(e1, 'X')] -> [A]` is one-and-one with matching names.
+    assert re.search(r"const fallback = `idx-\$\{gpuIndex\(gpus\[position\], "
+                     r"position\)\}`;", adopt) \
+        and re.search(r"if \(known\.some\(entry => entry\.identity === "
+                      r"fallback\)\) return gpus\.slice\(\);", adopt), (
+        "W38: an entry that was NEVER readable can adopt a departed same-named "
+        "card's identity again — it wears a gone card's BDF, inherits its trend "
+        "line with no discontinuity marker (the W33 splice guard compares "
+        "`card.dataset.pci`, which the adoption already rewrote), and the "
+        "departed device is never marked stale because `answered` holds its "
+        "scope. Adoption requires continuity: a readable identity lost THIS tick")
+    assert adopt.index("const fallback =") < adopt.index("const name = "), (
+        "W38: the continuity precondition runs after the name check, so a "
+        "never-readable entry with a matching name adopts before it is asked")
     assert re.search(r"!gpuIsUnreadable\(entry\.identity\) && "
                      r"!reported\.includes\(entry\.identity\)", adopt), (
         "W36: the orphaned set is not derived from the identities this tick still "
@@ -17494,6 +17588,14 @@ _GPU_HARNESS_SHAPES = [
     "a flapping read beside a real removal names no card after a gone device (W36)",
     "an unreadable entry does not adopt a DIFFERENT device's identity (W36)",
     "two unreadable BDF reads in one tick do not collide on one scope (W36)",
+    # W38 items 2 and 3: the adoption guard's EVIDENCE. These fixtures carry the
+    # board-vendor fold the collectors actually write into `name`, which is what
+    # makes them red on the pre-W38 source — the W36 set passed on unfolded
+    # names the producer cannot emit.
+    "a failed BDF read on a box whose names carry the vendor fold is one card (W38 M2)",
+    "a folded-name flap does not split the fleet column either (W38)",
+    "a name that changed outside the fold is not adoption evidence (W38)",
+    "an entry that was never readable does not adopt a departed same-named card (W38 M4)",
     "a held throttle alarm is static, not pulsing (W35 M3)",
     "a held badge carries its age in its title (W35 M4)",
     # W36 item 2: one clock, so the age never decreases and removal happens at
@@ -17507,6 +17609,9 @@ _GPU_HARNESS_SHAPES = [
     # W36 item 3: the strip reads the same per-scope clock the cards do, and
     # only a TICK ages it.
     "a device dropout marks the fleet strip and the detail cards alike (W36 M4)",
+    # W38 item 1: `local` is first in `systems` and its projection used to ship
+    # `utilization_pct` alone, so the strip was positional for that one box.
+    "the local box's fleet projection keeps one column per device across a dropout (W38 M1)",
     "a flapping BDF read does not split the fleet column either (W36)",
     "re-rendering the fleet strip does not burn the hold (W36 M5)",
 ]
@@ -17520,6 +17625,10 @@ _GPU_HARNESS_MUTATIONS = [
     # W36: the defect itself, its guard, and the two strip halves.
     "index-scope", "no-adopt", "no-name-guard", "strip-bound",
     "strip-clock-render",
+    # W38: the two halves of the adoption evidence, each pinned separately —
+    # `no-fold-strip` is the raw-`name` comparison, `no-continuity` is the
+    # never-readable entry adopting a departed card's identity.
+    "no-fold-strip", "no-continuity",
 ]
 
 
@@ -17558,9 +17667,35 @@ def test_w34_evidence_harness_executes_the_gpu_surface():
     (`mutate=strip-bound`) → FAIL. **W36 M5:** age the strip's clock on the
     render (`mutate=strip-clock-render`) → FAIL.
 
+    **W38 (re-measured here, and against the HEAD client source):** the three
+    guard scenarios added by W38 are RED on `2de39aa`'s `templates/index.html`
+    (36/39 there) — the fold-carrying fixture is the shipped shape, so
+    `nvFolded → nvNoBdf` really did build two cards for one GPU, the strip really
+    did read `42%,11%,42%` for it, and the never-readable entry really did wear a
+    departed card's BDF while the departed device went unmarked. That is a
+    shipped defect, not a test bug.
+    **W38 M1:** strip `pci_bus_id`/`name` from `_fleet_gpu_entry` → the local
+    projection scenario FAILS (the cell repeats the healthy Arc and the marker
+    names nothing) and ``test_w38_local_fleet_projection_carries_gpu_identity``
+    FAILS. **W38 M2:** the fold-carrying flap fixture, one failed read → one
+    card, no duplicate: GREEN here, RED on HEAD. **W38 M3:**
+    (`mutate=no-fold-strip`) → FAIL (2: the detail flap and the fleet column).
+    **W38 M4:** (`mutate=no-continuity`) → FAIL (1: the never-readable entry
+    adopts the departed scope). **W38 M5:** a card that lost a readable BDF this
+    tick still adopts — the continuity precondition reddens only the
+    never-readable scenario, and the W34/W36/W38 flap scenarios stay green.
+
     The red lists above were RE-MEASURED on this commit, not copied forward: the
     W35 docstrings' counts were written against the positional scope and
     `no-scope-hold` in particular is entangled with the defect item 1 removes.
+    Two counts moved for a reason worth stating: `no-adopt` now reddens 5
+    scenarios rather than 3 (the two W38 flap scenarios run through the same
+    adoption), and `no-name-guard` no longer reddens the W36 "different device"
+    scenario — the continuity precondition covers that payload now — so the name
+    guard's own evidence is pinned by the W38 "changed outside the fold"
+    scenario instead. Each guard is still pinned by a scenario the other does
+    not cover: `no-continuity` leaves the name-disagreement scenario green, and
+    `no-name-guard` leaves the never-readable scenario green.
     """
     root = Path(__file__).resolve().parent.parent
     harness = root / _GPU_HARNESS

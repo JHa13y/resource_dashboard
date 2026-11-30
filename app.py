@@ -935,6 +935,30 @@ def _down_entry(target: LLMTarget,
     return entry
 
 
+def _fleet_gpu_entry(gpu: dict[str, Any]) -> dict[str, Any]:
+    """Slim per-GPU fleet projection (the fleet strip's GPU column only).
+
+    W38 item 1: ``utilization_pct`` is what the cell RENDERS, and it used to be
+    the only key shipped — but the strip resolves every entry's scope through
+    ``gpuScope``/``gpuResolveIdentities`` (templates/index.html), which need
+    ``pci_bus_id`` and ``name``. Without them every local entry is pinned to
+    ``idx-${position}``, so a dropout renumbers the survivors: the cell showed
+    one device twice, the device that actually went quiet appeared nowhere, the
+    marker read "name not reported", and identity adoption was structurally
+    impossible for ``local`` — the one box present in every deployment. Peers
+    already forward both keys, so this makes ``local`` match rather than special.
+
+    Keys the producer did not report are OMITTED rather than emitted as ``null``,
+    the contract the peer entries follow (``documentation/api.md``: fields a tier
+    cannot source are omitted, never fabricated).
+    """
+    entry: dict[str, Any] = {"utilization_pct": gpu.get("utilization_pct")}
+    for key in ("pci_bus_id", "name"):
+        if gpu.get(key) is not None:
+            entry[key] = gpu[key]
+    return entry
+
+
 def _fleet_llm_entry(e: dict[str, Any]) -> dict[str, Any]:
     """Slim per-llm fleet projection (the fleet strip + chart only).
 
@@ -1717,15 +1741,18 @@ class MetricsCollector(threading.Thread):
         #
         # The local system's data is already in the top-level keys, so its
         # systems[].metrics is a SLIM fleet projection (cpu, memory, gpu
-        # utilization, llm gen) — just what the fleet strip needs. The local
-        # detail tab reads the top-level payload (templates/index.html), so
-        # the redundant full re-embedding is gone. Built before
+        # utilization + gpu identity, llm gen) — just what the fleet strip
+        # needs, and W38 item 1 is what "needs" turned out to include: the
+        # strip's per-card scope IS the gpu identity, so identity is part of
+        # this projection or the strip is still positional for `local`. The
+        # local detail tab reads the top-level payload (templates/index.html),
+        # so the redundant full re-embedding is gone. Built before
         # metrics["systems"] is assigned, so it can never self-nest `systems`.
         local_projection = {
             "cpu": metrics["cpu"],
             "memory": metrics["memory"],
-            "gpus": [{"utilization_pct": g.get("utilization_pct")}
-                    for g in metrics.get("gpus", [])],
+            "gpus": [_fleet_gpu_entry(g)
+                     for g in metrics.get("gpus", [])],
             "llms": [_fleet_llm_entry(e)
                     for e in metrics.get("llms", [])],
         }

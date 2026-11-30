@@ -52,6 +52,12 @@
  *   no-name-guard    W36: adoption stops requiring the name to match → an
  *                    unreadable entry rides a departed card's scope and trend
  *                    when the names disagree.
+ *   no-fold-strip    W38 M3: the adoption guard compares the RAW `name` again →
+ *                    the fold-carrying scenario FAILS (the guard declines on the
+ *                    tick it exists for and the card duplicates itself).
+ *   no-continuity    W38 M4: adoption stops requiring that the entry previously
+ *                    held a readable identity → the never-readable entry adopts
+ *                    a departed same-named card's BDF and trend line.
  *   strip-bound      W36 M4: the strip's bound diverges from the detail bound →
  *                    the column blanks a tick before the card comes down.
  *   strip-clock-render W36 M5: the strip's clock advances on the RENDER instead
@@ -94,6 +100,7 @@ let source = [
   declOf(html, 'function gpuIsPositional('),
   declOf(html, 'function gpuIsUnreadable('),
   declOf(html, 'function gpuIdentityFor('),
+  declOf(html, 'function gpuNameKey('),
   stmtOf(html, 'let gpuLastIdentity'),
   declOf(html, 'function gpuResolveIdentities('),
   declOf(html, 'function gpuScope('),
@@ -164,8 +171,8 @@ if (mode === 'raw-tick') {
      the unified shape; `no-adopt` below isolates the scope half. */
   mutate('const identity = gpuIdentityFor(card, gpu, index);',
     'const identity = gpuIdentity(gpu, index);');
-  mutate('  const name = gpus[unreadable[0]].name;',
-    '  return gpus.slice();\n  const name = gpus[unreadable[0]].name;');
+  mutate('  const name = gpuNameKey(gpus[position].name);',
+    '  return gpus.slice();\n  const name = gpuNameKey(gpus[position].name);');
 } else if (mode === 'no-scope-hold') {
   // W35 M1: back to holding the LIST. The per-scope map is never consulted, so
   // a device missing from an otherwise normal answer is removed on the spot.
@@ -204,12 +211,27 @@ if (mode === 'raw-tick') {
 } else if (mode === 'no-adopt') {
   /* W36 item 1's guard: a failed BDF read is left on the fallback identity, so
      the card moves scope for the duration of one bad sysfs read. */
-  mutate('  const name = gpus[unreadable[0]].name;',
-    '  return gpus.slice();\n  const name = gpus[unreadable[0]].name;');
+  mutate('  const name = gpuNameKey(gpus[position].name);',
+    '  return gpus.slice();\n  const name = gpuNameKey(gpus[position].name);');
 } else if (mode === 'no-name-guard') {
   // W36: adopt on position alone — the double fault mislabels the survivor.
-  mutate('if (!name || !orphaned[0].name || name !== orphaned[0].name) {',
+  mutate('if (!name || name !== gpuNameKey(orphaned[0].name)) {',
     'if (false) {');
+} else if (mode === 'no-fold-strip') {
+  /* W38 item 2 / M3: compare the RAW `name` again. Every producer folds the
+     board vendor into it using the card's own BDF, so the tick whose BDF read
+     failed is also the tick that lost the suffix: the guard declines on exactly
+     the tick it exists for and the card duplicates itself. The emptiness rule is
+     left in place — this mode is the fold, not the evidence requirement. */
+  mutate("    ? name.replace(/\\s*\\([^()]*\\)\\s*$/, '').trim() : '';",
+    "    ? name : '';");
+} else if (mode === 'no-continuity') {
+  /* W38 item 3 / M4: drop the continuity precondition. An entry that was never
+     readable adopts a departed same-named card's identity: it wears a gone
+     card's BDF, inherits its trend line with no discontinuity marker, and the
+     departed device is never marked stale. */
+  mutate('if (known.some(entry => entry.identity === fallback)) return gpus.slice();',
+    'if (false) return gpus.slice();');
 } else if (mode === 'strip-bound') {
   // W36 M4: the strip spends its bound one tick before the detail cards do.
   mutate(`      if (held.ticks > GPU_HOLD_TICKS) continue;
@@ -229,8 +251,8 @@ if (mode === 'raw-tick') {
 }
 if (mode && !['raw-tick', 'no-hold', 'always-fallback', 'no-scope-hold',
   'never-expire', 'pulse-held', 'no-age', 'hold-across-reset', 'strip-raw',
-  'index-scope', 'no-adopt', 'no-name-guard', 'strip-bound',
-  'strip-clock-render'].includes(mode)) {
+  'index-scope', 'no-adopt', 'no-name-guard', 'no-fold-strip', 'no-continuity',
+  'strip-bound', 'strip-clock-render'].includes(mode)) {
   throw new Error(`unknown mutate mode ${mode}`);
 }
 
@@ -250,7 +272,50 @@ const arc = { name: 'Intel Arc B580', pci_bus_id: '0000:03:00.0',
   utilization_pct: 7, temperature_c: 38 };
 const tick = (...cards) => cards.map((c, i) => ({ ...c, index: i }));
 /* One fleet-strip row's payload, as `systems` carries it. */
-const sys = (metrics) => ({ name: 'nas', status: 'up', metrics });
+const sysNamed = (name, metrics) => ({ name, status: 'up', metrics });
+const sys = (metrics) => sysNamed('nas', metrics);
+
+/* W38 item 2: the names a real producer emits. All five GPU producers fold the
+   board vendor into `name` using the card's OWN `bus_id`
+   (`_fold_board_vendor_into_name`, collectors/gpu.py:178, applied at :257, :340,
+   :795, :948, :1018), so the tick whose BDF read fails is ALSO the tick that
+   loses the ` (Gigabyte)` / ` (ASRock)` suffix. The fixtures above carry
+   UNFOLDED names and build the bad tick as `{...nv, pci_bus_id: undefined}` —
+   reusing the good tick's `name`, which the collector cannot produce, so a
+   mutation reddening THOSE fixtures was evidence about a payload that does not
+   exist. These carry the fold and drop it together with the BDF. */
+const nvFolded = { ...nv, name: 'NVIDIA GeForce RTX 3090 (Gigabyte)' };
+const amdFolded = { ...amd, name: 'AMD Radeon AI PRO R9700 (ASRock)' };
+/* The same cards on a tick whose BDF read failed: no `pci_bus_id` (the AMD
+   chains omit it, pynvml writes the literal `unknown`) AND no fold. */
+const nvNoBdf = { name: 'NVIDIA GeForce RTX 3090', utilization_pct: 42,
+  temperature_c: 71 };
+const amdNoBdf = { name: 'AMD Radeon AI PRO R9700', utilization_pct: 11,
+  temperature_c: 44 };
+
+/* W38 item 1: one entry of the LOCAL fleet projection, shaped by `app.py` rather
+   than by hand. The defect is server-side — the strip cannot recover an identity
+   the projection never shipped — so a fixture that wrote `pci_bus_id` into the
+   payload would have stayed green while `local` was still pinned to
+   `idx-${position}`. `_fleet_gpu_entry` names the keys it forwards in one
+   `for key in (…)` tuple; this feeds exactly those, so stripping a key there is
+   a red scenario here. A renamed or deleted helper is a hard error rather than a
+   silently weakened fixture. */
+const appPy = fs.readFileSync(path.join(repo, 'app.py'), 'utf8');
+const projectionKeys =
+  (appPy.match(/def _fleet_gpu_entry[\s\S]*?for key in \(([^)]*)\)/) || [])[1];
+if (projectionKeys === undefined) {
+  throw new Error('W38: `_fleet_gpu_entry` no longer names its forwarded keys in '
+    + 'a `for key in (…)` tuple, so the harness cannot tell what the local '
+    + 'fleet projection ships — update this extraction with it');
+}
+const localGpus = (...cards) => cards.map(c => Object.fromEntries([
+  ['utilization_pct', c.utilization_pct],
+  ...projectionKeys.split(',')
+    .map(k => k.trim().replace(/^["']|["']$/g, ''))
+    .filter(k => c[k] !== undefined)
+    .map(k => [k, c[k]]),
+]));
 
 /* W36 item 1: the scope IS the card, so the ids read as the BDFs the server
    dedupes on. Spelled out here rather than derived, so a scope that silently
@@ -804,8 +869,17 @@ const scenarios = [
     name: 'two unreadable BDF reads in one tick do not collide on one scope (W36)',
     /* `unknown` is pynvml's literal for a failed read, not a BDF: two cards
        whose reads both failed would share the scope `nas-unknown` and one would
-       write into the other's card. Both fall back to their own index instead —
-       still the documented positional hazard, still two distinct cards. */
+       write into the other's card. Both fall back to their own index instead.
+     * W38 item 4 corrects what this scenario was said to prove: it never pinned
+       a collision, because the fallback is `idx-${index}` and `_merge_gpu_lists`
+       renumbers uniquely — two unreadable entries were always two scopes. What
+       it actually pins is `built: 4`, and that IS the shipped outcome of a
+       box-wide read failure (a shared sysfs tree, an NVML reload): FOUR cards
+       for a two-GPU box, two live and two held, with identical titles, because
+       `unreadable.length === 2` kills adoption. Stated as the accepted cost of
+       requiring unambiguous evidence — one unreadable entry is the only count
+       whose fallback can be attributed to a specific departed card without
+       guessing — not as a correct rendering. */
     steps: (r) => { r.payload({ gpus: tick(nv, amd) });
       r.payload({ gpus: [{ ...nv, pci_bus_id: 'unknown', utilization_pct: 43 },
         { ...amd, pci_bus_id: undefined, utilization_pct: 12 }] });
@@ -823,6 +897,107 @@ const scenarios = [
           'nas-idx-1': '12%' },
       }));
     },
+  },
+  /* ---- W38 items 2 and 3: the adoption guard's evidence. Every fixture below
+     says which position it drops AND whether its names carry the board-vendor
+     fold, because the W36 set passed on unfolded names — payloads the collector
+     cannot emit — and dropped the last device, the one position a positional
+     key handled by accident. ---- */
+  {
+    name: 'a failed BDF read on a box whose names carry the vendor fold is one card (W38 M2)',
+    /* The shape the collector really emits: `nvFolded` → `nvNoBdf` is ONE card
+       whose sysfs read failed, and its name lost ` (Gigabyte)` in the same tick
+       it lost `pci_bus_id`, because the fold is computed FROM the BDF
+       (`_fold_board_vendor_into_name`, collectors/gpu.py:178). Comparing raw
+       `name` therefore sees two different devices on exactly the tick the guard
+       exists for: the card falls back to `nas-idx-0` — live, titled the same,
+       with an empty chart — while its own BDF scope is held and badged, two
+       cards for one GPU. W38 M5: the continuity precondition must NOT block
+       this card, because it did hold a readable identity until this tick. */
+    steps: (r) => { r.payload({ gpus: tick(nvFolded) });
+      r.payload({ gpus: tick(nvNoBdf) });
+      r.payload({ gpus: tick(nvFolded) }); return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: [`gpu-${nvScope}`], scopes: [nvScope], built: 1, destroyed: 0,
+      points: { [nvScope]: 3 }, util: { [nvScope]: '42,42,42' },
+      temp: { [nvScope]: '71,71,71' },
+      stale: [], gauges: { [nvScope]: '42%' },
+      stamps: [`gpu-${nvScope}=0001:00:00.0`],
+      titles: ['GPU 0 · NVIDIA GeForce RTX 3090 (Gigabyte)'],
+    }),
+  },
+  {
+    name: 'a folded-name flap does not split the fleet column either (W38)',
+    /* The same tick through the strip's own clock, which resolves the payload
+       with the same function off a different `known` record. With the raw-name
+       comparison the cell reads the flapping device twice — once answered at
+       `local-idx-0`, once held at its BDF — and marks a device unreported that
+       answered. */
+    steps: (r) => { r.strip([sysNamed('local',
+      { gpus: localGpus(nvFolded, amdFolded) })]);
+      r.strip([sysNamed('local', { gpus: localGpus(nvNoBdf, amdFolded) })]);
+      return [r.stripCells(), r.stripCells()]; },
+    check: ([, cells]) => {
+      const problems = [];
+      if (gpuCell(cells[1]).text !== '42%,11%') {
+        problems.push(`folded-name flap: ${JSON.stringify(gpuCell(cells[1]))}`);
+      }
+      if (gpuCell(cells[1]).attrs.includes('not reported')) {
+        problems.push(`the strip marks a device unreported that answered: `
+          + gpuCell(cells[1]).attrs);
+      }
+      return problems;
+    },
+  },
+  {
+    name: 'a name that changed outside the fold is not adoption evidence (W38)',
+    /* `_amd_product_name` (collectors/gpu.py:649-663) negative-caches a failed
+       lookup and returns `None`, so one card is `AMD Radeon AI PRO R9700
+       (ASRock)` one tick and `AMD GPU` the next with a perfectly healthy BDF.
+       Stripping the fold must not quietly become fuzzy matching: the stems
+       disagree, so nothing is adopted, the card that lost its BDF sits on its
+       own position with its own numbers, and the departed R9700 is held and
+       marked. No evidence still means no adoption. */
+    steps: (r) => { r.payload({ gpus: tick(amdFolded, nv) });
+      r.payload({ gpus: tick(nv, { ...amdNoBdf, name: 'AMD GPU',
+        utilization_pct: 12 }) });
+      return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: [`gpu-${amdScope}`, `gpu-${nvScope}`, 'gpu-nas-idx-1'],
+      stale: [amdScope],
+      heldTitles: ['GPU 0 · AMD Radeon AI PRO R9700 (ASRock)'],
+      gauges: { [amdScope]: '11%', [nvScope]: '42%', 'nas-idx-1': '12%' },
+      points: { [amdScope]: 1, [nvScope]: 2, 'nas-idx-1': 1 },
+    }),
+  },
+  {
+    name: 'an entry that was never readable does not adopt a departed same-named card (W38 M4)',
+    /* The hole behind item 2, and the reason the name match alone was not
+       enough: two cards named `X`, only one of which has ever had a readable
+       BDF. Tick 2 keeps `X` unreadable and loses the readable one — that is one
+       unreadable entry, exactly one orphaned identity, and matching names, so
+       W36 adopted. The survivor landed on the departed card's scope, which means
+       `answered.has(e1)` discarded the departed entry instead of holding it (the
+       device that actually went quiet was NEVER marked stale), and the W33
+       splice guard could not fire because `card.dataset.pci` already equalled
+       the adopted identity — the survivor's own samples were appended to a gone
+       card's trend line with no discontinuity marker. Requiring continuity —
+       adopt only what previously held a readable identity and lost it THIS tick
+       — is what keeps the survivor on `idx-0` and the departed device marked. */
+    steps: (r) => { r.raw([{ index: 0, name: 'X', utilization_pct: 5 },
+      { index: 1, name: 'X', utilization_pct: 6, pci_bus_id: '0000:e0:00.0' }]);
+      r.raw([{ index: 0, name: 'X', utilization_pct: 7 }]);
+      return [r.view(), r.view()]; },
+    check: ([, v]) => fail(v, {
+      cards: ['gpu-nas-idx-0', `gpu-${amdScope}`],
+      scopes: ['nas-idx-0', amdScope], built: 2, destroyed: 0,
+      stale: [amdScope],
+      heldTitles: ['GPU 1 · X'],
+      gauges: { [amdScope]: '6%', 'nas-idx-0': '7%' },
+      points: { 'nas-idx-0': 2, [amdScope]: 1 },
+      util: { 'nas-idx-0': '5,7', [amdScope]: '6' },
+      stamps: ['gpu-nas-0000:e0:00.0=0000:e0:00.0', 'gpu-nas-idx-0=idx-0'],
+    }),
   },
   /* ---- W35 item 2 / W36 item 2: held state is static, says how old it is,
      and says it with ONE clock. ---- */
@@ -1028,6 +1203,48 @@ const scenarios = [
           || v.stale.length) {
         problems.push(`after the bound: ${JSON.stringify(gpuCell(cells[1]))} `
           + `${JSON.stringify(v.stale)}`);
+      }
+      return problems;
+    },
+  },
+  {
+    name: 'the local box\'s fleet projection keeps one column per device across a dropout (W38 M1)',
+    /* `local` is first in `systems` and is the box the dashboard itself runs on.
+       Its projection used to ship `utilization_pct` alone, which made the strip
+       positional for it and only for it: every entry resolved to
+       `idx-${position}`, adoption was structurally dead (`known` is built from
+       the `idx-N` scopes `gpuIsUnreadable` excludes from `orphaned`), and the
+       marker always took its `name not reported` fallback. On
+       `[nv42, amd11, arc7] → [nv42, arc7]` the leftover held entry was the one
+       that had held the ARC, so the cell read `42%,7%,7%` — the healthy Arc
+       twice — while the same box's detail view on the same tick read nv live /
+       amd stale / arc live. The payload is built from `app.py`'s own forwarded
+       projection keys, so stripping them there reddens this scenario. */
+    steps: (r) => { r.strip([sysNamed('local',
+      { gpus: localGpus(nvFolded, amdFolded, arc) })]);
+      const live = r.stripCells();
+      r.strip([sysNamed('local', { gpus: localGpus(nvFolded, arc) })]);
+      return [live, r.stripCells()]; },
+    check: ([live, cells]) => {
+      const problems = [];
+      if (gpuCell(live[1]).text !== '42%,11%,7%') {
+        problems.push(`live tick: ${JSON.stringify(gpuCell(live[1]))}`);
+      }
+      /* Answered devices first, then the held one — and the held one is the
+         AMD, the device that actually went quiet, not the Arc that answered. */
+      if (gpuCell(cells[1]).text !== '42%,7%,11%') {
+        problems.push(`local dropout: ${JSON.stringify(gpuCell(cells[1]))}`);
+      }
+      if (!/not reported for 1 of \d+ ticks/.test(gpuCell(cells[1]).attrs)) {
+        problems.push(`local marker: ${JSON.stringify(gpuCell(cells[1]).attrs)}`);
+      }
+      if (!gpuCell(cells[1]).attrs.includes('AMD Radeon AI PRO R9700')) {
+        problems.push('the marker does not name the quiet device: '
+          + gpuCell(cells[1]).attrs);
+      }
+      if (gpuCell(cells[1]).attrs.includes('name not reported')) {
+        problems.push('the projection still ships no name: '
+          + gpuCell(cells[1]).attrs);
       }
       return problems;
     },

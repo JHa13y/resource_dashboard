@@ -429,6 +429,19 @@ also called from `selectSystem('fleet')` with retained metrics, so a clock there
 degrades the GPU column in response to mouse clicks. `advanceFleetGpu` is driven
 by `onmessage` and nothing else.
 
+**One clock per SURFACE, not one clock per page (W38, stated because "one clock"
+was being read as "the two surfaces agree on age").** The detail clock is a
+single-slot record for the selected box, aged only while that box's detail render
+runs and discarded whenever `sysKey` changes; the strip's clock is keyed by system
+and ages on every payload for every box. They share the **bound** and the identity
+key, and nothing else: opening a box's tab zeroes an age the strip had already
+banked for it, so a card can outlive the strip's column by up to `GPU_HOLD_TICKS`
+ticks. Say "same bound", never "same hold". The markers differ in kind too — the
+detail surface renders a stale **badge** element with its own `title`; the strip
+carries a **tooltip only** (the visible cell text marks nothing, because the grid
+columns are too narrow for a badge) whose age is `Math.max` over every quiet device
+in that box rather than one number per card.
+
 **The hold is DOM-scoped, so a tab switch discards real data (W36, stated
 plainly).** `resetGpuHold()` exists because holding the pre-switch list into the
 first tick back rebuilt N cards with correct titles, every gauge seeded `–`, an
@@ -453,6 +466,51 @@ something.
   `gpuCharts[scope] =` sits inside `if (!card)`, and `resetDetailCharts()` — the
   only thing that empties the container — destroys and deletes every handle, so
   no reachable path assigns over a live one.
+
+## A GPU identity may be adopted only on evidence the collectors cannot destroy
+
+**The name comparison is fold-independent (W38).** Keying the GPU scope on the BDF
+means a failed BDF read moves a card, so `gpuResolveIdentities` puts a flapping
+entry back on the identity it orphaned — and W36 required the two to carry the same
+`name`. That evidence was unreliable in both directions. **All five producers fold
+the board vendor into `name` using the card's own `bus_id`**
+(`_fold_board_vendor_into_name`, `collectors/gpu.py:178`, applied at `:257`, `:340`,
+`:795`, `:948`, `:1018`), so the two states that make an identity unreadable —
+pynvml's `nvmlDeviceGetPciInfo` raising, the AMD chains omitting `pci_bus_id` —
+ALSO drop the ` (Gigabyte)` / ` (ASRock)` suffix. The names therefore disagreed on
+exactly the tick the guard existed for: it declined, the card fell back to
+`idx-N`, and the operator got two cards for one GPU. `_amd_product_name`
+(`:649-663`) negative-caches a failed lookup and returns `None`, so a name can also
+change with a perfectly healthy BDF. The guard now compares a **fold-independent
+key**: a trailing ` (Vendor)` parenthetical is stripped on both sides and nothing
+else is, so `name` is only claimed stable across one card's own ticks.
+
+**Adoption also requires continuity (W38).** An entry may adopt an orphaned identity
+only if it previously held a READABLE identity that it lost this tick. Without that
+precondition an entry that was never readable can wear a departed same-named card's
+BDF: `[A(no BDF, 'X'), B(e1, 'X')] → [A]` is one unreadable entry, exactly one
+orphaned identity and matching names, and the adoption then (a) put B's scope in
+`answered`, so the device that actually went quiet was never held and never marked
+stale, and (b) rewrote `card.dataset.pci`, so the W33 splice guard could not fire
+and A's samples were appended to a gone card's trend line with no discontinuity
+marker.
+
+**`local` is not special (W38).** The local system's `systems[]` projection is slim
+by design, and it used to ship `utilization_pct` alone — which pinned every local
+entry to `idx-${position}`, made adoption structurally dead for the one box present
+in every deployment, and made the strip's marker always read "name not reported".
+Identity is part of what the strip needs, so `_fleet_gpu_entry` forwards
+`pci_bus_id` and `name` the way the peer entries already did.
+
+**It forbids:** comparing raw `name` as identity evidence; "names absent ⇒ adopt"
+(no evidence must still mean no adoption — a missing name, a name that is nothing
+but a parenthetical, and a stem that differs outside the fold all leave the entry on
+its position); and letting an entry that has never been readable adopt anything at
+all. **The accepted cost, stated plainly:** a box-wide read failure (a shared sysfs
+tree, an NVML reload) makes both entries unreadable, `unreadable.length === 2` kills
+adoption, and the operator gets four cards for a two-GPU box — two live and two
+held, with identical titles. One unreadable entry is the only count whose fallback
+can be attributed to a specific departed card without guessing.
 
 ## The fleet view reuses the engine card renderer
 

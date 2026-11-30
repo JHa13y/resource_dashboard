@@ -178,9 +178,14 @@ Notes:
 - **`llm`** — the **primary target's entry** (or `null` when it is unreachable). It is *not*
   an aggregate; fleet consumers sum `llms`.
 - **`systems`** — the local entry first, then one per upstream. The local entry's
-  `metrics` is a **slim fleet projection** (`cpu`, `memory`, per-GPU utilization, LLM gen
-  tok/s) — the local detail tab reads the top-level keys instead, so the payload never
-  re-embeds the whole local snapshot. Upstream entries carry the sanitized projection of
+  `metrics` is a **slim fleet projection** (`cpu`, `memory`, per-GPU utilization **and
+  identity** — `pci_bus_id`, `name` — LLM gen tok/s) — the local detail tab reads the
+  top-level keys instead, so the payload never re-embeds the whole local snapshot. The
+  GPU identity keys are part of the slim projection because the fleet strip resolves
+  each entry's per-card scope from them: shipped without them, `local` was the one box
+  whose strip stayed positional (a dropout renumbered the survivors, so the cell showed
+  one device twice and the marker named nothing). Keys a producer did not source are
+  omitted, never sent as `null`. Upstream entries carry the sanitized projection of
   that system's payload; an upstream's own `systems` array is never nested.
 - All pre-existing top-level keys are unchanged, so older UIs keep working against newer
   backends.

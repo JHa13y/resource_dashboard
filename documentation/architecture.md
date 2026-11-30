@@ -176,8 +176,17 @@ Fleet view open.
 and per-card trend charts that `updateGPUs` builds exist on the per-system path only. What
 the landing view *does* carry per box is the strip's GPU column — one utilisation
 percentage per reported device (`gpuColumnText`), held per scope on the same
-`GPU_HOLD_TICKS` bound the detail cards use and marked in the cell's `title`, naming the
-quiet devices, when a device stops being reported (`fleetGpuColumn`). The fleet view is not
+`GPU_HOLD_TICKS` **bound** the detail cards use and marked in the cell's `title`, naming the
+quiet devices, when a device stops being reported (`fleetGpuColumn`). Same *bound*, never
+the same *hold*: the two surfaces run two independent clocks. The strip's
+(`fleetGpuHeld`) is keyed by system and ages once per payload for every box; the detail
+clock (`gpuScopeHeld`) is a **single-slot** record for the selected box, aged only while
+that box's detail render runs and reset to empty whenever the selected box changes — so
+opening a box's tab zeroes an age the strip had already banked, and a card can outlive the
+strip's column by up to `GPU_HOLD_TICKS` ticks. The marker differs in kind as well: the
+detail surface shows a stale **badge** element plus its `title`; the strip shows a
+**tooltip only** — the visible cell text marks nothing — and its age is the `Math.max` over
+every quiet device in the box, not one number per card. The fleet view is not
 GPU-silent; it has no GPU *card*. It also has **no engine-total summary tile**:
 `renderLlmSummary` is called from `renderLLMCards`, so the per-**system** totals and the
 disclosures attached to them stay on a box's own tab. What that means when the same engine
