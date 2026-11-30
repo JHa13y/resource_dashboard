@@ -221,8 +221,7 @@ the target itself.
 off it owns its `plugins` object — a spread or a deep clone, either is fine —
 and **no site may assign below `chart.options.plugins.<key>`: replace the
 sub-object, never mutate it.** **Why:** measured in a real browser against the
-vendored Chart.js 4.5.1, with the shipped `chartDefaults` and `makeLineChart`
-extracted out of the template (`documentation/evidence/w32_chartjs_options_probe.mjs`
+vendored Chart.js 4.5.1 (`documentation/evidence/w32_chartjs_options_probe.mjs`
 — run it, that script is the evidence this entry rests on, and its header says
 why the W31 probe it replaces could not have measured anything; the table it
 printed on the run this entry cites is captured beside it at
@@ -235,28 +234,69 @@ handed to the constructor, and a chart whose options share that `plugins`
 object resolves it. A per-chart spread therefore contains a *replacement* of
 `plugins.legend` — which is all two writers in this file have ever done — but
 the spread copies the **reference** to `plugins.legend`, so a write *below* it
-lands in the one legend object every chart reads. The probe measured a
-`legend.display` write through one chart come back off two others, while a
-control chart that never touched the literal kept its own value: the write went
-to the shared user object, not to `Chart.defaults`. **It forbids:** handing
+lands in the one legend object every chart reads; the probe saw a
+`legend.display` write through one chart come back off two others.
+
+**What excludes `Chart.defaults` is row 3d, and it is decisive on its own:**
+`Chart.defaults.plugins.legend.display` still reads `true` after that write.
+Row 3c — the control chart that never touched the literal — does **not**
+exclude it (W33, correcting W32). Row 3c reads
+`passedToD.plugins.legend.display`, the raw object passed in, which nothing
+writes: it reads `D-own` **by construction**, and it would read `D-own` under a
+global-registry theory too, because an own value always wins. A control that
+cannot come out any other way rules out nothing.
+
+**One shipped-shape sibling, not the shipped construction site (W33).** The
+probe extracts the `chartDefaults` literal and `makeLineChart` out of the
+template at run time, but the rows that read "shipped shape" (2b, 3a) measure
+the probe's **own replica** — `passedToB = {plugins: {...chartDefaults.plugins}}`,
+written in the probe. Delete `plugins: {...chartDefaults.plugins}` from
+`makeLineChart`, or replace it with the forbidden `plugins: chartDefaults.plugins`,
+and every row the probe prints is byte-identical. The probe is evidence about
+Chart.js; **guarding the template is the pin's job alone.**
+
+**It forbids:** handing
 `chartDefaults` or `chartDefaults.plugins` to a chart directly; assigning to
 `chart.options.plugins` wholesale; any assignment below `plugins.<key>`; and
 reading an identity probe through `chart.options` as evidence about sharing.
+The suite pins the **spellings** this rule forbids and nothing else: one step of
+indirection (`const {legend} = chart.options.plugins; legend.display = false`),
+a bracket write, `Object.assign(chart.options.plugins.legend, {…})` or a
+mutation of the literal itself all stay green, so the rule lives here because it
+cannot be enforced there (W33 says the same in the test docstring).
 It also forbids citing a measurement that was never taken: the W31 note claimed
 a probe of an options sub-object compared against a `Chart` instance — an
 expression that reads false regardless of Chart.js internals — and inferred a
-resolver proxy from it. The proxy-shaped half of that sentence happens to be
-right and is now measured; the inference that produced it was void.
+resolver proxy from it. What the re-measurement supports is **non-identity at
+every depth plus write-through to the retained object**; W32 reached for the
+word "proxy" there, and W33 drops it: non-identity alone does not establish a
+proxy, and this rule needs none. The inference that produced
+the original sentence was void either way.
+
+**The invariant is `plugins`-only; the aliasing is not (W33, logged not
+fixed).** `makeLineChart` and `buildCpuChart` spread `...chartDefaults` without
+cloning `scales`, so `memChart` and `cpuChart` share `chartDefaults.scales`
+outright, and the sites that spread one level share `scales.x`, `.x.ticks`,
+`.x.grid`, `.y.ticks` and `.y.grid`. `chart.options.scales.y.max = 50` is the
+identical hazard one key over, and `animation` is shared the same way. Nothing
+here claims those keys are safe: a writer below `scales` or `animation` needs
+the same replace-don't-mutate discipline, and the probe says nothing about
+either because it never wrote to them.
 
 **Known false claim, deleted rather than qualified (W32):** W31 also claimed
 that the last `LLMCard.setSeries` of a tick retargeted the **tooltip** on every
 card. Both writers in the template replace `plugins.legend` and nothing has
-ever written `plugins.tooltip`; the probe read a sibling chart's resolved
-tooltip unchanged across such a replacement. A shared `legend` object cannot
-change a tooltip, so the sentence described an effect the shipped code cannot
+ever written `plugins.tooltip`; the probe compared a sibling chart's resolved
+tooltip across such a replacement and found it unchanged. W33 weakens what that
+row is worth: as first run it compared two **key lists**, which is not a value
+comparison — two identical key lists can hide different values — and the row now
+digests values (functions and cycles included) instead. Either way the
+load-bearing half of the refutation is structural, not measured: **no writer of
+`plugins.tooltip` exists in the file**, and a shared `legend` object cannot
+change a tooltip. The sentence described an effect the shipped code cannot
 produce, and it is gone from the comment, the test docstring and this file.
 
-## Every GPU element id is scoped by system, and its header is rewritten every tick
+## Every GPU element id is scoped by system, and its card is reconciled to the payload every tick
 
 `gpuScope(sysKey, gpu, position)` builds one scope string per
 (system, index), and every id a GPU card builds or looks up — the card's own
@@ -283,25 +323,52 @@ forbids deriving an id from `gpu.index` at a call site: the positional fallback
 lives inside `gpuIndex`, so a payload carrying two GPUs with no `index` cannot
 put both cards at `${sys}-undefined`.
 
-**What the fallback does not fix, and what `index` really is (W32).**
+**What `index` really is, and the three things that follow (W32, W33).**
 `collectors/gpu.py` renumbers the merged GPU list on every scrape
 (`for i, gpu in enumerate(kept): gpu["index"] = i`), so `index` is **positional,
 not physical**: it shifts whenever the merged list changes shape — one vendor's
-chain answers nothing on a tick, the AMD negative cache flips a mixed box,
-the BDF-collision guard drops a card. Two consequences, both real today:
+chain answers nothing on a tick, the AMD negative cache flips a mixed box, the
+BDF-collision guard drops a card. Three consequences sit under THAT bullet, one
+of them filed under a payload oddity until W33 read it back:
 
-- **The header must be rewritten on the update path, not only at creation.**
-  A card is reused by id, so when the physical GPU behind `gpu-nas-0` changes,
-  a title written once keeps naming the old card while every gauge below it
-  reads the new one. `updateGPUs` therefore writes the `<h3>` on every tick,
-  outside the create block.
+- **The header must be rewritten on the update path, not only at creation
+  (W32).** A card is reused by id, so when the physical GPU behind `gpu-nas-0`
+  changes, a title written once keeps naming the old card while every gauge
+  below it reads the new one. `updateGPUs` therefore writes the `<h3>` on every
+  tick, outside the create block.
+- **A card whose GPU stopped being reported has to come down (W33).** The tick
+  that drops one vendor chain hands back a shorter list — one scope, not two —
+  and `updateGPUs` only ever created and updated, with nothing anywhere in the
+  function removing. The departed card stayed on screen frozen at the last tick
+  that reported it, no staleness marker on it, for as long as the operator
+  stayed on the tab: three cards for a two-GPU box. The function now resolves
+  the scopes this payload answers for and reconciles the container against them
+  — destroy the chart, then drop the card — before anything is created.
+- **A surviving scope whose physical card changed must not keep plotting
+  (W33).** `gpuCharts['nas-0']` is the SAME handle across that tick, so the
+  trend line plotted the RTX's samples followed by the R9700's as one
+  continuous series with no discontinuity marker: the header honest about the
+  current value while the chart beneath it spliced two physical cards — the
+  label-says-X-value-is-Y class one level down, and the reason W32's header fix
+  alone was not enough. `updateGPUs` now stamps `gpuIdentity(gpu, index)` on
+  `card.dataset.pci` — the canonical BDF the server already computes as its
+  dedupe key, `_normalize_bdf(pci_bus_id)` — falling back to the index for the
+  one producer with no BDF (JetPack's single SoC GPU, index-0-stable) — and
+  clears the series when that identity changes.
+
+**It forbids:** continuing a trend line across a physical-identity change, and
+re-introducing a create/update-only path into `updateGPUs`. Keying GPU scope on
+the BDF outright is the real redesign and stays logged; the identity stamp is
+the mitigation, not the redesign.
+
 - **The mixed `[{index: 1}, {no index}]` payload is a mislabelling defect, not
-  a chart leak.** Both GPUs resolve to the same scope; the second finds the
-  card the same loop just created, skips construction, and writes its gauges
-  into the first GPU's card. W32 checked this before writing a `destroy()`
-  guard: `gpuCharts[scope] =` sits inside `if (!card)`, and `resetDetailCharts()`
-  — the only thing that empties the container — destroys and deletes every
-  handle, so no reachable path assigns over a live one. The real fix is
-  identity keyed on the physical card the server already computes
-  (`_normalize_bdf(pci_bus_id)`, the dedupe key in `collectors/gpu.py`) and
-  removing stale cards; both are logged, neither is implemented.
+  a chart leak — and it is not reachable on this code (W33 corrects the W32
+  reachability claim).** All five GPU producers set `index` and `_merge_gpu_lists`
+  renumbers unconditionally, so the index is present, integral and unique;
+  reproducing that payload takes a non-conforming or older peer. If one ever
+  arrives: both GPUs resolve to the same scope, the second finds the card the
+  same loop just created, skips construction, and writes its gauges into the
+  first GPU's card. W32 checked this before writing a `destroy()` guard:
+  `gpuCharts[scope] =` sits inside `if (!card)`, and `resetDetailCharts()` — the
+  only thing that empties the container — destroys and deletes every handle, so
+  no reachable path assigns over a live one.

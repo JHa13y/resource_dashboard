@@ -1,21 +1,29 @@
 # W32 item 1 — output of `node documentation/evidence/w32_chartjs_options_probe.mjs`
-# Run: 2026-11-30 03:09 UTC on macOS, Google Chrome 158.0.8127.88  (headless), vendored static/chart.umd.min.js
-# Left column is the measurement, right column the observed value. See the
-# script header for why the W31 probe it replaces could not have measured anything.
+# Run: 2026-11-30 03:57 UTC on macOS, Google Chrome 158.0.8127.88 (headless), vendored static/chart.umd.min.js
+# W33 item 4: the script now ASSERTS. Each slice is checked for what it is
+# supposed to be (exit 4 on extraction drift, including a balanced-but-wrong
+# slice), and every row below carries an expectation the harness compares
+# (exit 5 on a regressed verdict). `ok` in the left column is that comparison;
+# a clean run ends with "all 16 expectations held." and exit 0.
+# See the script header for why the W31 probe it replaces could not have
+# measured anything, and for what this one does NOT guard (the shipped
+# construction site — rows 2b/3a measure the probe's own replica).
 
-Chart.version                                                    4.5.1
-1a chart.options === the object passed in                        false
-1b chart.options.plugins === the plugins passed in               false
-1c chart.options.plugins.legend === the legend passed in         false
-2a retained passed-in object sees the sentinel                   written-through-A
-2b sibling B (shallow spread) sees it                            undefined
-2c sibling E (plugins handed by reference) sees it               written-through-A
-3a B.plugins.legend === chartDefaults.plugins.legend (raw)       true
-3b chartDefaults.plugins.legend.display (raw)                    MUTATED-THROUGH-B
-3c control D legend.display (never touched chartDefaults)        D-own
-3d Chart.defaults.plugins.legend.display                         true
-3e resolved legend.display on A / C / E                          MUTATED-THROUGH-B / MUTATED-THROUGH-B / MUTATED-THROUGH-B
-4a C tooltip before / after A replaces plugins.legend            {enabled,external,position,backgroundColor,titleColor,titleFont,titleSpacing,titleMarginBottom,titleAlign,bodyColor,bodySpacing,bodyFont,bodyAlign,footerColor,footerSpacing,footerMarginTop,footerFont,footerAlign,padding,caretPadding,caretSize,cornerRadius,boxHeight,boxWidth,multiKeyBackground,displayColors,boxPadding,borderColor,borderWidth,animation,animations,callbacks} -> {enabled,external,position,backgroundColor,titleColor,titleFont,titleSpacing,titleMarginBottom,titleAlign,bodyColor,bodySpacing,bodyFont,bodyAlign,footerColor,footerSpacing,footerMarginTop,footerFont,footerAlign,padding,caretPadding,caretSize,cornerRadius,boxHeight,boxWidth,multiKeyBackground,displayColors,boxPadding,borderColor,borderWidth,animation,animations,callbacks}  changed=false
-4b retained A.plugins.legend after the replacement               {display,position}
-4c retained B.plugins.legend after the replacement               {display}
-4d retained E.plugins.legend after the replacement               {display,position}
+ok    Chart.version                                                       4.5.1
+ok    1a chart.options === the object passed in                           false
+ok    1b chart.options.plugins === the plugins passed in                  false
+ok    1c chart.options.plugins.legend === the legend passed in            false
+ok    2a retained passed-in object sees the sentinel                      written-through-A
+ok    2b sibling B (shallow spread) sees it                               undefined
+ok    2c sibling E (plugins handed by reference) sees it                  written-through-A
+ok    3a B.plugins.legend === chartDefaults.plugins.legend (raw)          true
+ok    3b chartDefaults.plugins.legend.display (raw)                       MUTATED-THROUGH-B
+ok    3c control D legend.display (reads D-own by construction)           D-own
+ok    3d Chart.defaults.plugins.legend.display (the exclusion)            true
+ok    3e resolved legend.display on A / C / E                             MUTATED-THROUGH-B / MUTATED-THROUGH-B / MUTATED-THROUGH-B
+ok    4a C tooltip value digest before / after A replaces plugins.legend  1399:{"enabled":true,"external":null,"position":"aver -> 1399:{"enabled":true,"external":null,"position":"aver  changed=false
+ok    4b retained A.plugins.legend after the replacement                  {display,position}
+ok    4c retained B.plugins.legend after the replacement                  {display}
+ok    4d retained E.plugins.legend after the replacement                  {display,position}
+
+all 16 expectations held.

@@ -16354,48 +16354,81 @@ def test_w31_no_chart_is_handed_the_shared_chart_defaults_plugins():
     internally, so nothing derived from it was a measurement. The tracked
     re-measurement is
     ``documentation/evidence/w32_chartjs_options_probe.mjs`` — real headless
-    Chrome, the real vendored Chart.js 4.5.1, the shipped ``chartDefaults`` and
-    ``makeLineChart`` extracted out of this template at run time, a sentinel key
-    written THROUGH ``chart.options.plugins.<key>`` and read back off the object
-    that was handed to the constructor (never off ``chart.options``). It found:
-    ``chart.options`` is not the object you passed and neither is
-    ``chart.options.plugins``, at any depth; a write through ``chart.options``
-    DOES land in the object you passed; a chart whose options share that
-    ``plugins`` object resolves the write — which is the pre-fix shape, because
-    ``{...chartDefaults}`` copies the ``plugins`` REFERENCE — and a chart with
-    its own ``plugins`` object does not.
+    Chrome, the real vendored Chart.js 4.5.1, a sentinel key written THROUGH
+    ``chart.options.plugins.<key>`` and read back off the object that was handed
+    to the constructor (never off ``chart.options``). It found: ``chart.options``
+    is not the object you passed and neither is ``chart.options.plugins``, at any
+    depth; a write through ``chart.options`` DOES land in the object you passed;
+    a chart whose options share that ``plugins`` object resolves the write —
+    which is the pre-fix shape, because ``{...chartDefaults}`` copies the
+    ``plugins`` REFERENCE — and a chart with its own ``plugins`` object does not.
+    That is non-identity at every depth plus write-through to the retained
+    object. It is NOT a finding of "proxy": non-identity alone does not
+    establish one, and this pin does not need one.
+
+    **What the probe extracts, and what it therefore cannot guard (W33).** It
+    pulls the ``chartDefaults`` literal and ``makeLineChart`` out of this
+    template at run time, but the "shipped shape" rows (2b, 3a) measure the
+    probe's OWN one shipped-shape sibling — ``passedToB = {plugins:
+    {...chartDefaults.plugins}}``, written in the probe. Delete ``plugins:
+    {...chartDefaults.plugins}`` from ``makeLineChart``, or replace it with the
+    forbidden ``plugins: chartDefaults.plugins``, and every row the probe prints
+    is byte-identical. The probe is evidence about Chart.js; guarding the
+    template is THIS pin's job alone.
 
     It also refuted the W31 sentence claiming the last ``LLMCard.setSeries`` of
-    a tick retargeted the tooltip on every card: both writers in this file
-    REPLACE ``plugins.legend``, and the probe measured a sibling chart's
-    resolved ``plugins.tooltip`` unchanged across such a replacement. A shared
-    ``legend`` object cannot change a tooltip, and there is no writer of
-    ``plugins.tooltip`` anywhere in the template.
+    a tick retargeted the tooltip on a sibling chart: both writers in this file
+    REPLACE ``plugins.legend``, and the probe compared a sibling chart's resolved
+    ``plugins.tooltip`` BY VALUE across such a replacement and found it
+    unchanged. A shared ``legend`` object cannot change a tooltip, and there is
+    no writer of ``plugins.tooltip`` anywhere in the template — that structural
+    fact is the load-bearing half of the refutation.
 
     **The invariant (DECISIONS.md), and why the pin is shaped like this.** The
     shallow spread separates the ``plugins`` objects, so a REPLACEMENT of
     ``plugins.legend`` stays local; it copies the REFERENCE to
     ``plugins.legend``, so a write BELOW that key lands in the one legend object
-    every chart reads — the probe measured a ``legend.display`` write through
-    one chart come back off two others, while a control chart that never
-    touched the literal kept its own value (so the write went to the shared user
-    object, not to ``Chart.defaults``). Hence: replace the sub-object, never
-    mutate it. A deep clone is equally correct and is now ACCEPTED — the W31 pin
-    demanded the literal shallow-spread shape and therefore forbade the deeper
-    fix, which is the defect W32 fixes here.
+    every chart reads — the probe saw a ``legend.display`` write through one
+    chart come back off two others. Row 3d is what excludes ``Chart.defaults``:
+    ``Chart.defaults.plugins.legend.display`` still reads ``true`` after the
+    write. (Row 3c, the control chart that never touched the literal, does NOT
+    exclude it: it reads the raw object passed in, which nothing writes, so it
+    reads ``D-own`` by construction and would read ``D-own`` under a
+    global-registry theory too — an own value always wins.) Hence: replace the
+    sub-object, never mutate it. A deep clone is equally correct and is now
+    ACCEPTED — the W31 pin demanded the literal shallow-spread shape and
+    therefore forbade the deeper fix, which is the defect W32 fixes here.
 
     Pinned: every construction site that reaches ``chartDefaults`` owns its
-    ``plugins`` object (spread or deep clone), nothing hands ``plugins`` over by
-    reference, no site assigns below ``chart.options.plugins.<key>``, and the two
-    replacement writers that motivated the rule are still there (anti-vacuity —
-    a scan of an empty page proves nothing).
+    ``plugins`` object (spread, ``Object.assign({}, …)``, or a deep clone),
+    nothing hands ``plugins`` over by reference, no site assigns below
+    ``chart.options.plugins.<key>``, and the two replacement writers that
+    motivated the rule are still there (anti-vacuity — a scan of an empty page
+    proves nothing).
+
+    **This is a spelling scanner: documented, not enforceable.** It catches the
+    three regressions W32 named and nothing else. Every one-step indirection
+    stays GREEN, because the scan reads assignment shapes, not data flow:
+    ``const {legend} = chart.options.plugins; legend.display = false``;
+    ``Object.assign(chart.options.plugins.legend, {…})``; bracket notation
+    (``chart.options.plugins['legend'].display = false``,
+    ``for (const k of ['legend']) chart.options.plugins[k] = {}``); a helper
+    taking the sub-object as a parameter; ``delete
+    chart.options.plugins.legend``; and mutating the template directly
+    (``chartDefaults.plugins.legend.display = true``). It binds a careless
+    revert, not a writer that takes one step of indirection. Do not read a green
+    run as "no chart mutates the shared literal" — DECISIONS.md states the rule
+    because the suite cannot enforce it.
 
     **M5:** revert ``makeLineChart`` to ``options: chartDefaults`` → FAIL.
     **M5 (variant):** drop the ``plugins`` line from ``ensureFleetChart`` → FAIL.
     **M2 (W32):** ``plugins: structuredClone(chartDefaults.plugins)`` → GREEN.
     **M3 (W32):** add ``chart.options.plugins.legend.labels.padding = 4`` → FAIL.
     **M3 (W32 variant):** ``chart.options.plugins = chartDefaults.plugins``
-    → FAIL."""
+    → FAIL.
+    **W33 M5:** ``plugins: Object.assign({}, chartDefaults.plugins)`` and
+    ``plugins: {...structuredClone(chartDefaults.plugins)}`` → GREEN. Both are
+    correct copies; the W32 regex demanded two exact spellings and reded them."""
     code = _js_code(_read_index_html())
 
     # An assignment operator that is not a comparison: bare `=`, the compound
@@ -16426,9 +16459,16 @@ def test_w31_no_chart_is_handed_the_shared_chart_defaults_plugins():
         f"W32: {len(handoff)} whole-object handoff(s) into "
         f"chart.options.plugins: {handoff}")
 
+    # W33: any expression that produces a NEW plugins object is a copy — the
+    # W32 regex listed two exact spellings and therefore reded correct code:
+    # `Object.assign({}, chartDefaults.plugins)` and
+    # `{...structuredClone(chartDefaults.plugins)}` are both fine. What stays
+    # red is handing over the shared object itself (`plugins: chartDefaults.plugins`
+    # — caught by `shared` above), which no copy form can accidentally become.
     own_plugins = re.compile(
-        r"plugins:\s*(?:\{\s*\.\.\.chartDefaults\.plugins\s*\}"
-        r"|structuredClone\(\s*chartDefaults\.plugins\s*\))")
+        r"plugins:\s*(?:\{[^{}]*\.\.\.[^{}]*chartDefaults\.plugins[^{}]*\}"
+        r"|structuredClone\(\s*chartDefaults\.plugins\s*\)"
+        r"|Object\.assign\(\s*\{\s*\}\s*,\s*chartDefaults\.plugins\s*\))")
     shared = re.findall(r"plugins:\s*chartDefaults\.plugins\b", code)
     assert not shared, (
         f"W32: {len(shared)} construction site(s) hand chartDefaults.plugins "
@@ -16490,7 +16530,12 @@ def test_w32_gpu_card_header_names_the_gpu_whose_numbers_it_shows():
     **M5:** move it inside ``if (!card)`` → FAIL (refresh is back to
     creation-only, which is the defect).
     **M5 (variant):** ``GPU ${gpu.index}`` in the title → FAIL, the raw index
-    the fallback was added for renders "undefined"."""
+    the fallback was added for renders "undefined".
+    **W33 M6:** wrap the refresh in a null guard — resolve the scoped ``<h3>``
+    into a local and ``if (headerEl) headerEl.textContent = title``, or the same
+    statement with ``?.`` → GREEN. The W32 regex matched one exact one-line
+    spelling and reded it, which is a false positive on the very statement this
+    pin exists to protect."""
     code = _js_code(_read_index_html())
     body, _, _ = _js_block_span(code, "function updateGPUs(")
 
@@ -16511,18 +16556,231 @@ def test_w32_gpu_card_header_names_the_gpu_whose_numbers_it_shows():
     assert re.search(r"<h3 id=\"gpu-title-\$\{scope\}\">\$\{title\}</h3>", body), (
         "W32: the create path no longer seeds the header with the title")
 
-    # The refresh itself, and WHICH block it sits in.
-    refresh = re.search(r"document\.getElementById\(`gpu-title-\$\{scope\}`\)"
-                        r"\.textContent = title;", body)
-    assert refresh, (
+    # The refresh itself, and WHICH block it sits in. W33: the pin takes any
+    # spelling of ONE refresh — the direct assignment, an optional-chaining
+    # guard, or the element resolved into a local and null-guarded. The W32
+    # regex demanded one exact one-line form, so adding a null guard to the
+    # statement this pin exists to protect went RED; a pin that reds correct
+    # code trains the next author to delete it. What is pinned is the FACT of
+    # the refresh and which block it lives in, never its spelling.
+    _, create_start, create_end = _js_block_span(body, "if (!card)")
+    refreshes = _gpu_header_refreshes(body)
+    assert refreshes, (
         "W32: nothing refreshes the GPU card header on the update path, so a "
         "card reused under a new physical GPU keeps the old GPU's name while "
         "its gauges read the new one")
-    _, create_start, create_end = _js_block_span(body, "if (!card)")
-    assert not create_start < refresh.start() < create_end, (
+    assert any(not create_start < start < create_end for start in refreshes), (
         "W32: the header refresh is inside the create block — it runs once, "
         "which is exactly the defect this pin exists for")
 
+
+# The scoped ``<h3>`` lookup and the write that follows it: directly
+# (``.textContent = title``, ``?.textContent = title``) or through the local the
+# lookup was stored in. Split from the pin so a null guard on either side of the
+# lookup stays green (W33).
+_GPU_HEADER_LOOKUP = re.compile(
+    r"document\.getElementById\(\s*`gpu-title-\$\{scope\}`\s*\)")
+_GPU_HEADER_WRITE = re.compile(r"^\s*(?:\?\.|\.)\s*textContent\s*=\s*title\b")
+
+
+def _gpu_header_refreshes(body: str) -> list[int]:
+    """Start offsets of every GPU-header refresh in *body*.
+
+    One refresh is the scoped ``<h3>`` lookup followed by an assignment of
+    ``title`` to its ``textContent``, in any of the spellings an author reaches
+    for. Offsets, not matches, so the caller can ask WHICH block a refresh sits
+    in — the same question :func:`_js_block_span` answers for a token."""
+    starts = []
+    for m in _GPU_HEADER_LOOKUP.finditer(body):
+        tail = body[m.end():]
+        if _GPU_HEADER_WRITE.match(tail):
+            starts.append(m.start())
+            continue
+        alias = re.search(r"(?:const|let|var)\s+(\w+)\s*=\s*$", body[:m.start()])
+        if alias and re.search(
+                rf"\b{alias.group(1)}\s*(?:\?\.|\.)\s*textContent\s*=\s*title\b",
+                tail):
+            starts.append(m.start())
+    return starts
+
+
+def test_w33_update_gpus_reconciles_the_container_and_resets_a_spliced_series():
+    """W33 item 1 (STRUCTURAL): a GPU card comes down when its GPU stops being
+    reported, and its trend line is cleared when the physical card under a
+    surviving scope changes.
+
+    ``collectors/gpu.py:1133-1134`` renumbers the merged list every scrape, so
+    ``index`` is positional. On a mixed box the tick where the NVIDIA chain
+    answers nothing turns ``[nv0, amd0]`` (indices 0, 1) into ``[amd0]``
+    (index 0). W32 made the header follow that change; this pin covers the two
+    things W32 left open, which together were worse than the header defect it
+    fixed:
+
+    * ``updateGPUs`` only ever CREATED and UPDATED. ``gpu-nas-1`` was never
+      touched again, so the operator kept looking at a third card for a
+      two-GPU box, frozen at the last tick that reported it, with no staleness
+      marker on it, for as long as they stayed on the tab.
+    * ``gpuCharts['nas-0']`` is the SAME handle across that tick, so the trend
+      line plotted the RTX's samples followed by the R9700's as one continuous
+      series with no discontinuity marker. The header was honest about the
+      current value while the chart beneath it spliced two physical cards —
+      the label-says-X-value-is-Y class one level down, and the reason the W32
+      header fix alone was not enough.
+
+    Pinned: the scopes this payload answers for are resolved up front from
+    ``gpuScope``; every ``gpuCharts`` handle not in that set is destroyed
+    (destroy BEFORE the delete, the FV item 2 order) and every card element not
+    in it is removed, both BEFORE the create/update loop, the same
+    exit-then-enter shape as ``renderLLMCards``/``renderFleetLlmCards``; the
+    physical card under a scope is stashed on ``card.dataset.pci`` from
+    ``gpuIdentity``, which normalizes the BDF the way the server's dedupe key
+    ``_normalize_bdf`` does and falls back to the index when there is no BDF
+    (JetPack's single SoC GPU, index-0-stable); and when that identity changes
+    under a surviving scope the series is cleared rather than continued.
+
+    The behavioural half runs locally in node against a DOM stub (untracked,
+    same harness shape as the FV/W25/W26 checks — a gitignored path cannot
+    be cited from a tracked file, W28): two ticks, ``[nv0, amd0]`` then
+    ``[amd0]``, expecting exactly one card, one registry key, the departed
+    card's chart destroyed, and a surviving series holding ONLY the second
+    tick's sample. These pins are the half that has to hold in CI.
+
+    **W33 M1:** the harness above → PASS (one card, series ``[11]``, not
+    ``[42, 11]``).
+    **W33 M2:** delete the two reconcile loops → FAIL (the departed card stays).
+    **W33 M3:** delete the identity-change branch → FAIL (the series splices).
+    **W33 M3 (variant):** keep the ``else if`` and drop the ``data.labels``
+    clear → FAIL."""
+    code = _js_code(_read_index_html())
+    body = _js_block(code, "function updateGPUs(")
+
+    # The set the reconcile works from is derived from the SAME scope helper as
+    # the ids, not re-typed — otherwise the reconcile and the cards can
+    # disagree about which scopes exist.
+    assert re.search(r"const present = new Set\(\s*gpus\.map\(\(gpu, position\)"
+                     r" => gpuScope\(sysKey, gpu, position\)\)\);", body), (
+        "W33: updateGPUs does not resolve the scopes this payload answers for "
+        "through gpuScope(), so the reconcile cannot be trusted to agree with "
+        "the ids the cards are built from")
+
+    # Registry exit: destroy before delete (FV item 2), guarded by the set.
+    reg = _js_block(body, "for (const key of Object.keys(gpuCharts))")
+    assert "present.has(key)" in reg, (
+        "W33: the gpuCharts reconcile loop no longer keys its decision on the "
+        "scopes actually present")
+    assert ".destroy()" in reg and "delete gpuCharts[" in reg, (
+        "W33: the reconcile drops the handle without destroying the instance, "
+        "or destroys without dropping the key")
+    assert reg.index(".destroy()") < reg.index("delete gpuCharts["), (
+        "W33: destroy() runs after the delete, so it is unreachable for any "
+        "key the loop drops")
+
+    # DOM exit, off the same set.
+    dom = _js_block(body, "for (const el of [...container.children])")
+    assert "present.has(scope)" in dom and "el.remove()" in dom, (
+        "W33: the card elements are not reconciled against the scopes present, "
+        "so a card whose GPU stopped being reported stays on screen frozen at "
+        "its last tick's numbers")
+
+    # Exit before enter: a card destroyed after the loop would still have been
+    # read by getElementById during it, and a scope that changed physical card
+    # would have been updated as though it were the same GPU.
+    assert body.index("el.remove()") < body.index(
+            "for (const [position, gpu] of gpus.entries())"), (
+        "W33: the reconcile runs after the create/update loop instead of "
+        "before it (the renderLLMCards exit-then-enter shape)")
+
+    # The identity: one named value, from the one helper, stashed on the card.
+    assert re.search(r"const identity = gpuIdentity\(gpu, index\);", body), (
+        "W33: updateGPUs does not resolve the physical card under the scope "
+        "through gpuIdentity()")
+    assert body.count("card.dataset.pci = identity;") == 2, (
+        "W33: expected the identity to be stashed once on the create path and "
+        "once when it changes; found "
+        f"{body.count('card.dataset.pci = identity;')}")
+    _, create_start, create_end = _js_block_span(body, "if (!card)")
+    assert create_start < body.index("card.dataset.pci = identity;") < create_end, (
+        "W33: a new card is not stamped with its physical identity, so the "
+        "next tick cannot tell a renumber from a re-report")
+
+    change = re.search(r"else if \(card\.dataset\.pci !== identity\) \{", body)
+    assert change, (
+        "W33: nothing compares the physical card under a surviving scope, so a "
+        "renumber splices two cards into one trend line")
+    assert not create_start < change.start() < create_end, (
+        "W33: the identity comparison is inside the create block, where it "
+        "cannot ever see a change")
+    reset = _js_block(body[change.start():], "else if (card.dataset.pci !== identity)")
+    assert "data.labels = []" in reset and "ds.data = []" in reset, (
+        "W33: the identity change does not clear the series, so the surviving "
+        "chart keeps plotting the departed card's samples ahead of the new "
+        "card's — one continuous line, no discontinuity marker")
+
+    # The helper itself: the server's canonical form, and the documented
+    # no-BDF fallback.
+    ident = _js_block(code, "function gpuIdentity(")
+    assert "pci_bus_id" in ident, (
+        "W33: gpuIdentity does not read the BDF the server dedupes on")
+    assert re.search(r"return `idx-\$\{index\}`", ident), (
+        "W33: a card with no BDF (JetPack's SoC GPU) has no identity fallback, "
+        "so every tick would read as a card change and clear the series")
+    assert "padStart(4, '0')" in ident, (
+        "W33: the domain is not normalized to the server's 4-digit form "
+        "(_normalize_bdf), so one card reported with two domain widths reads "
+        "as two different cards")
+
+
+def test_w33_chart_defaults_plugins_stays_cloneable():
+    """W33 item 3 (STRUCTURAL): ``chartDefaults.plugins`` carries no functions.
+
+    The copy forms this suite accepts are spreads, ``Object.assign({}, …)`` and
+    deep clones. A deep clone is only safe while the object cloned is DATA:
+    ``structuredClone`` throws ``DataCloneError`` on a function, and plugin
+    objects in this very template carry them — ``labels.filter`` in
+    ``buildCpuChart`` and ``tooltip.itemSort`` right beside it. Today
+    ``chartDefaults.plugins`` is ``{legend: {display: false}}``, so the
+    pin-green ``plugins: structuredClone(chartDefaults.plugins)`` clones
+    cleanly. The day the literal grows a callback, it throws.
+
+    Where it throws is what makes this a page-level defect rather than a card
+    bug: ``const memChart = makeLineChart('memChart', …)`` is a TOP-LEVEL
+    statement in the page's single ``<script>``, so the throw is not contained
+    by anything — every statement after it never runs. The operator gets
+    static markup, no SSE connection, and a conn dot reading "Disconnected",
+    from a value added to a literal a few hundred lines away. The suite cannot
+    see the throw because it never executes the template, and the spelling
+    scanner is GREEN on the form that throws; this pin is the only thing in the
+    path between "added a tooltip callback to the defaults" and "the page is
+    dead".
+
+    Pinned: no arrow function and no ``function`` keyword anywhere inside the
+    ``plugins`` object of the ``chartDefaults`` literal. Narrow on purpose —
+    ``scales`` and ``animation`` are aliased rather than cloned (DECISIONS.md),
+    so a function there is a different hazard, not this one.
+
+    **W33 M7:** put ``tooltip: {itemSort: (a, b) => 0}`` — or any function —
+    inside ``chartDefaults.plugins`` → FAIL.
+    **W33 M7 (control):** add a plain data key
+    (``legend: {display: false, position: 'bottom'}``) → GREEN."""
+    code = _js_code(_read_index_html())
+    defaults = _js_block(code, "const chartDefaults =")
+    plugins = _js_block(defaults, "plugins:")
+
+    # Anti-vacuity: a scan of the wrong slice would pass every assertion below.
+    assert "legend" in plugins, (
+        "W33: the plugins slice holds no legend; this is not the plugins "
+        "object the construction sites copy, so a clean scan proves nothing")
+    functions = re.findall(r"=>|\bfunction\b", plugins)
+    assert not functions, (
+        f"W33: {len(functions)} function value(s) inside chartDefaults.plugins. "
+        "structuredClone throws DataCloneError on a function, so "
+        "`plugins: structuredClone(chartDefaults.plugins)` throws at "
+        "`const memChart = makeLineChart(...)` — a top-level statement in the "
+        "single <script>, which kills every statement after it: static markup, "
+        "no SSE, conn dot 'Disconnected'. Keep callbacks at the construction "
+        "site that needs them (buildCpuChart is where the two existing ones "
+        "live), or move the copy to a form that tolerates functions in every "
+        "site at once")
 
 # The two W31 claims W32 deleted (item 1). A correction that lives only in
 # prose is a correction that comes back on the next docs pass, so the shapes
@@ -16589,3 +16847,95 @@ def test_w32_no_tracked_note_resurrects_the_deleted_w31_claims():
                 raise AssertionError(
                     f"W32: {rel} carries the deleted W31 claim ({label}): "
                     f"…{snippet}…")
+
+# The five W32 overstatements W33 weakened (item 2). The rule W32 wrote for its
+# own deleted claims applies here too: a correction that lives only in prose is
+# a correction that comes back on the next docs pass. These pin the OVERSTATED
+# PHRASES, not the claims — the limitation logged as W33-B1 applies verbatim, so
+# a paraphrase of a restored overstatement passes and innocent prose that
+# happens to collide reddens the suite. Patterns are built by concatenation so
+# this file's own source cannot match them.
+_W33_OVERSTATEMENTS = {
+    # Weakening 1: that row reads a raw passed-in object nothing writes, so it
+    # reads its own value by construction and excludes nothing. Row 3d does.
+    "the control row ruling out Chart.defaults":
+        re.compile("chart that never tou" + "ched"
+                   + r".{0,80}kept its own va" + "lue", re.S),
+    # Weakening 2: the "shipped shape" rows measure the probe's own replica.
+    "the probe guarding the shipped construction site":
+        re.compile("shipped `?chartDefaults`? and `?makeLineChart`?"
+                   + r"\s*extracted", re.S),
+    # Weakening 3: non-identity at every depth plus write-through is not a
+    # measured proxy.
+    "a proxy the probe measured":
+        re.compile("[Pp]rox" + "y" + r".{0,120}is now measur" + "ed", re.S),
+    # Weakening 5: all five GPU producers set `index` and the merge renumbers
+    # unconditionally, so the mixed payload needs a non-conforming peer.
+    "the index-less payload being reachable today":
+        re.compile("both real tod" + "ay"),
+}
+
+
+def test_w33_no_tracked_note_restores_a_w32_overstatement():
+    """W33 item 2 (STRUCTURAL): the five weakenings stay weakened.
+
+    The W32 correction re-introduced the defect it was written to close: it
+    credited rows with rulings they cannot make, and described the probe as
+    guarding the shipped construction site when the rows it prints measure the
+    probe's own replica. DECISIONS.md and this file now say what the artifact
+    actually supports — row 3d excludes ``Chart.defaults`` (the control row
+    reads ``D-own`` by construction and would read it under any theory, because
+    an own value always wins); one shipped-shape sibling, with guarding the
+    template left to the pin; non-identity plus write-through rather than the
+    word for a resolver object; and the index-less payload needing a foreign
+    peer rather than being reachable on this code.
+
+    Pinned: none of the four overstated phrasings appears in the template, the
+    tracked docs, the evidence script or this file, and the fifth weakening is
+    pinned positively — row 4a must still be a VALUE comparison, because
+    DECISIONS now claims it is one. A key-list read under a sentence that says
+    "value" is the same defect in the other direction.
+
+    **W33 M4:** restore any of the five overstatements (the four phrasings
+    above, or revert row 4a to ``show(chartC.options.plugins.tooltip)`` while
+    the prose calls it a value comparison) → FAIL.
+    **W33 M4 (control):** reword the corrected passages freely — this scan
+    matches the overstatements, not the corrections → GREEN."""
+    root = Path(__file__).resolve().parent.parent
+    files = ["templates/index.html", "tests/test_metrics.py",
+             "documentation/evidence/w32_chartjs_options_probe.mjs"]
+    files += [f"documentation/{p.name}"
+              for p in sorted((root / "documentation").glob("*.md"))]
+    assert len(files) >= 8, f"W33: only {len(files)} file(s) in scope to scan"
+
+    texts = {}
+    for rel in files:
+        path = root / rel
+        assert path.exists(), f"W33: {rel} is missing; the scan is not vacuous"
+        texts[rel] = path.read_text()
+    assert sum("chartDefaults" in t for t in texts.values()) >= 2, (
+        "W33: fewer than two scanned files mention chartDefaults; the scan is "
+        "reading the wrong files")
+
+    for rel, text in texts.items():
+        for label, pattern in _W33_OVERSTATEMENTS.items():
+            hit = pattern.search(text)
+            if hit:
+                snippet = text[max(0, hit.start() - 60):hit.end() + 60]
+                raise AssertionError(
+                    f"W33: {rel} restores the {label} overstatement that W33 "
+                    f"item 2 removed: …{snippet}…")
+
+    # Weakening 4 was the reverse case: the prose called a key-list read a value
+    # comparison. DECISIONS now says the row digests values, so the row has to.
+    probe = texts["documentation/evidence/w32_chartjs_options_probe.mjs"]
+    # Both sides of the before/after pair, not just one: a row that digests one
+    # side and key-lists the other compares nothing.
+    assert probe.count("digest(chartC.options.plugins.tooltip)") == 2, (
+        "W33: row 4a no longer digests BOTH sides of the resolved tooltip, but "
+        "DECISIONS.md says it compares values. A key-list read under a "
+        "sentence that claims a value comparison is the same defect the other "
+        "way round.")
+    assert "changed=false" in probe, (
+        "W33: row 4a lost the comparison the tooltip refutation rests on, so "
+        "the harness would print a before/after pair nobody compares.")
